@@ -26,6 +26,7 @@
 #include "Spell.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
+#include "SpellHistory.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Tokenize.h"
@@ -1197,7 +1198,7 @@ void SpellMod::TriggerAuraOnDeath(Unit* victim, Unit* attacker, uint32& damage)
 
     for (auto const& [auraId, temp] : triggers)
     {
-        if (!victim->HasAura(auraId) || victim->HasSpellCooldown(auraId))
+        if (!victim->HasAura(auraId) || victim->GetSpellHistory()->HasCooldown(auraId))
             continue;
 
         bool trigger = false;
@@ -1216,7 +1217,7 @@ void SpellMod::TriggerAuraOnDeath(Unit* victim, Unit* attacker, uint32& damage)
 
         if (trigger)
         {
-            victim->AddSpellCooldown(auraId, 0, temp.cooldown);
+            victim->GetSpellHistory()->AddCooldown(auraId, 0, std::chrono::milliseconds(temp.cooldown));
 
             if (temp.preventLastDamage)
                 preventLastDamage = true;
@@ -1478,11 +1479,11 @@ bool SpellMod::QueueAuraTrigger(Unit* caster, Unit* victim, SpellInfo const* aur
     if (Ignore(temp.ignoreMask, target))
         return true;
 
-    if (caster->HasSpellCooldown(triggerSpell))
+    if (caster->GetSpellHistory()->HasCooldown(triggerSpell))
     {
         if (Player* player = caster->ToPlayer())
         {
-            if (player->GetSpellCooldownDelay(triggerSpell) <= temp.cooldown)
+            if (player->GetSpellHistory()->GetRemainingCooldown(triggerSpell) <= temp.cooldown)
                 return true;
         }
         else
@@ -1510,7 +1511,7 @@ bool SpellMod::QueueAuraTrigger(Unit* caster, Unit* victim, SpellInfo const* aur
     {
         QueueAuraTriggerCast(caster, target, caster, auraSpellInfo->Id, aurEff->GetEffIndex(), triggerSpell, bp);
         // 旧核心在 CastCustomSpell 之后立刻加冷却(不看施法是否实际生效), 位置保持一致
-        caster->AddSpellCooldown(triggerSpell, 0, temp.cooldown);
+        caster->GetSpellHistory()->AddCooldown(triggerSpell, 0, std::chrono::milliseconds(temp.cooldown));
         return true;
     }
 
@@ -1556,7 +1557,7 @@ bool SpellMod::QueueAuraTrigger(Unit* caster, Unit* victim, SpellInfo const* aur
         QueueAuraTriggerCast(sorted[i].second, sorted[i].second, caster, auraSpellInfo->Id,
                              aurEff->GetEffIndex(), triggerSpell, bp);
 
-    caster->AddSpellCooldown(triggerSpell, 0, temp.cooldown);
+    caster->GetSpellHistory()->AddCooldown(triggerSpell, 0, std::chrono::milliseconds(temp.cooldown));
     return true;
 }
 

@@ -168,6 +168,7 @@
 #include "ObjectGuid.h"
 #include "Player.h"
 #include "QueryResult.h"
+#include "SpellHistory.h"
 #include "Random.h"
 #include "Reward.h"
 #include "ScriptedGossip.h"
@@ -410,7 +411,7 @@ void ArenaDuel::InitPlayer(Player* pl)
     if (!pl)
         return;
 
-    pl->RemoveAllSpellCooldown();
+    pl->GetSpellHistory()->ResetAllCooldowns();
 
     if (!pl->IsAlive())
     {
