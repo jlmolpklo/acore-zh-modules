@@ -1,0 +1,2058 @@
+# mod-zh-instance 领域功能清单 (B5 副本/活动/地图)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#   无钩子枚举机制的基类(第二参数是脚本名): ItemScript / AllItemScript / AllCreatureScript /
+#   AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+#
+# ★ 并发红线(全项目级): 玩家登录/登出钩子跑在世界会话线程上, PlayerScript 的其余钩子跑在
+#   玩家所在地图的更新线程上(MapUpdater 多线程并行) ⇒ 模块自管的"按 GUID 索引"容器
+#   必须用 std::mutex 保护, 临界区只放读改写。
+#
+# ★ 本模块是 B5 新建模块(2026-09-18): 骨架 = CMakeLists.txt(仅 set SOURCE_GROUP) +
+#   src/ZhInstanceScriptLoader.h + src/ScriptLoader.cpp(定义 Addmod_zh_instanceScripts) +
+#   sql/base/ + 本文件。模块由 modules/CMakeLists.txt 的 GetModuleSourceList **自动发现**,
+#   不需要在根 CMakeLists / conf 里登记; 加载函数名 = 目录名把 `-` 换成 `_` 后的
+#   `Addmod_zh_instanceScripts()`(ConfigureScriptLoader 的 string(REGEX REPLACE ...))。
+
+# ==================================================================================================
+# ★ B5 总纲: 本域的特点 —— "旧核心把逻辑挂在核心的地图/副本机制上"
+#
+# 本域六个序位(旧核心 Custom/ 下)的规模与侵入面类型差异很大, 迁移前先按这张表定位:
+#   42 ResetInstance  225 行  世界库配置表 + gossip NPC + 副本绑定管理
+#   43 MapMod         634 行  地图控制(世界库 3 处 / 角色库 3 处查询 + 7 个 PlayerScript 钩子)
+#   44 Deadline       201 行  限时(世界库 1 处查询 + **核心侵入 2 处**: SetActive / 倒计时 tick,
+#                              + 2 个 PlayerScript 钩子; 状态原挂 Map 字段 ⇒ 需模块自管)
+#   45 Instance        80 行  副本死亡传送(世界库 1 处查询)★ 另有 **5 处核心侵入**(`是否唯一`
+#                              的副本进入检查改写)⇒ 前者可迁、后者**不可表达**(见该序位 [已知差异 1])
+#   46 Challenge      657 行  挑战模式 + 闯关模式(世界库 2 处查询 + gossip + 区域触发器抢占
+#                              + 队伍聊天前缀; 两个自定义字段 `Player::ChallengeLv` /
+#                              `Map::challengeLv` 需模块自管, 且**倒过来**给 26/43/44 供值)
+#   47 CustomEvent   5395 行  活动框架 + 6 个子组件(世界库 20 处查询 + gossip + 12 个钩子)★ 最大
+#                              ⇒ **2026-09-19 拆成 47a / 47b**: 47a = 活动框架(已 active);
+#                                47b = 6 个子组件 + StageTrigger / HitSpellClone。
+#                                ⚠️ 47b 体量仍然过大(2123 活行) ⇒ 同日再拆三级:
+#                                  47b-1 FixedTimeBG(定时战场, 已 active)
+#                                  47b-2 BattleIC(吃鸡战场) + UnknownBG(大逃杀)      —— 已 active
+#                                  47b-3 ArenaDuel(擂台赛) + SACity(僵尸围城)
+#                                        + GurubashiChest(古拉巴什宝箱)
+#                                        + StageTrigger / HitSpellClone             —— 已 active
+#                                拆分依据: 47b-2 要吃 47a 的 3 处 `[47b 待接]` 接缝里的 2 处
+#                                (BGIC), 47b-3 吃第 3 处(ArenaDuel + 两个 CreatureScript),
+#                                而 47b-1 完全独立(只被 47a 的 `IsFixedTimeBgActive` 间接引用,
+#                                且那条已登记为不可表达)⇒ 先做最独立的 47b-1, 把接缝留给后续。
+#                                目录实际 18 个文件共 9099 行(其中 CustomEvent.{h,cpp} 与
+#                                ThunderbluffBattle.* 是整文件注释掉的死代码, 不迁移)。
+#
+# 共性(与 B4 的对比):
+#   1) **内核表列少**: B4 大量搬 `account.*` / `characters.*` 自定义列; B5 目前只有副本绑定
+#      数据本来就在内核表里(`character_instance`), 我们不建也不改, 只调 `sInstanceSaveMgr`。
+#   2) **核心机制多**: `sInstanceSaveMgr` / `sMapStore` / `Difficulty` 这些新核心都还在,
+#      多数是"换签名"(uint32 low GUID -> ObjectGuid)而不是"换机制"。
+#   3) **gossip 落点要分清**: 本域既有 CreatureScript(NPC 脚本名必须逐字保留), 又有
+#      MainFunc 的 `RegisterHandler(MF_*)` / `RegisterSender(sender)` 两条路 ⇒ 见 42 节的
+#      "两条路由不冲突"说明(把结论抄给 43~47 用)。
+#
+# 主功能菜单的"通用三件套"(42~47 都适用, 抄 42 的做法):
+#   `MF_xxx`  开子菜单   -> sMF->RegisterHandler(MF_xxx, ...)   (framework 在 default 分支分发)
+#   `SENDER_xxx` 点条目  -> sMF->RegisterSender(sender, ...)    ⚠️ 注册的 sender 在**清菜单之前**
+#                                                              分发 ⇒ 处理器里要自己 ClearMenu
+#                                                              否则旧菜单项残留(39/40/41 同款)
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 42 ResetInstance(副本重置)—— ✅ active (2026-09-18)
+# ==================================================================================================
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/ResetInstance/{ResetInstance.h,.cpp}(190 行)
+#
+# 侵入面(9 条, 逐条 -> 新落点):
+#   1) ResetInstance.cpp:24   `WorldDatabase.PQuery(CONFIG_ZHCN_DB ? 中文 : 英文)` -> Load()
+#      (挂 WorldScript::OnLoadCustomDatabaseTable)。**只按中文表名 `_副本_重置需求` 读**。
+#   2) ResetInstance.cpp:94   `sInstanceSaveMgr->PlayerGetBoundInstances(player->GetGUIDLow(), ...)`
+#      -> 新签名 `(ObjectGuid, Difficulty)`。**只换签名**, 机制不变。
+#   3) ResetInstance.cpp:106  `ADD_GOSSIP_ITEM_EXTENDED(icon, text, sender, action, boxText, money, coded)`
+#      -> `AddGossipItemFor(player, icon, text, sender, action, boxText, money, coded)`(7 参版,
+#      逐位对应; 见 src/server/game/AI/ScriptedAI/ScriptedGossip.h:91)。
+#   4) ResetInstance.cpp:113/115 `SEND_GOSSIP_MENU(entry/DEFAULT, guid)` -> `SendGossipMenuFor(...)`。
+#   5) ResetInstance.cpp:131  `player->GetSession()->SendNotification("...")`
+#      -> `ChatHandler(player->GetSession()).SendNotification("{}", "...")`
+#      (新核心 WorldSession 上**没有** SendNotification, 等价物在 ChatHandler 上)。
+#   6) ResetInstance.cpp:147  `PlayerUnbindInstance(guidLow, mapid, diff, true, player)` -> 新签名
+#      + **难度改传循环下标 i**(详见下方"修复 (b)")。
+#   7) ResetInstance.cpp:167  `class ResetInsNPC : public CreatureScript("ResetInsNPC")` -> 同类同名
+#      (脚本名 = 线上 creature_template.ScriptName, 改名即静默失效)。
+#   8) MainFunc.cpp:528       `case MF_RESET_INSTANCE: sResetIns->AddGossip(pl, obj);`
+#      -> sMF->RegisterHandler(MF_RESET_INSTANCE, ...)。
+#   9) MainFunc.cpp:331       `case SENDER_RESET_INS: sResetIns->Action(pl, action); CloseMenu(pl);`
+#      -> sMF->RegisterSender(8888, ...)(= FunctionCollection.h:7 的 `#define SENDER_RESET_INS 8888`)。
+#
+# ★ 刻意**不**接手的一条(避免重复实现):
+#   MainFunc.cpp:564 `case MF_RESET_INSTANCE_ALL:` 在 B1 迁框架时**已经落地**于
+#   mod-zh-framework/src/MainFunc/MainFunc.cpp:503(走 `sCustomCommand->DoCommand(pl, ".instance unbind all")`)。
+#   本序位不重复注册, 否则会覆盖框架的处理器(RegisterHandler 是同 key 覆盖语义)。
+#
+# ★ 已修复的旧核心缺陷 (a): 副本绑定的 `save` 空指针解引用
+#   旧行为: `ResetInstance()` 的条件里直接 `save->GetDifficulty()`, 一旦某条绑定没有 save 就崩服。
+#   修复: 条件里加 `save &&`(跳过该条 = 与"没有可重置的绑定"同义)。
+#   影响面: 仅在数据异常时生效; 正常数据下行为逐字不变。回退: 删掉 `save &&`。
+#
+# ★ 已修复的旧核心缺陷 (b): 解绑难度传错, `-1` 时**索引越界写**
+#   旧行为: `PlayerUnbindInstance(guidLow, mapid, diff, true, player)` 传的是**入参 diff**,
+#     而外层循环用的是容器下标 `i`(第 i 个难度桶)。diff 合法(0..3)时两者相等, 看不出问题;
+#     但旧代码的 `diff == -1`(全难度)分支一旦可达, `Difficulty(255)` 会被拿去索引
+#     `playerBindStorage[guid]->m[255]`, 数组长度只有 `MAX_DIFFICULTY = 4` ⇒ 越界写, 必崩。
+#   修复: 传容器下标 `Difficulty(i)`, 与"从哪个桶里删"严格一致。
+#   影响面: 可达路径(0..3)逐字不变; 全难度分支由"崩服"变成"逐个解绑"。
+#   回退: 改回 `Difficulty(uint8(diff))`。
+#   ⚠️ 说明: 旧核心那个 `diff == -1` 分支在旧签名下**不可达**(getDiff 只产出 0..3 —— gossip 的
+#     action 是 `(diff << 24) | mapid`)。本模块把 `ResetInstance` 的难度形参改成 **int32**,
+#     让这个语义变得可表达、可测试; 数值行为与旧核心一致(实际永远走"指定难度"那条)。
+#
+# ★ 刻意保留的旧核心行为(不是缺陷, 别顺手改):
+#   1) `if (count > 25) continue;` 写在 `count++` **之前** ⇒ 实际最多显示 **26** 条(第 27 条起才跳)。
+#   2) `case 0`(普通难度)不加后缀 —— 旧核心此处有被注释掉的 `text += "[普通]";`, 原样不实现。
+#   3) `AddGossip` 结尾那句被注释掉的 `if (count == 1) ClearMenus();` 不实现(死代码不迁移)。
+#   4) `GetGossipText` 命中判据是"配置表里有 (mapid, diff) 且 DBC 里能找到该地图",
+#      两者缺一就返回空串 ⇒ 空串的条目**不显示**(旧行为)。
+#   5) `diff=1` 时按 `mapEntry->IsRaid()` 决定 "[25]" 还是 "[5H]"(旧核心的写法逐字保留)。
+#
+# ★ 本地化取名的加固(1 处):
+#   旧核心直接 `text = mapEntry->name[4];`(槽位 4 = zhCN)。DBCStorage 只填充**当前客户端语言**
+#   那一号槽位, 其余是 nullptr ⇒ 若在 enUS 数据上开服, `std::string(nullptr)` 是 UB(必崩)。
+#   本模块加 `LocaleName()`: 优先 name[4], 退 name[0], 再退空串(空串 ⇒ 该条目不显示, 与旧行为同义)。
+#
+# ★ 已知差异: 无(本序位没有"数值等价但丢一层"的情况)。
+#
+# ★ 依赖: framework 的 `sReq`(Notice/Golds/Check/Des)与 `sMF`(RegisterHandler/RegisterSender/
+#   ClearMenu/CloseMenu)。**没有**新增跨模块编译期依赖。
+#
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 点 NPC(ResetInsNPC) → 菜单只列出"已绑定且未在当前地图"的副本, 数量上限 26;
+#   2) 点一条已绑定副本 → 扣需求 + 该副本解绑 + 系统提示 "<副本名>已重置";
+#   3) **站在该副本里**点重置 → 只提示"请先离开副本！", 不扣需求(旧行为);
+#   4) 从主功能菜单(MF_RESET_INSTANCE)进去的同一条目, 行为与 NPC 路径一致(两条路由不重复执行);
+#   5) 未绑定任何副本 → 面板为空(旧核心此时会发出一个空菜单)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 43 MapMod(地图控制)—— ✅ active (2026-09-18)
+# ==================================================================================================
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/MapMod/{MapMod.h(95),MapMod.cpp(539)}
+#         + DataLoader.cpp:219 一行 `sMapMod->Load()`
+#
+# 六个能力(全由 `_属性调整_地图` / `_属性调整_地图_玩家` / `_地图装备控制` 三张表驱动):
+#   1) 地图级生物属性;  2) 进入需求(图/区域/地域);  3) 地图装备控制;
+#   4) 地图光环;        5) 区域触发器进入流程;      6) 离开副本后自动重置。
+#
+# 侵入面(9 条, 逐条 -> 新落点; 完整对照表见 src/MapMod/MapModHooks.cpp 文件头):
+#   1) DataLoader.cpp:219 `sMapMod->Load()`           -> WorldScript::OnLoadCustomDatabaseTable
+#      (与序位 42 同款; 本 Load 只查世界库, 不碰物品模板 ⇒ 不需要 Talisman 那个偏离)
+#   2) Creature.cpp:484/1690 `sMapMod->SetMod(c)`     -> **CreatureExtraModProvider 注册表**
+#      (CreateEntry 两处: UpdateEntry / Respawn)        由 combat 序位 26 CreatureMod 消费
+#   3) Player.cpp:8357 `OnEnterZone(this, newZone)`   -> PlayerScript::OnPlayerUpdateZone
+#   4) Player.cpp:8363 `OnEnterArea(this, newArea)`   -> PlayerScript::OnPlayerUpdateArea
+#   5) Player.cpp:12861 `CanEquipItem(...)`           -> PlayerScript::OnPlayerCanEquipItem
+#   6) MiscHandler.cpp:1029 `PopOrTele(this, trig)`   -> AreaTriggerScript::OnTrigger
+#   7) Rank.cpp:120 / 242 `OnEnterMap(this)`          -> **MapEnterChecker 注册表**
+#      (chars 序位 40 Rank 的两处 [待办 2] 已在本序位接线)
+#   8) MapMod.cpp:492 MapModPlayerScript::OnMapChanged-> PlayerScript::OnPlayerMapChanged
+#   9) MapMod.cpp:529 MapModPlayerScript::OnUpdateZone-> PlayerScript::OnPlayerUpdateZone
+#
+# ★ 三处新增的"跨模块薄钩子"(全加在 mod-zh-base 的 CommonFunc, 因领域模块禁止互相 #include):
+#   `CreatureExtraModProvider` / `AreaTriggerHandler` / `MapEnterChecker`
+#   —— 都是"回调化原则"的产物: base 提供中立数据块 + 注册点, 由拥有数据的模块注册。
+#   前两个是**本序位新增**(MapMod 注册提供器 / 供序位 46 等抢占); 第三个是**序位 40 待办的归口**。
+#
+# ★ 与 combat 序位 26 的关系(本序位唯一一处改别的模块):
+#   旧核心那两个写入方共用同一批 `C_xxx` 字段, 调用顺序固定:
+#       sMapMod->SetMod(creature)      // 地图级(本序位)
+#       sCreatureMod->SetMod(creature) // 生物级(序位 26), 无条件覆写全部字段
+#   ⇒ 两级都命中时**生物级整行覆盖地图级整行**。
+#   `CreatureMod` 因此做了一处**向后兼容的改动**: `_applied` 的 value 从
+#   `CreatureModTemplate const*` 改成 `CreatureModTemplate`(值), 并新增
+#   `ResolveTemplate()` —— "生物级没命中才问地图级"。未装载本模块时行为与改动前逐字相同。
+#   ⚠️ 顺带修了一个**旧核心就有、但只有地图级才暴露**的丢失: 旧地图级会写 `C_HpMod`,
+#      而 `CreatureMod` 原来的实现不读 `hpMod`(生物级的旧 SetMod 恒写 1)
+#      ⇒ 地图级配的 `生命值倍率` 会被静默丢掉。现已在 ApplyOnSelectLevel 里乘上去。
+#
+# ★ 已知差异(5 条, 其中 [1] 已于 2026-09-19 闭环; 逐条见 MapMod.h 文件头):
+#   [1] `副本挑战等级`(旧 `Map::challengeLv`)新核心没有
+#       → ✅ **2026-09-19 已闭环**(B5 内部跨模块待办): 值改由 mod-zh-base 的中立注册表提供 ——
+#         `sCF->GetMapChallengeLevel(Map*)`(B5 序位 46 Challenge 在 `OnLoadCustomDatabaseTable`
+#         里注册, 未注册时返回 0)。本序位的 **6 个消费点**已全部改读它
+#         (ResolveTemplate / OnEnterMap / OnEnterZone / OnEnterArea / ReApplyMapAura / ResetOnLeave)
+#         ⇒ `副本挑战等级 != 0` 的行现在会命中。
+#         ⚠️ ResetOnLeave 那一处读的是**已经离开的那张图**的挑战等级, 而那张图的 `Map*` 可能已
+#            销毁(实例卸载)⇒ 不能现取, 由 `LastMapInfo` 在**快照那一刻**抄下来(见 MapMod.h)。
+#         ⚠️ 关掉 Challenge 模块(`-DDISABLED_AC_MODULES`)⇒ 提供器未注册 ⇒ 恒返回 0 ⇒
+#            行为与迁移前完全一致(回到"只命中 `副本挑战等级 == 0` 的行")。
+#         ⚠️ 取值一律在**任何模块锁之外**(Challenge 内部要取它自己的 `_stateMutex`; 两把锁不嵌套)。
+#   [2] `是否加载原掉落`(false 时阻止原掉落)**不实现** —— 新核心的掉落钩子是 After,
+#       加载已完成, 拦不住(与序位 26 同款结论)。列照建(线上表本来就有), 只是不生效。
+#   [3] 区域触发器的"进入确认弹窗"**折叠为一次即时校验**(迁移铁律 4: 不复用旧
+#       `CommonFunc::SendAcceptOrCancel` 的假 gossip 面板 + menuId 核心分派)。
+#       玩家可感知: 不再有"确认"这一步; 达标直接扣需求 + 传送, 不达标改为聊天提示。
+#   [4] `areatrigger_scripts` 每触发器**只能绑一个脚本**(ScriptMgr 查表取单条), 而旧核心是在
+#       HandleAreaTriggerOpcode 末尾对**所有**触发器无条件兜底。新核心只能覆盖"被显式绑定"的
+#       ⇒ sql/base 用 `areatrigger_teleport` JOIN `_属性调整_地图` 只绑"目标图配了进入需求"的
+#       那一小撮(本序位唯一一处写内核表的数据, 说明见 SQL 文件内注释)。
+#   [5] 离开副本后的重置判定: 旧核心读 `player->LastMap`(自定义字段, 在 TeleportTo 里赋值);
+#       新核心没有 ⇒ 本模块自管 `_lastMap`(进图时记下当前图, 下次进图它就是"上一张图")。
+#
+# ★ 两处"旧值自管"(核心给的参数不同造成的, 不是笔误):
+#   a) `OnPlayerUpdateZone` **不给旧 zone**, 且核心的调用点是无条件的(同 zone 的强制刷新也会
+#      走到, 如 MovementHandler.cpp:276 的传送落地) ⇒ 旧的 `m_zoneUpdateId != newZone` 守卫由
+#      本模块 `_lastZone` 自管。**不补这个守卫会每 tick 重复扣需求**, 这是本序位最容易踩的坑。
+#   b) `OnPlayerUpdateArea` **给了** oldArea(在 `m_areaUpdateId = newArea` 之前触发) ⇒ 旧守卫
+#      `m_areaUpdateId != newArea` 直接写成 `oldArea == newArea → return`, 无需状态。
+#
+# ★ 已修复的旧核心缺陷 (c): `RemoveItem` 里的事务被内层同名变量遮蔽
+#   旧代码在 else 分支里又声明了一次 `SQLTransaction trans = CharacterDatabase.BeginTransaction();`,
+#   遮蔽函数开头那个 ⇒ 那次 `DeleteFromInventoryDB` / `SaveToDB` 落进一个**永不提交**的事务,
+#   靠 `MailDraft::SendMailTo` 内部再存一遍才碰巧没出问题(同一件物品写两次库)。
+#   修复: 直接用外层 trans, 一次事务到底。回退: 把内层声明加回去。
+#
+# ★ 与序位 42 同源的两处修复 + 一处加固(在 `MapMod::ResetInstance` 里, 与 `ResetIns::ResetInstance`
+#   是**两个不同的函数**, 但收尾的解绑逻辑同源):
+#   (a) `save` 空指针(条件里加 `save &&`);  (b) 解绑难度改传容器下标 i(`-1` 时不再越界写);
+#   加固: `mapEntry->name[4]` 直取 zhCN 的 UB ⇒ 换成 LocaleName()(优先 name[4] → name[0] → 空串)。
+#
+# ★ 库表: 3 张, **全部零迁移**(CONVENTIONS.md §4.5/§4.6)
+#   `_属性调整_地图`(35 列, 旧英文名 `_map` 不迁移; **只读中文表**)
+#   `_属性调整_地图_玩家`(4 列)
+#   `_地图装备控制`(★ **18 列**)—— ⚠️ **更正(2026-09-22)**: 原写"刻意不建表, 登记在
+#       sql/base/verify_exempt.txt / 20 列 / 无法据旧代码写出列名唯一的 CREATE" —— **全错**。
+#       现**已建表**(`mod_zh_instance_world.sql`), 豁免登记已移除。
+#       旧 SELECT 确实把 `戒指`/`饰品` 各取两次(FINGER1/2、TRINKET1/2 共用同一列), 但
+#       **MySQL 只禁止"建表"时重名列, "SELECT 里同一列出现两次"完全合法** ⇒ 按**去重后的
+#       18 个唯一列**建表即可; 代码那条 20 项 SELECT 会自动把 `戒指`/`饰品` 各取两遍
+#       (`fields[10]`/`fields[11]` 同列同值)。`verify_module.py [6]` 实测报 `✔ _地图装备控制(18 列)`。
+#   ⚠️ `_属性调整_地图` 的列名 `地域ID`/`区域ID` 与旧代码字段名 `Zone`/`Area` 是**交叉**的
+#      (`Zone = fields[2]`、`Area = fields[1]`), 而线上值按旧代码的**用法**填 ⇒ 照抄, 不要"修"。
+#
+# ★ 跨批次待办(刻意不实现, 不要误当成漏掉):
+#   旧 `MapModPlayerScript::OnMapChanged` 的 `player->InitMapTempItems(...)` / `sEM->Update(...)`
+#   与 `OnUpdateZone` 的 `player->InitAreaTempItems(...)` 都属 **EquipmentManager(B6 序位 55)**。
+#   落地后在 MapMod.cpp 的 `MapMod::OnPlayerMapChanged`(已留注释)与 MapModHooks.cpp 的
+#   `OnPlayerUpdateZone`(已留注释)补调。
+#
+# ★ 依赖: framework 的 `sReq`(Check/Des)。跨模块接缝走 mod-zh-base 的 CommonFunc(见上),
+#   另有**出向**依赖: combat 序位 26 与 chars 序位 40 各改了一处来消费本序位提供的注册表。
+#
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 地图级生物属性: 在一张配了 `_属性调整_地图` 的图里刷怪, 确认等级/血量(含 `生命值倍率`)/
+#      护甲/抗性/攻击间隔/额外掉落/击杀奖励/击杀公告都对; 同一只怪在生物级表里有行时,
+#      **验证生物级整行覆盖地图级整行**(旧语义);
+#   2) 进入需求: 达标进图扣需求, 不达标被送回炉石点并收到提示;
+#      ⚠️ 换区只扣一次 —— 站在同区域里等几个 zone tick, 确认不会重复扣(见上"不补守卫会重复扣");
+#   3) 地图装备控制: 穿违禁部位装备进该图, 装备被邮寄回("遗失的物品"); 背包满时也走邮寄;
+#   4) 区域触发器: 踩"目标图配了需求"的触发器 —— 达标直接传送(无确认框), 不达标只提示;
+#      **未配需求的触发器行为完全不变**(走核心原生流程);
+#   5) 离开副本后重置: 配了 `离开副本后是否重置` 的副本, 出来时收到"<副本名>已重置"并解绑;
+#   6) Rank 联动: 升级到某个临界等级后, 若当前图的需求变成"不满足", 会被送回炉石点
+#      (旧 Rank.cpp:120 的行为); 登录时的同款复检(Rank.cpp:242)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 44 Deadline(限时模式)—— ✅ active (2026-09-18)
+# ==================================================================================================
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/Deadline/{Deadline.h(30),Deadline.cpp(169)}
+#         + DataLoader.cpp:236 一行 `sDeadline->Load()`
+#         + **核心侵入 2 处**: Map.cpp:519(SetActive)、Map.cpp:856-878(倒计时 tick)
+#
+# 玩法(全部由 `_副本_限时模式` 一张表驱动, 8 列):
+#   进图激活倒计时 -> 每 tick 扣减 -> 跨整分钟刷新世界状态 + 广播剩余分钟 ->
+#   倒计时耗尽 = 失败(广播 + 世界状态清零) / 杀掉 `通关需击杀生物ID` = 通关(发奖 + 召唤物体 + 广播)
+#
+# 侵入面(5 条, 逐条 -> 新落点; 完整对照表见 src/Deadline/DeadlineHooks.cpp 文件头):
+#   1) DataLoader.cpp:236 `sDeadline->Load()`          -> WorldScript::OnLoadCustomDatabaseTable
+#   2) Map.cpp:519 `sDeadline->SetActive(this)`        -> PlayerScript::OnPlayerMapChanged 的**末尾**
+#      (在 Map::AddPlayerToMap 里, 紧跟 OnPlayerEnterMap)   ★ 顺序敏感, 见下 [要点 1]
+#   3) Map.cpp:856-878 倒计时 tick(Map::Update 内)     -> AllMapScript::OnMapUpdate + 模块自管状态
+#   4) Deadline.cpp:128 OnCreatureKill                 -> PlayerScript::OnPlayerCreatureKill
+#                                                          + OnPlayerCreatureKilledByPet(★ 见 [要点 2])
+#   5) Deadline.cpp:143 OnMapChanged                   -> PlayerScript::OnPlayerMapChanged
+#
+# ★ 要点 1: 旧核心的"限时状态"是挂在 `Map` 上的 4 个自定义字段
+#   `countDown` / `deadlineActive` / `deadlineFailed` / `minuteCountDown`(旧 Map.h:282-285)。
+#   新核心没有这些字段, 本项目铁律"核心零改动"也不允许加 ⇒ 本模块自管一份**按 Map 实例索引**
+#   的状态表(`_states`, 与 combat 序位 21 ZoneAura 的计时器表同一手法), 在
+#   `AllMapScript::OnDestroyMap` 里 erase。
+#   ⚠️ `minuteCountDown` 的初值是 `60 * IN_MILLISECONDS`(**不是 0**)—— 语义是"激活后第一个整分钟
+#      到达时才播报", 而不是进图立刻播报; 且旧 `SetActive` **不重置**它。逐字保留。
+#   ⚠️ `SetActive` 必须挂在本模块 `OnPlayerMapChanged` 的**末尾**而不是
+#      `AllMapScript::OnPlayerEnterAll`: 旧顺序是 `OnPlayerEnterAll -> OnMapChanged -> SetActive`,
+#      而新核心 `OnPlayerEnterAll` 在 `OnMapChanged` **之前**(AllMapScript.cpp:184-193)。
+#      放进 OnPlayerEnterAll 会让玩家进图时多播一次"剩余 N 分钟"
+#      (旧 OnMapChanged 在 `countDown == 0` 时直接 return, 此时 countDown 已被激活成非 0)。
+#      挂在 OnMapChanged 末尾则顺序与旧核心逐字一致(该钩子的分发点全仓只有 AllMapScript.cpp:193
+#      一处, 与旧 `OnMapChanged` 一一对应)。
+#
+# ★ 要点 2: 击杀钩子要接**两个**(旧核心只有一条路, 新核心拆成了两条)
+#   旧 `Unit::Kill` 在"宠物/图腾击杀"(旧 Unit.cpp:16894)与"玩家直接击杀"(:16915)两种情况下都会调
+#   `sScriptMgr->OnCreatureKill(ownerOrKiller, killedCre)` ⇒ 宠物打死目标怪**同样发奖**。
+#   新核心把这两条路拆成了 `PlayerScript::OnPlayerCreatureKill`(Unit.cpp:14242)与
+#   `OnPlayerCreatureKilledByPet`(Unit.cpp:14046)⇒ 两个都接, 都转发到同一个 `Deadline::OnCreatureKill`。
+#   ⚠️ 只接前者 = "宠物击杀拿不到通关奖励"的静默功能缺失(无编译错误、无运行时报错)。
+#
+# ★ 已知差异(4 条, 其中 [1] 已于 2026-09-19 闭环):
+#   [1] `副本挑战等级`(旧 `Map::challengeLv`, 在旧 `InstanceMap::AddPlayerToMap` 里由第一个进本玩家
+#       的 `player->ChallengeLv` 赋值)新核心没有
+#       → ✅ **2026-09-19 已闭环**(B5 内部跨模块待办): 值改由 mod-zh-base 的中立注册表提供 ——
+#         `sCF->GetMapChallengeLevel(Map*)`(B5 序位 46 Challenge 注册, 未注册时返回 0)。
+#         本序位的 **4 个消费点**已全部改读它:
+#           SetActive / Reward / SetWorldState 三处的匹配(经 `FindTemplate` 的 `challengeLv` 形参)
+#           + `OnCreatureKill` 那处**独立**的匹配(只判 生物ID + 挑战等级, 见 [4])。
+#         ⇒ `副本挑战等级 != 0` 的行现在会命中。原先集中写在匿名命名空间的
+#           `DEADLINE_CHALLENGE_LV` 常量已**删除**。
+#         ⚠️ `FindTemplate` **不在内部取值**, 改由三个调用方在**加锁之前**算好传进来 ——
+#            `FindTemplate` 总在 `_dataMutex` 内被调, 而取值口内部要取 Challenge 的 `_stateMutex`,
+#            在锁内取就是"两把锁嵌套"(house style: 绝不嵌套)。
+#         ⚠️ 关掉 Challenge 模块(`-DDISABLED_AC_MODULES`)⇒ 提供器未注册 ⇒ 恒返回 0 ⇒
+#            行为与迁移前完全一致(回到"只命中 `副本挑战等级 == 0` 的行")。
+#   [2] 失败时旧核心在 tick 里 `return` 掉 `Map::Update` 的剩余语句(同一次 Update 里的
+#       `sEvent->Update` / 竞技场 / 区域光环计时器都不再执行); 新架构的 tick 在
+#       `AllMapScript::OnMapUpdate` 钩子里, 钩子返回后核心必然继续 ⇒ **这一次多跑无法阻止**。
+#       影响面: 只在"失败的那一 tick"多跑一次, 可忽略。
+#   [3] `SetActive` 开头那两行难度门控在旧核心是**注释状态** ⇒ 限时对所有难度生效, 本模块不实现
+#       难度门控(逐字保留旧状态)。
+#   [4] 匹配条件不对称(旧核心原样, **不要"顺手修正"**):
+#         Reward()         判 地图ID + 挑战等级 + 难度;
+#         SetActive()/SetWorldState() 同上;
+#         OnCreatureKill() 只判 生物ID + 挑战等级(既不判地图也不判难度),
+#                          且**完全不检查本图是否处于限时中**(只要图里死了配置的 entry 就发奖)。
+#
+# ★ 线程安全(全项目级红线, 见 MIGRATION_PROGRESS §6.2):
+#   `AllMapScript::OnMapUpdate` 由 MapUpdater 的 N 个 worker 线程**并行**调用(每张图一个线程)
+#   ⇒ 逐地图状态用 `_stateMutex` 保护; 临界区只做"读改写 + 拷出决策", 真正的
+#   Announce / SetWorldState(遍历玩家发包)放锁外。配置表用 `_dataMutex`(同 42/43)。
+#   **两把锁绝不嵌套**(需要两者时先取一个、拷出、放锁, 再取另一个)。
+#
+# ★ 一处新核心侧的加固(不是行为改动):
+#   `sString->Format` 用的是它**自己的静态缓冲区**(MyString.cpp:31 `static char str[2048]`),
+#   而倒计时播报发生在**并行的地图线程**里 ⇒ 调用点立刻把结果拷成 `std::string` 再交给 Announce,
+#   把竞争窗口压到最小(旧核心也有这个竞争, 只是窗口更大; 影响面仅偶发一条播报文字错乱)。
+#   另: Announce 内部用 `PSendSysMessage(std::string_view)` 重载 —— 新核心的
+#   `PSendSysMessage(char const* fmt, ...)` 模板会把文案当**格式串**解释(文案含 `{}` 会炸)。
+#
+# ★ 库表: 1 张, **零迁移**(CONVENTIONS.md §4.6 旧核心只有中文名)
+#   `_副本_限时模式`(8 列, 旧英文名 `_deadline` 不迁移): 地图ID / 时间(分钟) / 通关奖励模板ID /
+#   通关需击杀生物ID / 副本挑战等级 / 事件状态ID / 通关召唤物体ID / 副本难度。
+#   ⚠️ `副本挑战等级` 建表用**有符号 INT**(旧代码 `fields[4].GetInt32()`, -1 是常见配置值)。
+#
+# ★ 依赖: framework 的 `sRew`(Reward); base 的 `sString`(4 条 STR_DEADLINE_* 文案)与
+#   `sSwitch`(`ST_DEADLINE_TIME_NOTICE = 40` 时间提醒开关)。无跨模块代码改动
+#   (本序位**未**改任何别的模块 —— 与序位 43 不同)。
+#
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 进一张配了限时的图 ⇒ 立刻收到"限时开始"且世界状态显示总分钟数;
+#   2) 若在**同一次进图**里既激活又播报, 说明 SetActive 的顺序挂了(见 [要点 1]) —— 正常应只有
+#      "限时开始"一条, 不应出现"剩余 N 分钟";
+#   3) 每分钟收到一次"剩余 N 分钟"且世界状态同步(关掉 `ST_DEADLINE_TIME_NOTICE` 后只剩世界状态);
+#   4) 倒计时耗尽 ⇒ "限时失败" + 世界状态归零; 之后再有人进图仍会重播"限时失败"(旧行为);
+#   5) 杀掉 `通关需击杀生物ID` ⇒ 发奖(队伍成员各一份)+ 尸体位置出现 `通关召唤物体ID` + "通关成功";
+#      ⚠️ **用宠物打死也要发奖**(见 [要点 2]);
+#   6) 同一张图的**两个副本实例**互不影响(各有一份状态, 这是"按 Map* 索引"的意义);
+#   7) 地图销毁(副本重置/卸载)后再进同一张图 ⇒ 倒计时重新开始(状态已 erase)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 45 InstanceDieTele(副本死亡传送)—— ✅ active (2026-09-18)
+# ==================================================================================================
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/Instance/InstanceDieTele.{h(21),cpp(57)}
+#         + DataLoader.cpp:241 一行 `sInstanceDieTele->Load()`
+#         + **5 处核心侵入**(MapManager.cpp:111 / Map.cpp:2663 / :2674 / :2699 / :2705)
+#
+# 玩法: 一张 `_副本_死亡传送`, 两个能力 ——
+#   1) **副本死亡传送**(已迁移): 玩家在**副本图**里释放尸体时, 若该图在表里有行, 就传送到本阵营
+#      配的坐标点(坐标来自共享表 `_模板_坐标`)+ 复活 + 把尸体转成骨头, 跳过跑尸与墓地;
+#      没配 ⇒ 维持核心默认的"找最近墓地 + 送墓地"。
+#   2) `是否唯一`(**不可表达**, 见 [已知差异 1]): 旧核心拿它去改内核的副本进入检查。
+#
+# 侵入面(逐条 -> 新落点, 完整版见 InstanceDieTele.h 文件头):
+#   1) DataLoader.cpp:241   sInstanceDieTele->Load()
+#      -> `WorldScript::OnLoadCustomDatabaseTable`。**只按中文表名 `_副本_死亡传送` 读**。
+#   2) Player.cpp:6211      sInstanceDieTele->Tele(this)
+#      (在 `Player::RepopAtGraveyard` 里, **紧跟** `sEvent->DiedTele(this)` 之后)
+#      -> `PlayerScript::OnPlayerCanRepopAtGraveyard`。★ 这是本序位唯一需要动脑的一条, 见 [要点 1]。
+#   3) MapManager.cpp:111   `Unique(id)` ⇒ 复用同一副本实例   -> ✗ 不可表达([已知差异 1])
+#   4) Map.cpp:2663         `Unique(id)` ⇒ 跳过"人数已满"     -> ✗ 不可表达([已知差异 1])
+#   5) Map.cpp:2674         `Unique(id)` ⇒ 跳过"进度中(raid)" -> ✗ 不可表达([已知差异 1])
+#   6) Map.cpp:2699         `Unique(id)` ⇒ 跳过"无队伍拒入"   -> ✗ 不可表达([已知差异 1])
+#   7) Map.cpp:2705         `Unique(id)` ⇒ 跳过"队伍不匹配"   -> ✗ 不可表达([已知差异 1])
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 1] `OnPlayerCanRepopAtGraveyard` 是"最顶部 + 布尔否决"钩子, 返回值必须取反
+#
+#   新核心 `Player::RepopAtGraveyard()`(Player.cpp:4994) 的结构:
+#       :4999  zone = ...;
+#       :5001  if (!sScriptMgr->OnPlayerCanRepopAtGraveyard(this)) return;   ← 唯一插手点(最顶部)
+#       :5006  AREA_FLAG_NEED_FLY / 掉出地图 ⇒ ResurrectPlayer(0.5) + SpawnCorpseBones
+#       :5012  GetClosestGraveyard(...)        :5026 m_deathTimer = 0;
+#       :5030  if (ClosestGrave) TeleportTo(...)  :5046 RemovePlayerFlag(OUT_OF_BOUNDS)
+#   旧核心的插入点在**中段**(`m_deathTimer = 0` 之后、送墓地之前), 语义是
+#   `if (Tele(this)) return;`(命中就提前返回)。
+#   ⇒ 新写法是 `return !sInstanceDieTele->Tele(player);` —— **Tele 成功 ⇒ false = 拦下核心的
+#     默认送墓地流程**; Tele 失败 ⇒ true = 放行。
+#   ⚠️⚠️ **Tele 失败必须返回 true**: 写成"返回 false"会让没配死亡传送的副本里玩家释放尸体后
+#      什么都不发生(既不复活也不送墓地), 卡在尸体状态 —— 本序位最容易写错的一处。
+#   被跳过的 4 段语句**逐句核对过等价**(详见 InstanceDieTele.h ★ 1):
+#     a) NEED_FLY 的 `ResurrectPlayer(0.5)` 会被 Tele 自己的 `ResurrectPlayer(1.0)` 整体覆写;
+#     b) `m_deathTimer = 0` —— `ResurrectPlayer()` 内部就置 0(Player.cpp:4569), 且该计时器的自动
+#        复活分支要求**非副本图**(PlayerUpdates.cpp:359), 而本路径只在副本图触发 ⇒ 双重无关;
+#     c) 找墓地/送墓地/`SMSG_DEATH_RELEASE_LOC` 正是本功能要取代的默认行为 ⇒ 必须跳过;
+#     d) `RemovePlayerFlag(OUT_OF_BOUNDS)` —— 旧核心那条 return 也在它之前 ⇒ 一致。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 2] 与序位 47 CustomEvent 的**注册顺序**(落地 47 时必须遵守, 否则行为静默改变)
+#
+#   旧核心顺序固定: `sEvent->DiedTele`(CustomEvent)先, 本序位后(命中即 return)。
+#   新架构两个钩子都挂在 `PLAYERHOOK_CAN_REPOP_AT_GRAVEYARD` 上, 而
+#   `CALL_ENABLED_BOOLEAN_HOOKS`(ScriptMgrMacros.h:76-80)是**按 EnabledHooks 顺序遍历、遇到
+#   返回 false 的立刻 return false** ⇒ **注册在先的吃掉机会, 注册在后的根本不会被执行**。
+#   而 `EnabledHooks[v].emplace_back(script)`(ScriptMgr.h:791)按 `new XxxScript()` 的顺序追加
+#   ⇒ **顺序 = ScriptLoader.cpp 里 `AddSC_zh_instance_*()` 的调用顺序**, 完全可控。
+#   ⇒ **47 落地后, `Addmod_zh_instanceScripts()` 里 CustomEvent 必须排在 InstanceDieTele 之前**
+#     (ScriptLoader.cpp 的注释里已留 TODO)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [已知差异](无法在"核心零改动"下等价实现)
+#
+#   [1] `是否唯一`(旧 `Unique()`)的两组内核效果**不可表达** —— 旧核心把判断插进了 5 处核心代码,
+#       而新核心这几处都没有可插入的钩子:
+#         * `MapMgr::CreateMap`(MapMgr.cpp:114-121)只有 `CreateInstanceForPlayer` 一条路,
+#           没有"复用已有实例"的分支, 也没有回调;
+#         * `InstanceMap::CannotEnter`(Map.cpp:1932 起, 是 `Map::CannotEnter` 的虚函数 override)
+#           在模块侧无法子类化(`InstanceMap` 由核心直接 new);
+#         * 唯一相邻的 `PlayerScript::OnPlayerCanEnterMap` 位置**早于**上述检查(MapMgr.cpp:164),
+#           且语义是**否决**(返回 false ⇒ `CANNOT_ENTER_UNSPECIFIED_REASON`), **不能放行**。
+#       ⇒ 本模块照常装载 `是否唯一` + 保留 `Unique()` 取值口(便于逐字对照旧核心 / 将来上游若补
+#         钩子可直接接), 但**模块内无消费点**; `Load()` 对 `是否唯一 = 1` 的行打 `LOG_WARN`,
+#         让缺口在开服日志里可见, 不被静默遗忘(不"装了等于没装")。
+#       ⚠️ 上线核对: 那些 `是否唯一 = 1` 的地图 id 在新核心 `MapEntry` 里**是不是 dungeon**?
+#          * 若**不是** dungeon ⇒ `MapMgr::PlayerCannotEnter` 在
+#            `if (!entry->IsDungeon()) return Map::CAN_ENTER;`(MapMgr.cpp:130)直接放行, 且
+#            `MapMgr::CreateMap` 也不会建实例 ⇒ 旧 `Unique` 的两组效果**天然成立**, 这条差异自动
+#            消失(连这个配置都不需要)。
+#          * 只有"既是 dungeon、又配了 `是否唯一 = 1`"的图才真正受影响 ⇒ 需人工决策
+#            (改 DBC 让该图非 dungeon, 或接受"人数/队伍/进度检查仍然生效")。
+#
+#   [2] `posId = 0` 时仍查坐标表(旧核心原样): 若线上 `_模板_坐标` 里存在 `坐标ID = 0` 的行, 则
+#       **所有**副本图的死亡都会被重定位到那一行(不论该图有没有配 `_副本_死亡传送`)。
+#       看着像隐患, 但不是"必然不工作" ⇒ 不"顺手修正", 逐字保留。
+#       上线核查: `SELECT * FROM _模板_坐标 WHERE 坐标ID = 0;` —— 空集即无此隐患。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 库表: 1 张, **零迁移**(CONVENTIONS.md §4.5: 旧核心有中英双分支 ⇒ 沿用中文名、不 DROP)
+#   `_副本_死亡传送`(4 列, 旧英文名 `_instance` 不迁移): 地图ID / 联盟死亡传送坐标ID /
+#   部落死亡传送坐标ID / 是否唯一。后两列是 `_模板_坐标`.`坐标ID` 的外键式引用(不建真实外键)。
+#   ⚠️ `是否唯一` 建表用 TINYINT(1)(旧代码 `fields[3].GetBool()`)。
+#
+# ★ 依赖: framework 的 `sCustomScript->GetCoord()`(共享坐标表 `_模板_坐标`, 由 B1 序位 12
+#   `CustomScript::LoadCoordinates()` 装载)。**本序位未改任何别的模块**(与序位 43 不同) ——
+#   只是**读**了 framework 的接口。
+#   ⚠️ 与旧核心的差异: 旧核心读全局 `PosMap`(旧 `Event::LoadPos()` 填充, DataLoader.cpp:251
+#      启动时无条件执行); 新架构改读 framework 的同一张表 ⇒ 语义等价, 不算差异
+#      (这正是 §4.2 那条"不要重写第二份语义不同的版本"的要求)。两侧都是启动时无条件装载,
+#      而坐标只在"玩家死亡"时才读 ⇒ 装载顺序天然满足。
+#
+# ★ 线程安全: 配置表 `_teleMap` 由 Load() 单线程写、之后只读, 读写都用 `_dataMutex`(house style
+#   同 42/43/44); 临界区只做一次哈希查找 + POD 拷贝, `TeleportTo/ResurrectPlayer/SpawnCorpseBones`
+#   (会回调脚本、发包)一律在锁外。**本序位没有逐角色/逐地图状态** ⇒ 不需要 Logout/DestroyMap 清理。
+#
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 进一张配了 `_副本_死亡传送` 的副本 → 正常死亡 → 释放尸体 ⇒ **立刻**出现在配置的坐标点、
+#      已复活、尸体变成骨头(**不**出现在墓地);
+#   2) 联盟与部落分别验证 ⇒ 各走 `联盟死亡传送坐标ID` / `部落死亡传送坐标ID`;
+#   3) ⚠️ **没配**该表的副本里死亡释放 ⇒ 行为与官方一致(去最近墓地)。**这条必须测** ——
+#      它验证了"Tele 失败要返回 true"(见 [要点 1]), 写反了这里会卡尸体;
+#   4) 在**非副本图**(野外)死亡释放 ⇒ 完全不受影响(`Instanceable()` 为假直接返回 false);
+#   5) 传送目标跨图(坐标行的 `地图ID` 与当前图不同)时也能正确落点(旧核心就是跨图传送);
+#   6) 开服日志里若出现 `是否唯一=1 ... 不生效` 的 WARN ⇒ 按 [已知差异 1] 的上线核对走一遍,
+#      确认这些地图在 MapEntry 里是不是 dungeon;
+#   7) `SELECT * FROM _模板_坐标 WHERE 坐标ID = 0;` 必须为空(见 [已知差异 2]);
+#   8) ⚠️ 序位 47 CustomEvent 落地后: 一张既在 `_事件` 又在 `_副本_死亡传送` 里的图, 死亡时应走
+#      **事件传送**(旧核心顺序) ⇒ 若走了副本死亡传送, 说明 ScriptLoader.cpp 的调用顺序反了。
+# ==================================================================================================
+
+ResetInstance|MainFunc,Requirement|B5|42|active
+MapMod|Requirement|B5|43|active
+Deadline|Reward,String,Switch|B5|44|active
+InstanceDieTele|Scripts|B5|45|active
+
+# ==================================================================================================
+# 序位 46 Challenge(挑战模式 + 闯关模式) —— ✅ active (2026-09-18)
+#
+# 旧核心: Custom/Challenge/challenge.{h,cpp}(42+388) + stage.{h,cpp}(25+198) = 653 行
+#   ⚠️ 旧核心把这两半算成**一个序位**(同一个目录、同一张 DataLoader 装载段) ⇒ 本模块同样一起
+#      交付: 挑战模式 = Challenge.{h,cpp}+ChallengeHooks.cpp; 闯关模式 = Stage.{h,cpp}+StageHooks.cpp。
+#
+# 六个能力:
+#   1) 挑战模式(选难度并整队传送进本)  —— `_副本_挑战模式`(4 列)驱动;
+#   2) 挑战难度绑定 + 重置(菜单里的"重置该难度") + 副本双难度重置(`sCF->ResetInstance` 0/1 各一次);
+#   3) 队伍跟随(队长已在目标图 ⇒ 直接按队长那份挑战等级进本, 不弹菜单);
+#   4) 队伍聊天前缀("当前档菜单文本 + 玩家消息", 旧 ChatHandler.cpp:464);
+#   5) 闯关模式(关卡台 NPC: 对话选关 → 召唤生物组 → 全清 → 在击杀者脚下召唤通关物体 → 下一关);
+#   6) 闯关地图的人数门控(超员送回墓地 / 只剩一人时重置关卡台 AI)。
+#
+# --------------------------------------------------------------------------------------------------
+# 侵入面 12 条 -> 落点
+#
+#   旧调用点                                                    | 新落点
+#   ------------------------------------------------------------|----------------------------------
+#   DataLoader.cpp:222  sChallengeMod->Load()                   | WorldScript::
+#   DataLoader.cpp:226  sStage->Load()                          |   OnLoadCustomDatabaseTable
+#   Map.cpp:2721-2724   if (challengeLv == 0) challengeLv =     | AllMapScript::OnPlayerEnterAll
+#                         player->ChallengeLv; player->... = 0;  |   ★ 必须早于所有 OnPlayerMapChanged
+#   MiscHandler.cpp:1028 `if (!AddGossipOrTele(...)) PopOrTele` | sCF->RegisterAreaTriggerHandler
+#   MiscHandler.cpp 回执 ChallengePlayerScript::OnGossipSelect  | PlayerScript::OnPlayerGossipSelect
+#   ChatHandler.cpp:464 `GetPlayer()->ChallengeLv > 0` 前缀     | PlayerScript::OnPlayerCanUseChat
+#                                                               |   (..., Group*)  ★ 必须按 type 过滤
+#   Player.h:1319       uint32 ChallengeLv(自定义字段)          | Challenge.cpp 的 `_pendingLv`
+#   Map.h:288           uint32 challengeLv (自定义字段)         | Challenge.cpp 的 `_mapLv`
+#   stage.cpp:68  StageNPC(CreatureScript "StageNPC")           | CreatureScript("StageNPC") 同名
+#     :110 StageNPCAI(SummonList/JustSummoned/Reset/            | StageHooks.cpp 的 StageNPCAI
+#          MoveInLineOfSight/SummonedCreatureDies)              |
+#   stage.cpp:159 StagePlayerScript::OnMapChanged               | PlayerScript::OnPlayerMapChanged
+#   Creature.h:459-460  uint32 stage / bool summonsClear        | Stage.cpp 的 `_creatureState`
+#   —— 新架构新增的两处清理                                       | AllMapScript::OnDestroyMap
+#                                                               | AllCreatureScript::OnCreatureRemoveWorld
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 1] 挑战等级这条链的**方向反了** —— 本序位是"供值方", 26/43/44 是"取值方"
+#
+#   序位 26(combat CreatureMod)、43(MapMod)、44(Deadline)在迁移时都把 `Map::challengeLv` 一律
+#   按 **0** 处理(见各自 features 的 [已知差异 1]), 因为新核心没有这个概念。
+#   本序位落地后, 由 **mod-zh-base 的第四个薄钩子**把它接回来:
+#       base:   `using MapChallengeLevelProvider = std::function<uint32(Map*)>;` +
+#               `sCF->GetMapChallengeLevel(map)`(未注册时返回 0 ⇒ 关掉本模块 = 回到迁移前行为)
+#       instance: `sChallenge->RegisterProviders()` 里注册(读 `_mapLv`, 只取一次叶子锁)
+#   ✅ **2026-09-19 已完成接线**(B5 内部跨模块待办 1): combat 序位 26 CreatureMod、
+#   instance 序位 43 MapMod、instance 序位 44 Deadline 三处**全部改读** `sCF->GetMapChallengeLevel(map)`,
+#   并删掉了 44 的 `DEADLINE_CHALLENGE_LV` 恒 0 常量(43 的恒 0 是"逐行读表", 无常量可删)。
+#   ⇒ 挑战副本的属性/限时现在**真正按档生效**(不再是"接口已通、读取方还没接"的中间态)。
+#   ⚠️ 取值全部放在**任何模块锁之外**(Challenge 的 `GetMapChallengeLevel` 内部要取它自己的
+#      `_stateMutex`; Deadline 的 `FindTemplate` 因此改成收 `challengeLv` 形参)。
+#   ⚠️ MapMod 的 ResetOnLeave 读的是**已经离开的那张图**, 其 `Map*` 可能已销毁 ⇒ 由 `LastMapInfo`
+#      在快照那一刻抄下挑战等级(见 MapMod.h)。
+#
+# ★ [要点 2] `OnPlayerEnterMap` 挂 `OnPlayerEnterAll` 而不是 `OnPlayerMapChanged`(顺序敏感)
+#
+#   旧核心两句赋值在 `InstanceMap::AddPlayerToMap` **开头**; 新核心该函数没有可插手位置, 唯一
+#   入口是它末尾 `Map::AddPlayerToMap()` 收尾处的 `sScriptMgr->OnPlayerEnterMap`, 而
+#   `AllMapScript::OnPlayerEnterAll` 一定早于 `PlayerScript::OnPlayerMapChanged`(AllMapScript.cpp:190-193)。
+#   若改挂 `OnPlayerMapChanged`, 就要和 26/43/44 赌 `ScriptLoader.cpp` 的注册顺序 ——
+#   顺序反了会让挑战副本里的限时/地图属性/生物属性按"非挑战"配置生效, **无报错、静默错配**。
+#   ⚠️ 这是本域第二处"同一事件的多个消费者必须排先后"的坑(第一处是序位 45 的
+#      `CALL_ENABLED_BOOLEAN_HOOKS` 先注册者胜, 见 45 节的 [要点 2])。
+#
+# ★ [要点 3] 队伍聊天前缀: 新钩子被核心复用到 5 种频道 ⇒ 必须自己按 `type` 过滤
+#
+#   旧的 `if (ChallengeLv > 0) msg = GetGossipText(...) + msg;` 只在
+#   `case CHAT_MSG_PARTY: case CHAT_MSG_PARTY_LEADER:` 里。新核心把它换成
+#   `OnPlayerCanUseChat(player, type, lang, msg, Group*)`, 而该重载同时服务
+#   PARTY / PARTY_LEADER / RAID / RAID_LEADER / RAID_WARNING / ...(ChatHandler.cpp:466/513/532)
+#   ⇒ 不过滤就是"团队频道也被加前缀", 旧核心**没有**这个行为。
+#   `msg` 是引用参数, 在钩子里改它就是改最终广播内容 —— 时机与旧核心一致(新钩子位于构包之前)。
+#
+# ★ [要点 4] 区域触发器: 只注册抢占, 不抢 `areatrigger_scripts` 的绑定
+#
+#   旧顺序是 `if (!sChallengeMod->AddGossipOrTele(player, tid)) sMapMod->PopOrTele(player, tid);`
+#   (挑战优先, 地图需求兜底)。新核心每个触发器只能绑一个脚本, 该触发器由序位 43 的
+#   `ZhInstanceMapModAreaTrigger` 持有, 它**先问** `sCF->RunAreaTriggerHandlers(...)` 再兜底
+#   ⇒ 本序位只 `RegisterAreaTriggerHandler`(序位 43 的 SQL 注释里那条"46 不要抢绑定"的约定,
+#      就是这一条)。
+#
+# ★ [要点 5] 闯关模式的 AI 与关卡台 NPC
+#
+#   `CreatureScript("StageNPC")` 的脚本名必须与线上 `creature_template.ScriptName` 逐字一致
+#   —— 新核心按 `GetScriptById(creature->GetScriptId())` 查表分派(CreatureScript.cpp:39/59),
+#   改名 = 静默解绑(与序位 42 的 `ResetInsNPC` 同一条红线)。
+#   `StageNPCAI` 里三处逐字保留的细节:(a) `MoveInLineOfSight` 是**故意为空**(不让关卡台进战);
+#   (b) 死亡播报用**全角冒号**("挑战等级：")而菜单条目用半角("挑战等级:"); (c) `GetSumId`
+#   查不到时返回 **1**(不是 0) ⇒ "没配这个关卡"会去召唤第 1 组。
+#
+# --------------------------------------------------------------------------------------------------
+# [已知差异] 8 条(全部写在 Challenge.h / Stage.h 文件头, 这里只列摘要)
+#
+#   1) 挑战等级赋值时点从"加进地图之前"变成"加进地图之后立刻"(中间只做发包/可视性/尸体转骨头,
+#      都不读挑战等级)⇒ 唯一可观测差异是聊天前缀的生效窗口更短;
+#   2) `Map::challengeLv` 的"只在为 0 时才赋值"逐字保留 ⇒ 副本实例被赋过值后, 后来的玩家不覆盖;
+#   3) `IsChallengeMap` 里 `player->GetMap()->IsDungeon() && player->GetMapId() != 230` 的
+#      230 号例外逐字保留(看着别扭但是活代码);
+#   4) 旧核心的 `Map::CanEnter` / `InstanceMap::CanEnter` **没有**挑战相关分支 ⇒ 本序位**不存在**
+#      "内核函数本体加 if"那一类不可表达项(与序位 45 的 `是否唯一` 形成对比);
+#   5) GM 命令 `.go ... [challengelv]` 的第 6 个参数在 B1 迁移 mod-zh-framework 的
+#      `HandleGoCommand` 里被丢掉了 —— ✅ **2026-09-19 已补回**(见 [跨模块待办] 2 与
+#      base 的薄钩子 `PlayerChallengeLevelSetter`);
+#   6) gossip 的"确认弹窗"在新核心是**真弹窗**(`AddGossipItemFor` 的 8 参版), 与旧的假面板
+#      不同 ⇒ 这里**不折叠**(迁移铁律 4 只针对旧 `SendAcceptOrCancel` 那种假面板 + menuId 核心分派);
+#   7) 回执只按 `menuId == 7891` 分发、**不看 sender** ⇒ 逐字保留(线上可能有别的作者依赖它);
+#   8) 闯关侧: `count > size` 的 `size` 由 `atoi()` 收窄成 uint32(配置写负数 = 巨大上限 = 放行)、
+#      `killer` 为空时旧核心是空指针解引用(本模块退回"尸体自己"的坐标, 属"必然不工作"故该修)。
+#
+# --------------------------------------------------------------------------------------------------
+# [库表] 2 张, 全零迁移(CONVENTIONS §4.5 中英双分支 ⇒ 沿用中文名、不 DROP)
+#
+#   `_副本_挑战模式`(4 列: 地图ID / 挑战等级 / 需求模板ID / 菜单文本; 旧英文名 `_challenge`)
+#     ⚠️ `需求模板ID` 必须是**有符号** INT: `reqId < 0` 在旧代码里是有含义的分支("只校验队长")。
+#   `_副本_闯关模式`(4 列: 关卡ID / 召唤生物组ID / 通关召唤物体ID / 菜单文本; 旧英文名 `_stage`)
+#     ⚠️ `召唤生物组ID` 就是 `creature_template.summon_group`(不是本模块私有的格式)。
+#
+# [跨模块改动] 本轮改了三处**别的模块**的文件(必须回写到它们的文档里):
+#   1) mod-zh-base 的 `CommonFunc.h/.cpp`: 新增第四个薄钩子 `MapChallengeLevelProvider` +
+#      `RegisterMapChallengeLevelProvider` / `GetMapChallengeLevel`(见 [要点 1]);
+#   2) `apps/verify_module.py` 第 [4] 项: 反推索引从"只按方法名"改成
+#      "(基类, 方法名, 实参个数, 末参类型词)"三级匹配 —— 修的是**检查器自身的假警/假阴性**:
+#      PlayerScript 有 5 个 `OnPlayerCanUseChat` 重载对应 5 个不同枚举, 只按方法名建索引会让
+#      本序位(override 了队伍重载)被误报"缺少 PLAYERHOOK_CAN_PLAYER_USE_CHAT";
+#      基线回归已确认 6 个模块的第 [4] 项数字全部不变(chars 24/0, items 14/0, combat 23/0,
+#      base 1/0, framework 0/0, instance 12/0)。
+#   3) `MIGRATION_PROGRESS.md` / 本文件(文档同步)。
+#
+# [跨模块待办] 2 条(均已于 2026-09-19 闭环):
+#   1) ✅ **2026-09-19 已完成**(B5 内部跨模块待办 1): 26/43/44 三个调用点已全部改读
+#      `sCF->GetMapChallengeLevel(map)`, 并删掉了 44 的"挑战等级恒 0"常量(见 [要点 1])。
+#      ⇒ 挑战副本的属性/限时现在真正按档生效。
+#   ~~2) GM 命令 `.go` 的第 6 个参数(challengelv)恢复: 属 mod-zh-framework 的 `HandleGoCommand`
+#      + 需要 base 侧一个"设置挑战等级"的接缝。只是 GM 调试通道, 优先级低。~~
+#      → ✅ **2026-09-19 已完成**(B5 内部跨模块待办 2): base 新增**一条薄钩子**
+#      `PlayerChallengeLevelSetter`(`sCF->RegisterPlayerChallengeLevelSetter` /
+#      `sCF->SetPlayerChallengeLevel`), 本序位在 `RegisterProviders()` 里注册写入器
+#      (转发到 `Challenge::SetPendingChallengeLevel`), mod-zh-framework 的 `HandleGoCommand`
+#      补回第 6 个 strtok 并调它。未注册时静默跳过(instance 域被关 = 旧核心"写进没人读的字段")。
+#      ⚠️ 顺序与旧核心一致: 在 `TeleportTo` **之前**写(旧 `CustomCommand.cpp:291-293`)。
+#
+# [依赖] Requirement(需求模板 Check/Des/Notice/Golds) / CommonFunc(注册表 + 名字链接) /
+#        Switch(ST_STAGE 已在 base 迁好) / Scripts(无)。
+#
+# --------------------------------------------------------------------------------------------------
+# [上线回归点] 12 条
+#   1) 挑战专用副本的 areatrigger 上踩一脚 ⇒ 弹 7891 面板, 每档一条; 已绑定的标题带" - 已绑定该难度";
+#   2) 点未绑定档 ⇒ 扣需求 + 传送进本 + 队伍全体一起进; 再点同一档(已绑定) ⇒ 只重新选一次, **不重复扣**;
+#   3) 需求不满足 / 有人在副本里 ⇒ 整体取消并给出对应提示(旧核心的四条提示文案逐字保留);
+#   4) `需求模板ID < 0` 的档: 只有队长被校验、且扣需求发生在循环之后(旧核心的不对称写法);
+#   5) 队伍里不是队长的人踩触发器: 队长在目标图内 ⇒ 直接跟随队长那档进本(不弹菜单);
+#      队长还没进 ⇒ 只提示"等待队长选择难度";
+#   6) 菜单里"重置该难度" ⇒ 二次确认 → 全队解绑 + 该图两套难度各重置一次 → 菜单刷新成"全部未绑定";
+#   7) ⚠️ 进本后立刻查挑战相关行为: 换档进本后, 该副本实例的挑战等级应是**新档**(且同实例只认第一个
+#      赋值者); 重复进同一实例不应被后进的玩家改写(见 [已知差异 2]);
+#   8) ✅ **2026-09-19 起行为已改变**: 26/43/44 已改读 `sCF->GetMapChallengeLevel(map)`
+#      (见 [跨模块待办 1]) ⇒ 挑战档位生效后, 地图属性/限时/生物属性现在会**按档匹配**。
+#      冒烟时请专门验一遍: 换档进本后 `_属性调整_地图` / `_属性调整_地图_玩家` /
+#      `_副本_限时模式` / `_属性调整_生物` 里 `副本挑战等级 != 0` 的行**确实命中**;
+#      再用 `-DDISABLED_AC_MODULES` 关掉 instance 域确认回落到"只命中 `副本挑战等级 == 0`"的旧行为;
+#   9) 队伍聊天(仅 /p): 传送落地前后那几百毫秒内, 消息前应带当前档的菜单文本; 团队 /ra 与
+#      公会频道**不应**带前缀(见 [要点 3]);
+#   10) 闯关地图: 一人进 ⇒ 关卡台 AI 重置到第 1 关; 超员进 ⇒ 被送回墓地;
+#   11) 关卡台对话 ⇒ 选关召唤生物组; 全部打死 ⇒ 全屏"挑战等级：N"(全角冒号) + 击杀者脚下出现通关
+#       物体 + 面板可点下一关; 中途有人死光/怪物被 despawn 掉 ⇒ 不应崩(见 [已知差异 8]);
+#   12) 开服日志应出现 `>> 已装载 N 条挑战模式配置。` 与 `>> 已装载 N 条闯关模式配置。`;
+#       若出现"未找到 `_副本_挑战模式`/`_副本_闯关模式`" ⇒ 表名或中文列名不对。
+# ==================================================================================================
+
+Challenge|Requirement,CommonFunc,Switch|B5|46|active
+Stage|Switch|B5|46|active
+
+# ==================================================================================================
+# 序位 47a CustomEvent(活动框架)—— ✅ active (2026-09-19)
+#
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/CustomEvent/Event.h(314) + Event.cpp(2195) = 2509 行
+#   ⚠️ 同目录的 `CustomEvent.h(442)` / `CustomEvent.cpp(2440)` **整文件被注释掉**
+#      (实测非注释行数 = 0 / 0), 是旧作者废弃的一版实现 ⇒ **不迁移**(与 ThunderbluffBattle 同款)。
+#
+# ★ 本序位**拆分**(2026-09-19 决定): 旧 `CustomEvent/` 目录 18 个文件共 **9099 行**,
+#   远超一个序位的体量(此前最大的序位 46 是 653 行)⇒ 拆成 47a / 47b 两半:
+#     47a = **活动框架**(Event.*): 10 张 `_事件*` 配置表 + 12 个钩子 + MainFunc 两条路由
+#     47b = **6 个子组件** + 旧 `AddSC_CustomEventScript()` 里的另外两个 CreatureScript:
+#           ArenaDuel(615+95) / BattleIC(383+55) / UnknownBG(294+31) / FixedTimeBG(172+43) /
+#           SACity(197+13) / GurubashiChest(69) / StageTrigger / HitSpellClone(合计约 270)
+#   ⇒ 47a 里三处**刻意留空**的接缝(代码里全部就地标 `[47b 待接]`), 落地 47b 时按标记补:
+#     1) `CustomEvent::Start()` 缺 `sBGIC->InitParams(eventId, _Map)`(旧 Event.cpp:1089);
+#     2) `CustomEvent::AcceptInvitation()` 缺三个子组件分支(旧 Event.cpp:864-887);
+#     3) `AddSC_zh_instance_customevent()` 缺 StageTrigger / HitSpellClone 两个 CreatureScript。
+#   ⚠️ 第 2 条里 `UKBG_EVENT_ID` / `BGIC_EVENT_ID` 旧值都是 **0**, 三个分支又都排在
+#      `if (!sGameEventMgr->IsActiveEvent(eventId)) return true;` 之后 ⇒ 后两个**永远不可达**,
+#      缺了不改变任何可达行为; 真正有影响的是 `ARENA_DUEL_SIGNUP_EVENT_ID(=100)`。
+#   ⚠️ 47a 也**不接**旧 `Start/Stop` 里对"抢答(70)/假人(71/72/73)"的转发 —— 那三个 ID 属
+#      别的模块(mod-zh-misc 域), 新架构下它们各自订阅 `GameEventScript::OnStart/OnStop` 即可。
+#      常量(`EVENT_ID_QUICK_RESPONSE` 等)逐字保留在 CustomEvent.h 里只为对照。
+#      ✅ **2026-09-21 更新**: 抢答(70) 已由 B8 序位 69 QuickResponse 兑现
+#         (`mod-zh-misc/src/QuickResponse/QuickResponseHooks.cpp`, 见 MIGRATION_PROGRESS.md §11.28);
+#         假人(71/72/73) 仍随序位 75/76 待办。
+#
+# --------------------------------------------------------------------------------------------------
+# 侵入面 12 条 -> 落点(完整对照表见 src/CustomEvent/CustomEventHooks.cpp 文件头;
+# 另有 2 条不在下表计数里: 旧 `EventPlayerScript::OnUseGameObject` = 死钩子不迁移,
+# `Player::_EventData` + 6 个方法 = 字段搬迁, 见 [要点 4] / [要点 5])
+#
+#   旧调用点                                                | 新落点                        | 级别
+#   --------------------------------------------------------|------------------------------|------
+#   Event.cpp:544/642/659/685/715/733/749/777/800/820 十处    | `CustomEvent::InitParams()`   | (A)
+#     `WorldDatabase.PQuery(中英双分支)`                       |  (只读中文表名, 见下"库表")     |
+#     —— 由 `Event::Start()`(旧 :1086)调用                     |  由 `GameEventScript::OnStart` |
+#   Map.cpp:882      sEvent->Update(this, t_diff)             | AllMapScript::OnMapUpdate     | (B)
+#   GameEventMgr.cpp:1288 sEvent->Start(event_id)             | GameEventScript::OnStart      | (B)
+#   GameEventMgr.cpp:196  sEvent->Stop(event_id)              | GameEventScript::OnStop       | (B)
+#   Unit.cpp:891     killer->UpdateEventDamage(victim, dmg)   | UnitScript::OnDamage          | (C)
+#   Unit.cpp:10198   player->UpdateEventHeal(victim, gain)    | UnitScript::OnHeal            | (C)
+#   Unit.cpp:16888/16889/16909/16910 Kills/Killeds 计数        | PlayerScript::OnPlayerPVPKill | (C)
+#   Unit.cpp:16891/16894/16912/16915 OnPVPKill/OnCreatureKill |   / OnPlayerCreatureKill /    |
+#                                                             |   OnPlayerCreatureKilledByPet |
+#                                                             |   / OnPlayerKilledByCreature  |
+#   Event.cpp:135    EventPlayerScript::OnUpdateZone          | PlayerScript::OnPlayerUpdateZone | (A)
+#   Event.cpp:151    EventPlayerScript::OnMapChanged          | PlayerScript::OnPlayerMapChanged | (A)
+#   Player.cpp:6208  `if (sEvent->DiedTele(this)) return;`     | PlayerScript::               | (A)
+#                                                             |   OnPlayerCanRepopAtGraveyard |
+#   MainFunc.cpp:510/339/343 三处 case                         | sEvent->RegisterToMainFunc()  | (A)
+#   Event.cpp:105    EventPlayerScript::OnUseGameObject       | **不迁移 —— 旧核心死钩子**     |  —
+#   Player.h:1421-1429 `_EventData` + 6 个方法                 | 模块自管 `_playerData` 表      | (C)
+#
+#   (A) = 语义完全等价;  (B) = 落点从"核心硬编码"改为钩子, 触发时机一致;
+#   (C) = 语义等价, 但新核心把旧的一条调用拆成了多条钩子 / 参数口径不同, 需逐条对应。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 1] `OnPlayerCanRepopAtGraveyard` 是"最顶部 + 布尔否决"钩子, 返回值必须**取反**
+#
+#   新核心 `Player::RepopAtGraveyard()`(Player.cpp:4994)在 :5001 就是唯一插手点:
+#       `if (!sScriptMgr->OnPlayerCanRepopAtGraveyard(this)) return;`
+#   而旧核心的插入点在**中段**(`m_deathTimer = 0` 之后、送墓地之前), 语义是"命中即提前返回"。
+#   ⇒ 新写法必须是 `return !sEvent->DiedTele(player);`。
+#   ⚠️⚠️ 写成 `return sEvent->DiedTele(player);` 会让**没在活动里**的玩家释放尸体后什么都不发生
+#      (既不复活也不送墓地), 永久卡尸体 —— 这是本序位最容易写错的一处。
+#   `CALL_ENABLED_BOOLEAN_HOOKS`(ScriptMgrMacros.h)是 `for (...) { if (action) return false; }`
+#   ⇒ **先注册者胜**: 本序位的钩子返回 false 时, 序位 45 InstanceDieTele 的钩子不会被执行。
+#   这正是旧核心的顺序(`sEvent->DiedTele` 先、`sInstanceDieTele->Tele` 后) ⇒
+#   **`ScriptLoader.cpp` 里 `AddSC_zh_instance_customevent()` 必须排在
+#     `AddSC_zh_instance_instancedietele()` 之前**(47a 落地时已按此兑现, 该文件有注释)。
+#   ⚠️ 上线回归: 一张**既在 `_事件` 又在 `_副本_死亡传送`** 里的图, 死亡时应走**事件传送**。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 2] 击杀: 旧核心一条 `Unit::Kill` 拆成了**四条**新钩子, 一条都不能漏
+#
+#   旧 `Unit::Kill`(Unit.cpp:16875-16920)是两个并列分支(宠物分支 / 玩家直杀分支), 且
+#   "计数器(Kills/Killeds)"与"事件推进(UpdateActive/UpdatePhase/UpdateWorldState/Process)"
+#   的触发条件**不同**:
+#     玩家直杀玩家 ⇒ 计数 + PVP 推进;   玩家直杀生物 ⇒ **只**推进(不计数)
+#     宠物杀玩家   ⇒ 计数 + PVP 推进;   宠物杀生物   ⇒ **只**推进(不计数)
+#   新核心的四个钩子与旧两条分支的对应关系:
+#     `OnPlayerPVPKill(killer, killed)`              ← 玩家直杀玩家(新 Unit.cpp:14243)
+#     `OnPlayerCreatureKill(killer, creature)`       ← 玩家直杀生物(:14245)
+#     `OnPlayerCreatureKilledByPet(owner, creature)` ← 宠物/图腾杀生物(:14046)
+#     `OnPlayerKilledByCreature(creature, player)`   ← 生物杀玩家(:14250)
+#   ⚠️ **只接 `OnPlayerCreatureKill` 会漏掉"宠物击杀"整条路**(无编译错误、无运行时报错)
+#      —— 与序位 44 Deadline 踩过的坑同源(那边是"只接一个击杀钩子会漏发奖")。
+#   ⚠️ "宠物杀玩家"这条路在新核心里会**同时**触发两个钩子:
+#      `OnPlayerCreatureKilledByPet(owner, nullptr)`(第二参是 `victim->ToCreature()`, 玩家没有
+#      ToCreature ⇒ nullptr)与 `OnPlayerKilledByCreature(pet, player)` ⇒
+#      前者必须判 `killed != nullptr` 再推进, 后者必须判"这只生物有没有玩家主人"再补计数,
+#      否则同一个击杀会**推进两次 / 计数两次**。
+#   ⚠️ 野生怪杀玩家时 `OnPlayerKilledByCreature` 也会触发, 但旧 `EventPlayerScript::OnPlayerKilledByCreature`
+#      是**空实现** ⇒ 我们的实现里"取不到玩家主人就 return", 与旧行为一致。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 3] 伤害 / 治疗: 钩子里的"收窄条件"必须自己补, 且比旧核心**早一点点**
+#
+#   旧 `Unit::DealDamage` 的两层收窄在**核心代码里**:
+#       `if (attacker && attacker != victim)`
+#           `if (Player* killer = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())`
+#               `killer->UpdateEventDamage(victim, damage);`
+#   新钩子 `UnitScript::OnDamage(attacker, victim, damage)`(Unit.cpp:998)是无条件分发的
+#   ⇒ 钩子里必须逐条复刻这两层, 否则"宠物/图腾打人"算不到主人头上、且"自己打自己"会被多算。
+#   治疗同理, 旧核心的三步收窄是 `healer -> (图腾则 GetOwner()) -> ToPlayer()` 再加
+#   `healer != victim`(自己治疗自己不计), 新钩子(:8072)的分发点在"图腾取 owner"**之前**。
+#   ⚠️ 触发时机比旧核心**略早**(旧在成就/战场计分之后) ⇒ 记为 [已知差异 2]。
+#      `damage` / `gain` 在钩子里是 `uint32&` 而旧形参是 `float` ⇒ 显式 `float(...)`。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 4] 旧 `EventPlayerScript::OnUseGameObject` 是**死钩子**, 不迁移
+#
+#   旧 `Event.cpp:105` 定义了它, 但全 `src/server/game/` 里**没有任何** `sScriptMgr->OnUseGameObject`
+#   调用点(Grep 实测 0 命中)⇒ 它从来没有被触发过。同名定义还出现在 `BattleIC.cpp:461` /
+#   `Scripts/GameObjectScripts.cpp:48`, 同样是死代码。
+#   按"死代码一律原样保留、不静默启用"的处置: 不迁移、不新增等价钩子, 只在
+#   CustomEventHooks.cpp 留档。⚠️ 新核心最近的等价物是 `GameObjectScript::OnLootStateChanged`
+#   的 `GO_ACTIVATED` 状态, 但那是**另一个语义**, 不能当等价物用。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [要点 5] 逐角色状态: 旧 `Player::_EventData` → 模块自管 `_playerData`
+#
+#   旧核心在 `Player.h:1411-1429` 挂了 `EventDataTemplate _EventData` + 6 个方法;
+#   本模块用 `std::unordered_map<uint32 /*guidLow*/, EventDataTemplate> _playerData` 替代,
+#   对外接口逐一对位(`player->InEvent()` → `sEvent->InEvent(player)` …)。
+#   ★ **语义等价性证明**(写在 CustomEvent.cpp 文件头): 旧 `_EventData` 随 Player 构造
+#     (`Player.cpp:816 InitEventData(0,0,"")`)⇒"非活动玩家"在旧核心里是"一份全 0 记录";
+#     而全 0 记录的唯一可观测后果是 `InEvent()` 为假, 且所有读取点都被 `InEvent()` 挡在前面
+#     (`RewAndRest` / `UpdateActive` / `UpdatePhase` / `UpdateWorldState` / `Process` /
+#      `UpdateRevive` / `UpdateSafe` / `SendScreenMessage` 无一例外)
+#     ⇒ 本模块的"懒创建 + 缺席即 false"在**全部可观测路径**上与旧行为一致。
+#   ⚠️ 新架构新增了一条旧核心没有的清理: `PLAYERHOOK_ON_LOGOUT` → `OnPlayerLogout()` 把该
+#      guidLow 的记录 erase。**不做就会让下一位拿到同一 guidLow 的玩家凭空继承上一份战绩/阵营**
+#      (旧核心靠 Player 对象销毁自然消失)。**只清逐角色数据, 不动 `_PlayersMap`** ——
+#      旧核心离线玩家仍在名单里(靠 `FindPlayer` 返回 nullptr 自然跳过), 名单要到
+#      `RewAndRest` 才整体清空, 保持同一语义。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 线程安全(全项目级红线): `AllMapScript::OnMapUpdate` 由 MapUpdater 的 N 个 worker 线程
+#   **并行**调用(每张图一个线程) ⇒ `CustomEvent` 的全部可变表用 `std::recursive_mutex _stateMutex`
+#   保护。选 recursive 的**判据是"数边"**(铁律 11): 本类存在大量"加锁方法 → 加锁方法"的边
+#   (`UpdateWorldState(Object*)` 调 `UpdateWorldState(ID,value)`、`UpdatePhase` 调 `Tele`、
+#    `RewAndRest` 调 `GetEventData`/`CanRew`/`Tele`/`Reset`、`EventRest` 调 `InEvent`) ⇒
+#   普通 mutex **必然**同线程死锁。成员已加 `mutable`(供 `InEvent` 等 const 查询加锁)。
+#   锁只保证"单次外部调用内部看到的表自洽", 不试图把跨调用事务串起来(与旧核心"无锁但串行"同观感)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 库表: 10 张, **全部零迁移**(CONVENTIONS.md §4.5 中英双分支 ⇒ 沿用中文名、不 DROP)
+#
+#   `_事件`(14 列, 旧 `_event`)                              —— 活动主表
+#   `_事件_队伍配置`(5 列, 旧 `_event_team`)                  —— 阵营划分 + 进出场坐标
+#   `_事件_结束条件配置`(5 列, 旧 `_event_stop`)              —— 结束判据(可多条, 带权重)
+#   `_事件_生物或物体激活条件配置`(14 列, 旧 `_event_active`) —— 最多 5 组击杀/摧毁目标
+#   `_事件_生物或物体激活条件队伍配置`(5 列, 旧 `_event_active_team`)
+#   `_事件_阶段生物或物体配置`(3 列, 旧 `_event_phase`)
+#   `_事件_阶段队伍配置`(11 列, 旧 `_event_phase_team`)        —— 阶段 x 阵营 的墓地/复活/文案
+#   `_事件_世界状态配置`(11 列, 旧 `_event_worldstate`)
+#   `_事件_世界状态队伍配置`(7 列, 旧 `_event_worldstate_team`)
+#   `_事件_生物或物体刷新配置`(12 列, 旧 `_event_spawn`)
+#
+#   ⚠️ 列名/列序必须与旧核心**中文分支的 SELECT 逐列一致**(`SELECT 中文列名 FROM 中文表名` 是
+#      成对契约; verify_module.py 第 [6] 项只核对列序与数量、**不核对列名字面量**)。
+#   ⚠️ `事件ID` **不出现在任何 SELECT 的列清单里** —— 它是每张表的 WHERE 条件列
+#      (`WHERE 事件ID = '{}'`), 但建表**必须带上**, 否则开服即 `Unknown column '事件ID'`。
+#   ⚠️ 三处类型不能想当然(写错 = 静默丢语义, 已在 SQL 注释里逐条说明):
+#       `_事件`.`区域ID`                 必须有符号(负数 = 地图 id, 走 `abs()` 分支)
+#       `_事件_生物或物体刷新配置`.`提示时间n` 必须有符号(旧 `GetInt32()` 读进 uint32, 填负数会绕大)
+#       `_事件_生物或物体激活条件配置`.`生物或物体GUID` / `.需击杀…IDn` 必须有符号(负数表达 GameObject)
+#   ⚠️ `_事件`.`事件类型` / `.组队类型` / `.重新加入类型` 与 `_事件_结束条件配置`.`结束类型` 是
+#      **中文字符串枚举**(不是数字 ID), 取值必须逐字命中 `InitParams` 的 `strcmp` 表;
+#      写错(哪怕多一个空格)只会让该行**静默不生效**。合法取值已完整抄进 SQL 注释。
+#   ⚠️ `事件ID` 必须 **>= 100**(`InitParams` 开头 `if (eventId < 100) return;`)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 依赖: framework 的 `sMF`(RegisterHandler/RegisterSender/ClearMenu/CloseMenu)与 `sReq`(Check/Des)、
+#   `sRew`(Reward)、base 的 `sSwitch`(开关)与 `sCustomScript->GetCoord()`(共享坐标表 `_模板_坐标`,
+#   B1 序位 12 已装载 ⇒ **本模块不重复装载**, 旧 `Event::LoadPos()` + 全局 `PosMap` 因此不迁移)。
+#   **本序位未改任何别的模块**(与序位 43/46 不同)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 刻意保留的旧核心行为(不是缺陷, 别顺手改):
+#   1) `_事件_生物或物体刷新配置`.`提示时间n` 用 `Get<int32>()` 读进 uint32 成员 ⇒ 填负数会绕成
+#      巨大正数、"该提示永远不命中"。旧核心原样, 保持线上观感(改了会凭空多出播报)。
+#   2) `InitParams` 里"组队类型/重新加入类型"的字符串比对**没有** `C_GT_ONE_H` 这一档
+#      (枚举里有、strcmp 表里没有) ⇒ 该档永远不可选。
+#   3) `AcceptInvitation` 的 switch **没有** `C_ET_SINGLE` 分支 ⇒ "单人"类型的事件点报名后
+#      **什么都不发生**(菜单关了、没进活动、也没提示)。旧核心原样。
+#   4) `Event::LoadPos()` / `Event::Leave()` / `EventListTemplate` 三处死代码不迁移
+#      (只有声明、全核心无定义/无调用)。
+#   5) `SendAreaSpiritHealerQueryOpcode` / `IsFixedTimeBgActive` / `GobUnk1Check` 三个函数
+#      依赖旧核心的直调点 ⇒ 见下"不可表达项"。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 不可表达项 7 条(核心零改动下无法等价实现; 完整说明见 CustomEvent.cpp 文件头 A-G)
+#
+#   A. `Event::SendAreaSpiritHealerQueryOpcode` —— 旧在 `MiscHandler.cpp:1956` 直调, 新核心该
+#      处理器自洽实现、无钩子。后果: 活动墓地灵魂医者的"复活读秒"改由核心自带逻辑提供
+#      (**复活本身不受影响**, `UpdateRevive` 仍按 30s 复活)。
+#   B. `Event::IsFixedTimeBgActive` —— 旧在 `BattleGroundHandler.cpp:211` 直调, 无钩子。
+#      数据源是 FixedTimeBG(47b) ⇒ 与 47b 一并结案。
+#   C. `Event::GobUnk1Check` —— 旧在 `GameObject.cpp:1862` 直调, 无钩子; 且它依赖旧核心自定义
+#      字段 `GameObjectTemplate::unk1`(新核心无此列) ⇒ 属"跨版本数据迁移", 不在本序位范围。
+#   D. 事件类型 = 战场类(`C_ET_WS/AB/EY/SA/AV/IC`)的**报名入口** —— 旧走 `WorldSession::FixedBGJoin()`
+#      (旧自定义方法), 新核心没有该方法、战场排队入口也无钩子。**玩家可感知**:
+#      线上若配了"事件类型 = 战场 - xxx", 该事件的报名按钮将无效(保留分支 + `LOG_DEBUG` 便于定位)。
+#   E. 旧 `Player.cpp:3590-3591` 的 `if (InEvent()) setFaction(GetEventFaction());`(GM 开关时刷阵营)
+#      —— 所在函数在新核心无钩子。影响面: 仅"活动期间开/关 GM"这一条边缘路径。
+#   F. 旧 `GroupHandler.cpp:337/486/509` + `LFGScripts.cpp:122` 的 4 处 `InEvent()` 短路
+#      (活动期间禁止被踢 / 禁止改分配 / 退队时 EventRest / LFG 不销毁队伍)—— 这 4 处在新核心
+#      没有布尔否决钩子。影响面: 活动参与者可主动退队(旧核心也只是"挡一下", 退队后
+#      `UpdateRevive`/`SendScreenMessage` 仍按 `_PlayersMap` 工作 ⇒ 不会崩)。
+#   G. `Subgroup()` 的 `C_ET_FACTION`(自定义阵营)分支 —— 旧读 `Player::faction`(**B7 序位 61 的
+#      自定义字段**)。新架构走 framework 的 `sReq->GetFaction(player)`, 该模块未落地时返回 0
+#      ⇒ `Subgroup` 返回 0 ⇒ `Join` 报"加入失败！无法重新加入！"
+#      ⇒ **C_ET_FACTION 类型的事件在 B7 之前不可用**(与"该模块未迁移"同义)。
+#      ✅ **2026-09-20 已解除**: B7 序位 61 Faction 落地, 它用
+#         `sReq->RegisterFactionReader(...)` 注册了同一份注册值 ⇒ 本分支**零改动**自动生效。
+#         (Registration 与另两处消费方见 mod-zh-pvp/src/Faction/Faction.h "★ 跨模块出口"。)
+#
+# --------------------------------------------------------------------------------------------------
+# ★ [已知差异] 2 条(均为"时机"级, 不影响可达行为)
+#   [1] `Stop` 的分发点从 `StopEvent` **开头**挪到**末尾**(新 GameEventMgr.cpp:236-237);
+#       中间那段只做 RemoveActiveEvent / UnApplyEvent / 清 worldstate / 清 DB 条件存档,
+#       都不读本模块状态 ⇒ 语义等价。
+#   [2] `OnDamage` / `OnHeal` 的分发点比旧核心那两行直调**略早**(见 [要点 3]);
+#       中间没有任何东西会改写 `damage` / `gain`, 且本模块只做累加。
+#
+# ★ 已修复的旧核心缺陷: **0 处**(本序位逐字复刻旧行为, 未做任何行为修正)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 跨模块待办(47b 落地时一并处理):
+#   1) ✅ **已全部消费**: 三处 `[47b 待接]` 接缝(见本文件开头的拆分说明)由 47b-1/47b-2/47b-3
+#      分别在 2026-09-19 接完(逐处兑现说明见 §9.7 末尾与 47b-1/2/3 各节);
+#   2) 🔶 **部分兑现(2026-09-21)**: 旧 `Event::Start/Stop` 里对**抢答(70)**与**假人(71/72/73)**的
+#      转发**本序位刻意不做** —— 新架构下应由那三个模块各自订阅
+#      `GameEventScript::OnStart/OnStop`。
+#      ✅ **抢答(70) 已于 2026-09-21 由 B8 序位 69 QuickResponse 兑现**:
+#         `modules/mod-zh-misc/src/QuickResponse/QuickResponseHooks.cpp` 的
+#         `ZhMiscQuickResponse_GameEventScript` 订阅了两个钩子并**过滤 `id == 70`**
+#         (见 MIGRATION_PROGRESS.md §11.28)。本序位预留的接缝(`CustomEvent::Start()` 对 70
+#         提前 return + 把分发权交给"各自模块的 GameEventScript")**已被正确消费**。
+#      ⏳ **假人(71/72/73) 仍待办**: 那三个模块(序位 75 FakePlayers / 76 Faker)**尚未迁移**
+#         ⇒ **现在没有可转发的对象**, 提前写就是死代码。落地时要确认"订阅方已存在",
+#         否则这 3 个 game_event 开/停时不会有任何自定义行为(**且无任何报错**)。
+#         ⚠️ 判据 12「业务链的最后一跳」的第四种形态: **分发点已就位但订阅方不存在** ——
+#            与序位 68 GateWay 的"消费者为零读者"、序位 58 Armory 的"零消费者"同族,
+#            区别只是断点从"消费者"上移到了"消费者的注册者"。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 开服日志应出现 10 条 `CustomEvent: ...` 装载信息; 若出现"表名/列名不对"类报错 ⇒ 先查
+#      `_事件*` 的中文表名与中文列名是否与线上一致(**`CREATE TABLE IF NOT EXISTS` 是空操作,
+#      不会帮我们改线上表的列名**);
+#   2) 用 GM 命令开一个 `事件ID >= 100` 的 game_event ⇒ 活动列表(MF_SHOW_ACTIVE_EVENTS)里
+#      该条变绿字并显示"距离结束"; 关掉后变灰字 + "距离开始";
+#   3) 点"已激活"的条目 ⇒ 按 `事件类型` 走 `Tele` / `Join`; 点"未激活"的 ⇒ 提示"该活动已经结束！"
+#      并刷新列表(`SENDER_CUSTOM_EVENT_DEACTIVE` 那条);
+#   4) ⚠️ **同 zone 站着不动等几个 zone tick** ⇒ 确认不会重复 `EventRest`(本序位的守卫是
+#      "直接比 newZone", 不依赖 `_lastZone`, 见 [要点 3] 的对照说明);
+#   5) 活动期间换区 / 换图 ⇒ 玩家被移出活动并恢复阵营(旧 `OnUpdateZone` / `OnMapChanged`);
+#   6) 玩家直杀玩家 / 直杀生物 / **宠物杀生物** / **宠物杀玩家** 四种情形各测一次 ⇒
+#      确认"事件推进"与"Kills/Killeds 计数"的次数都对(见 [要点 2] 的四钩子对照表);
+#   7) 活动里死亡 → 释放尸体 ⇒ 传到本阵营墓地坐标并复活; **不在活动里的玩家**释放尸体 ⇒
+#      行为与官方一致(去最近墓地)。⚠️ 这条同时验证 [要点 1] 的"返回值取反";
+#   8) 一张**既在 `_事件` 又在 `_副本_死亡传送`** 里的图: 死亡应走**事件传送**(见 [要点 1]);
+#   9) 活动进行中玩家下线再上线 ⇒ 该玩家**不应**继承上一次的战绩/阵营(见 [要点 5]);
+#   10) 活动结束(`RewAndRest`)⇒ 满足奖励门槛的玩家收到奖励, 其余收到失败提示; 世界状态归零。
+#
+# --------------------------------------------------------------------------------------------------
+CustomEvent|MainFunc,Requirement,Reward,CommonFunc,Switch|B5|47a|active
+
+# ==================================================================================================
+# 序位 47b-1 FixedTimeBG(定时战场)—— ✅ active (2026-09-19)
+#
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/CustomEvent/FixedTimeBG/FixedTimeBG.h(50)
+#         + FixedTimeBG.cpp(231) = **215 活行**(文件行 281)
+#         + 旧 DataLoader 里的一行 `sFTB->Load()`
+#
+# 玩法: `__战场` 按 `战场类型`(BattlegroundTypeId) 一行, 给战场挂自定义参数 ——
+#   血量上限 / 资源或旗帜上限 / 击杀数结束阈值 / 是否跨阵营 / 胜负奖励门槛 / 随机光环。
+#   * 随机光环: 每 `随机光环间隔时间` 秒, 从 `随机光环ID1..5` 里**过滤掉不存在的技能**后随机取一个,
+#     给全场玩家先移除 5 个候选、再上这一个, 并发一条"XX 所有玩家获得随机效果 YY"的通知;
+#   * 胜负奖励门槛: 战场结束时, 若玩家战绩(伤害/治疗/击杀/被杀)有任一项达到表里的门槛,
+#     就按胜/败发 `胜利奖励模板ID` / `失败奖励模板ID`。
+#
+# ★ 本序位是 47b 的**第一半**(2026-09-19 三级拆分, 依据见本文件开头的拆分说明)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 本序位的定性: **配置表 + 4 处钩子可落地, 12 处核心侵入不可表达**
+#
+#   旧核心对 FixedTimeBG 有 **16 处**侵入, 逐条定性后只有 4 处能在"核心零改动"下落地。
+#   这不是迁移没做完, 而是新核心的 AllBattlegroundScript 只覆盖"战场生命周期 + 队列更新",
+#   **没有任何**"查询该战场是否跨阵营 / 血量上限 / 资源上限"的钩子。逐条见下。
+#
+#   旧调用点                                          | 新落点                          | 级别
+#   --------------------------------------------------|--------------------------------|------
+#   Battleground.cpp:281   sFTB->AddRandomBuff(this,   | AllBattlegroundScript::         | (C)
+#     diff)(Battleground::Update 的 STATUS_IN_         |  OnBattlegroundUpdate            |
+#     PROGRESS 分支, 紧跟竞技场计时判断)                |  + 模块自管随机光环计时器         |
+#   Battleground.cpp:1032-1040 胜方玩家达标发奖        | AllBattlegroundScript::         | (A)
+#   Battleground.cpp:1049-1057 败方玩家达标发奖        |  OnBattlegroundEndReward         |
+#   Player.cpp:23756  Player::LeaveBattleground 开头   | AllBattlegroundScript::         | (B)
+#     sFTB->RemoveRandomBuff(bg, this)                 |  OnBattlegroundRemovePlayerAtLeave |
+#   --------------------------------------------------|--------------------------------|------
+#   Battleground.cpp:1366  GetFreeSlotsForTeam 跨阵营  | ✗ 无钩子                        | ✗
+#   BattlegroundQueue.cpp:395/481/608  队列跨阵营       | ✗ 无钩子                        | ✗
+#   BattleGroundHandler.cpp:200/668/1141 跨阵营组队/邀请| ✗ 无钩子                        | ✗
+#   ChatHandler.cpp:578/594  跨阵营聊天频道             | ✗ 无钩子                        | ✗
+#   BattleGroundHandler.cpp:211 IsFixedTimeBgActive 限入| ✗ 无钩子                        | ✗
+#   Battleground.cpp:1936-1965 击杀数达标结束战场      | ✗ 无钩子                        | ✗
+#   BattlegroundAB.cpp:38/39、WS.cpp:25/26、IC.cpp:28   | ✗ 无钩子                        | ✗
+#     用 GetEndKilss / GetMaxRes 覆盖各战场自己的常量    |                                | ✗
+#   BattleGroundHandler.cpp:41/217 进战场设血量上限     | ✗ 无钩子                        | ✗
+#
+#   (A) = 语义完全等价; (B) = 覆盖更广(超集, 见 [要点 2]); (C) = 需模块自管旧字段(见 [要点 1]);
+#   ✗   = 只保留配置查询口, **不接消费点**(见 [已知差异 1-4])。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 1] 旧核心给 `Battleground` 加了一个自定义字段 `int32 RandomBuffInterval`
+#
+#   旧 Battleground.h:345 声明、Battleground.cpp:122 在构造函数里初始化为 **0**。
+#   新核心的 Battleground 没有这个字段, 核心零改动 ⇒ 本模块自管
+#   `std::unordered_map<Battleground*, int32> _randomBuffTimers`(与序位 44 Deadline 的
+#   逐地图状态表同款手法), 并在 `OnBattlegroundDestroy` 里 erase。
+#   ⚠️ 初值 0 **逐字保留**: 第一 tick 就是 `0 - diff < 0` ⇒ 立刻按配置重置间隔。
+#   ⚠️ 旧写法 `bg->RandomBuffInterval -= diff` 是 `int32 -= uint32`(先转 uint32 相减再回转
+#      int32, 实现定义的二进制回绕); 本模块写 `timer -= static_cast<int32>(diff)`, 逐位相同
+#      但不依赖隐式转换。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 2] "移除随机光环"挂 `OnBattlegroundRemovePlayerAtLeave` 是**超集**, 不是漏调
+#
+#   旧核心把 `sFTB->RemoveRandomBuff(bg, this)` 写在 `Player::LeaveBattleground` **开头**
+#   (旧 Player.cpp:23756)。新核心的 `Player::LeaveBattleground`(Player.cpp:11491)没有这一行、
+#   也没有钩子 —— 但它的**每个**调用点最终都会把玩家移出战场地图, 而
+#   `BattlegroundMap::RemovePlayerFromMap`(Map.cpp:2335-2339) 会调 `bg->RemovePlayerAtLeave(player)`,
+#   后者末尾(Battleground.cpp:1119)正是本钩子 ⇒ 触发面**覆盖**旧调用点(含登出
+#   WorldSession.cpp:717 / 战场结束 Battleground.cpp:677 / AV·AB 自动离场), 不存在漏移路径。
+#   ⚠️ 唯一差异: 触发点在 `RemovePlayerAtLeave` **末尾**(旧在 LeaveBattleground 开头)⇒ 晚一小段。
+#      光环是持久光环, 中途不被别的逻辑消费 ⇒ 无影响。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 3] `AddRandomBuff` 搬进 `OnBattlegroundUpdate` 后**门控放宽**了, 但影响面为零
+#
+#   旧核心那一行在 `Battleground::Update` 的 `case STATUS_IN_PROGRESS:` 分支里、且在该分支的
+#   竞技场 `else` 里 ⇒ 只有"非竞技场 + 进行中"才调。新核心的 `OnBattlegroundUpdate` 调用点
+#   (Battleground.cpp:325)在 `Battleground::Update` **最开头**, 早于 status 判断 ⇒ 会被所有状态
+#   与竞技场调用。不会造成差异, 因为:
+#     a) 未配置的战场类型 `GetRandomBuffInterval()` 返回 0 ⇒ 直接返回;
+#     b) 配了但 `随机光环间隔时间 = 0` ⇒ 直接返回;
+#     c) 真会执行的只有"配了间隔的战场"; 竞技场即使被配了行, 效果也只是"竞技场里也发随机光环"
+#        (放宽而非破坏)。
+#   ⚠️ 这里**刻意不**复刻"STATUS_IN_PROGRESS && !isArena"的门控 —— 复刻它要读
+#      `bg->GetStatus()` / `bg->isArena()`, 会引入"新核心状态机与旧核心一致"的隐性假设,
+#      而放宽的影响面为零。**判据: 门控放宽要能证明影响面为零, 否则宁可登记为不可表达。**
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 4] 线程安全(全项目级红线, 见 MIGRATION_PROGRESS §6.2)
+#
+#   1) 配置表 `_map`: `Load()` 在世界初始化(单线程)时写入, 之后只读; 读写都用 `_dataMutex`。
+#      所有查询口都走 `FindTemplate()`, 它**内部自己加锁**并把整行**拷值**返回 —— 这样就不会出现
+#      "持 `_timerMutex` 时又进来取 `_dataMutex`"的嵌套死锁(序位 44 的 `FindTemplate` 是
+#      "调用方持锁"风格, 本序位刻意改成自锁, 因为这里有两把锁)。
+#   2) `_randomBuffTimers`: `OnBattlegroundUpdate` 跑在**该战场所在地图的更新线程**上
+#      (MapUpdater 起 N 个 worker, 每个战场一张图一条线程)⇒ 必须用 `_timerMutex`;
+#      临界区只做"读改写", 取配置 / 遍历玩家 / 上光环 / 发通知全在锁外。
+#   3) 两把锁**绝不嵌套**: AddRandomBuff 分五段, 每段只持一把锁(见 .cpp 的注释)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已修复的旧核心缺陷: **1 处**
+#
+#   (1) `SpellName[4]` 可能是空指针。旧 FixedTimeBG.cpp:211
+#       `oss << iter->second.bgName << " 所有玩家获得随机效果 " << spell->SpellName[4];`
+#       新核心 `SpellInfo::SpellName` 是 `std::array<char const*, 16>`(SpellInfo.h:407), 索引 4 是
+#       简体中文名, **DBC 缺 zhCN 名字时该条目是 nullptr** ⇒ `operator<<(const char*)` 会对空指针
+#       做 strlen = 崩溃。旧核心的两次 `GetSpellInfo` 只保证 `spell` 非空, 不保证名字非空。
+#       修复: 取名字前判空, 空则退化成空串(代码里 `SpellNameZh()` 助手)。
+#       影响面: 仅"随机光环播报文本里技能名缺失"; 回退 = 去掉那个三元表达式。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 库表(1 张, 全在 sql/base/mod_zh_instance_world.sql)
+#
+#   `__战场`(18 列) —— 世界库; 中文表名 + 中文列名, **零迁移、不 DROP**(CONVENTIONS.md §4.5 第 280 行
+#   登记为 `__战场` / `_battleground`, 线上跑 CONFIG_ZHCN_DB = true ⇒ 真实表名是中文那个)。
+#   * 旧英文表 `_battleground` 不迁移(线上未使用)。
+#   * ⚠️ `战场类型` **不设** PRIMARY KEY / UNIQUE: 旧核心读表用 `FixedTimeBGMap.insert(...)`,
+#     重复行的语义是"第一行生效、后面的静默丢弃"; 加唯一约束会把"运营配重复行"从静默行为
+#     变成**导入失败**。本模块同样用 `insert`(不是 `operator[]`, 后者会被覆盖)。
+#   * ⚠️ `是否跨阵营` 用 TINYINT UNSIGNED(旧 `GetBool()` / 新 `Get<bool>()`, 见 Field.h 类型表)。
+#   * ⚠️ `随机光环间隔时间` 单位是**秒**(查询口内部 *1000 转毫秒, 旧核心如此)。
+#   * ⚠️ `随机光环ID1..5` 允许为 0(空槽): 装载时按 `GetSpellInfo != nullptr` 过滤,
+#     移除时 `RemoveAura(0)` 是空操作 —— 都是旧行为, 不加额外约束。
+#   * ⚠️ 列序即位置契约(旧核心按 `fields[0..17]` 取值)⇒ 已用脚本逐列核对旧中文分支
+#     `SELECT` 与模块 `SELECT`, **18/18 逐列一致**。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已知差异(无法在"核心零改动"下等价实现, 逐条注明影响面)
+#
+#   [1] 跨阵营(`是否跨阵营`)整条链路不可表达 —— 旧核心 6 处按它改写行为
+#       (GetFreeSlotsForTeam / BattlegroundQueue 三处 / BattleGroundHandler 三处 / ChatHandler 两处)。
+#       影响面: 配了跨阵营的战场退化成普通阵营战场(不崩、不报错, 只是玩法不同)。
+#   [2] 击杀数达标结束战场不可表达。理论上可在 `OnBattlegroundUpdate` 里自己数一遍再调
+#       `bg->EndBattleground(...)`, 但那会改变播报时机与去重(旧的进度播报是"每次击杀发一条",
+#       挂 tick 上会变成"每 tick 一条")⇒ **宁可不做**。
+#   [3] 各战场子类构造函数的常量覆盖不可表达(BattlegroundAB/WS/IC 的 `BG_*_MAX_*`)。
+#   [4] 进战场时按 `最低血量` 改写血量上限不可表达(BattleGroundHandler.cpp:41/217)。
+#   [5] `AddRandomBuff` 的"先按 `GetSpellInfo != nullptr` 过滤、再在过滤后的表里随机"是两段式,
+#       本模块**逐字保留**(含第二次 `GetSpellInfo`), 不做"顺手优化"。
+#   [6] 「被杀数」门槛(`获得奖励最小被杀数`)**不可表达** —— `BattlegroundScore::Deaths` 与
+#       `GetDeaths()` 在新核心都是 `protected`(BattlegroundScore.h:67/105, 公开面只有
+#       GetKillingBlows/GetDamageDone/GetHealingDone 三个), 模块侧**无公开读路**(见第四批 [H])。
+#       影响面: `被杀数 > 0` 的配置行, 该项退化为 `false` ⇒ 只按伤害/治疗/击杀三条判定
+#       (**比旧核心更严**: 只靠被杀数达标的玩家拿不到奖); `被杀数 == 0`(SQL 默认值)时**零差异**
+#       —— 因为 `Deaths >= 0` 对 uint32 恒真, 已在代码里用常量 true 等价替代。
+#       回退: 若要精确, 需要模块自管被杀数 —— 新钩子 `PlayerScript::OnPlayerPVPKill(killer, victim)`
+#       (核心触发点 Unit.cpp:14244, 与 `bg->HandleKillPlayer(victim, player)` 同一现场) +
+#       逐战场计数表(同 [要点 1] 的 `_randomBuffTimers` 手法), 并复刻两个守卫:
+#         ① `bg->GetPlayerScores()` 里有该玩家(公开可查, 与 `UpdatePlayerScore` 的守卫等价);
+#         ② 各战场子类覆盖体开头的 `if (GetStatus() != STATUS_IN_PROGRESS) return;`
+#            (Arena/EY/AV/WS/IC 有, AB/SA 无 ⇒ **类型相关**, 复刻要写类型判断)。
+#       **本轮刻意未实施**(同 [2] 的取舍: 不为一个非默认配置引入"新核心状态机与旧核心一致"
+#       的隐性假设), 待用户拍板。对应查询口 `GetRewKilleds()` 保留但**当前无消费点**。
+#   ⇒ [1]-[4] 对应的 4 个查询口(`GetCFFlag` / `GetEndKilss` / `GetMaxRes` / `GetLimitHP`)
+#     **保留但当前无消费点**, 代码与注释里都标了 [已知差异 n] / "无消费点"。
+#     这样做的好处: 将来核心补上钩子时可直接接线, 不必重新推导 SQL。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 开服日志应出现 `>> 已装载定时战场配置(序位 47b-1): N 条。`; 若 N = 0 且线上确有数据
+#      ⇒ 先查 `__战场` 的中文列名是否与线上一致(`CREATE TABLE IF NOT EXISTS` 是空操作,
+#      **不会帮我们改线上表的列名**)。
+#   2) 给一个战场(如战歌)配 `随机光环间隔时间 = 30` + 5 个合法光环 ID, 打一场 ⇒ 每 30 秒
+#      全场玩家应收到"XX 所有玩家获得随机效果 YY"且身上只剩这一个光环(前一个被移除)。
+#   3) 同一场里把 `随机光环ID1..5` 全填 0 ⇒ 不应有任何播报、不应报错(走 `buffVec.empty()` 分支)。
+#   4) 战场结束 ⇒ 战绩达门槛的玩家收到 `胜利/失败奖励模板ID` 的奖励; 门槛全填 0 ⇒ **所有人**都发
+#      (旧核心的 `>= 0` 恒真, 逐字保留, 不是 bug)。
+#      ⚠️ 但**不要**用"只把 `被杀数` 配成 > 0"来验第四项 —— 该项在新核心读不到, 已按"代入 0"降级,
+#         见 [已知差异 6](要验它得先让核心暴露公开取值器, 或改为模块自管被杀数)。
+#   5) 中途离开战场 / 直接下线 / 战场结束被踢出 ⇒ 三种路径都应移除随机光环
+#      (验证 [要点 2] 的超集判断)。
+#   6) 连打多场 ⇒ 第二场的随机光环计时**不应**继承第一场残值(验证 `OnBattlegroundDestroy` 的 erase)。
+#   7) 多线程环境(默认 `CONFIG_NUMTHREADS > 1`)下同时开多场配了随机光环的战场 ⇒ 观察是否有
+#      崩溃/卡死(验证 [要点 4] 的两把锁没有嵌套)。
+#
+# --------------------------------------------------------------------------------------------------
+FixedTimeBG|Reward|B5|47b-1|active
+
+# ==================================================================================================
+# 序位 47b-2 BattleIC(吃鸡战场)+ UnknownBG(死亡寻宝)—— ✅ active (2026-09-19)
+#
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/CustomEvent/
+#           BattleIC/BattleIC.h(63) + BattleIC.cpp(569)   = **438 活行**
+#           UnknownBG/UnknownBG.h(38) + UnknownBG.cpp(400) = **325 活行**
+#         两组件合计 **763 活行**(脚本实测, 去注释与空行)。
+#
+# ★ 本序位是 47b 的**第二半**(2026-09-19 三级拆分):
+#     47b-1 FixedTimeBG(定时战场)                —— ✅ 已完成
+#     47b-2 BattleIC + UnknownBG                —— ✅ 本序位
+#     47b-3 ArenaDuel + SACity + GurubashiChest + 47a 接缝 3(StageTrigger / HitSpellClone) —— ✅ 已完成
+#
+# --------------------------------------------------------------------------------------------------
+# ★★ 共同结论: **两个组件在旧核心里都是"关闭态 / 从未启用", 且原因各不相同**
+#
+#   BattleIC(吃鸡): `BGIC_EVENT_ID` 旧值 = **0**(旧 `Event.h:22`, 编译期常量)⇒ 四层不可达:
+#     ① `Event::Start()` 的 `if (eventId < 100) return;`(旧 :1083)早于
+#        `sBGIC->InitParams(eventId, _Map)`(旧 :1089)⇒ `InitParams()` 首行的
+#        `if (eventId != BGIC_EVENT_ID) return;` 恒真 ⇒ `_Map` **永远是 nullptr**;
+#     ② `BGIC::Valid()` 的第二个条件就是 `!_Map` ⇒ **恒 false**;
+#     ③ `Event::AcceptInvitation()` 的 BGIC 分支(旧 :883)排在 `IsActiveEvent(0)`(旧 :858)之后 ⇒ 不可达;
+#     ④ `Event::Stop()` 的 BGIC 分支(旧 :1187)排在 `Valid()`(旧 :1184)之后, 而 `Valid()` 成立要求
+#        `_EventId != 0`、分支成立又要求 `_EventId == 0` ⇒ **自相矛盾** ⇒ 不可达。
+#     ⇒ 线上**唯一**可观测的行为: 628 号图(Isle of Conquest)上、未处于战场的玩家 PVP 死亡 /
+#       被生物杀死时, 在尸体位置生成一个 entry = 2849 的箱子。其余全部空转。
+#
+#   UnknownBG(死亡寻宝): 唯一开关 `sUkBG->Start()` 的唯一调用点在 `CustomEvent.cpp:648` ——
+#     **那一行本身是注释**, 而 `CustomEvent.cpp` 是整文件被注释掉的废弃版本(活行 0)⇒ `_active`
+#     恒 false ⇒ `_vec` 恒空 ⇒ 4 个钩子 + 旧 `Player::RepopAtGraveyard` 里那段分支全部不可达。
+#     ⚠️ **唯一例外**: `UkBGTriggerAI` 的**构造函数**与 `Reset()` 不看 `_active`
+#        (见下 [要点 3]), 只要线上有 `creature_template.ScriptName = 'UkBGTrigger'` 的生物就会执行。
+#
+#   ⇒ 迁移策略统一为: **逐字复刻这份关闭态, 不"顺手打开"它**。
+#      打开需要把 `BGIC_EVENT_ID` / `UKBG_EVENT_ID` 改成真实事件号, 那是**运营/策划决策**,
+#      与"旧核心缺陷直接修"的授权是两件事。
+#
+# --------------------------------------------------------------------------------------------------
+# 旧核心侵入面 → 新落点(逐条)
+#
+#   BattleIC(9 处):
+#   旧核心位置                                        | 新落点                       | 级别
+#   --------------------------------------------------|------------------------------|------
+#   Event.cpp:1089 sBGIC->InitParams(eventId, _Map)   | CustomEvent::Start()         | (A)不可达
+#   Event.cpp:1189 sBGIC->Stop()                      | CustomEvent::Stop()          | (A)不可达
+#   Event.cpp:1468 sBGIC->UpdateSpawn(diff)           | CustomEvent::Update()        | (A)不可达
+#   Event.cpp:1483 if (_EventId == BGIC_EVENT_ID)     | CustomEvent::Update()        | (A)不可达
+#   Event.cpp:885  sBGIC->AddPlayer(player)           | CustomEvent::AcceptInvitation| (A)不可达
+#   Unit.cpp:14387 if (sBGIC->Valid(this)) (SetHealth)| ✗ 无钩子                    | ✗ 恒不生效
+#   Unit.cpp:16558 if (sBGIC->Valid(killer/victim))   | ✗ 无钩子                     | ✗ 恒不生效
+#   Spell.cpp:6526 if (sBGIC->IsAllowed(caster, id))  | ✗ 无钩子                     | ✗ 双重死代码
+#   GameObject.h:795 LootExtraItems(箱子塞装备)       | ✗ 无钩子                     | ✗ 见 [已知差异 1]
+#
+#   UnknownBG(3 处):
+#   旧核心位置                                        | 新落点                       | 级别
+#   --------------------------------------------------|------------------------------|------
+#   Player.cpp:6214 sUkBG->InUkBG(this) && Zone==400  | PlayerScript::               | (B)不可达
+#     (RepopAtGraveyard 中段, 传送 homebind + 3 Cast  |  OnPlayerCanRepopAtGraveyard |
+#      + ResurrectPlayer(1.0f), 命中即 return)         |  ★ 返回值取反                |
+#   Event.cpp:879 sUkBG->AddPlayer(player)            | CustomEvent::AcceptInvitation| (A)不可达
+#   Event.cpp 里对 sUkBG->Start() 的转发              | **不存在** —— 旧核心就没有   |  —
+#     (唯一调用点在注释掉的废弃文件里)                  |                              |
+#
+#   (A) = 语义完全等价(接缝已回填, 因旧常量 = 0 而不可达);
+#   (B) = 钩子粒度不同(新核心的钩子在函数**最顶部**且是"否决"语义)⇒ 逐句核对见下 [要点 4]。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 1] BattleIC 的 5 个接缝**只回填 2 个**, 另 3 个刻意保持注释
+#
+#   回填的 2 个(旧核心可达路径上确实会执行到):
+#     · `CustomEvent::AcceptInvitation()` 的 `BGIC_EVENT_ID` / `UKBG_EVENT_ID` 分支
+#       (旧 Event.cpp:877-887);
+#     · `CustomEvent::Start()` 里的 `sBGIC->InitParams(eventId, _Map);`(旧 :1089)。
+#       ⚠️ 旧核心对**每一个**事件都调它(不只是吃鸡事件)⇒ **不能加条件**, 已逐字照办。
+#   保持注释的 3 个(已证明不可达, 回填只会增加噪声):
+#     · `CustomEvent::Stop()` 的 `sBGIC->Stop()`(旧 :1187-1191);
+#     · `CustomEvent::Update()` 的 `sBGIC->UpdateSpawn(diff)`(旧 :1467-1468);
+#     · `CustomEvent::Update()` 的 `if (_EventId == BGIC_EVENT_ID) return;`(旧 :1483)。
+#   判据: 这 3 处的守卫(`Valid()`)与分支条件(`_EventId == BGIC_EVENT_ID == 0`)互斥, 见上文 ④。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 2] BattleIC 的三条"不可表达"在关闭态下**影响面为零**
+#
+#   新核心没有"禁止改血量 / 禁止死亡 / 允许施法"这类钩子(旧核心是直接改 `Unit.cpp` / `Spell.cpp`)。
+#   但旧核心那三处侵入的第一句就是 `if (sBGIC->Valid(...))`, 而 `Valid()` 恒 false ⇒ **恒不生效**。
+#   第三条还是**双重**死代码: `Valid()` 恒 false, 且 `IsAllowed()` 的函数体直接 `return false;`
+#   (旧注释"以下技能允许平静状态下使用"下面**没有实现**)。
+#
+#   ⚠️ 本模块**保留**了 `Valid()` / `IsAllowed()` 两个函数(无调用点), 只为逐字对照与将来复核 ——
+#      不要因为"没人调用"而删掉, 否则下次有人想开吃鸡就得重新推导。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 3] UnknownBG 的 `UkBGTriggerAI` 是**唯一**在线上会真正执行的部分
+#
+#   `UkBGTriggerAI` 的构造函数与 `Reset()` **不看** `sUkBG->Active`:
+#     · 构造: `me->m_SightDistance = 1000.0f` + `me->GetMap()->SetVisibilityRange(420.0f)` + 设 `UKBG_R`;
+#     · `Reset()`: 无条件 `Summon()`(250 × 2 个游戏物体)+ `Spawn()`(i_max/10 个物体/生物)。
+#   而 `Reset()` 会被核心在 `Creature::Respawn()`(Creature.cpp:2111 `AI()->Reset()`)与
+#   `CreatureAI::EnterEvadeMode()`(CreatureAI.cpp:263)里调用 ⇒ **必须逐字保留**。
+#   ⇒ 上线前请确认线上**是否**存在 `ScriptName = 'UkBGTrigger'` 的生物:
+#     存在 ⇒ 这些物体每次重生/脱战都会再召唤一批(旧核心同样如此, 不是迁移引入的);
+#     不存在 ⇒ 本组件在线上完全静默。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 4] `OnPlayerCanRepopAtGraveyard` 的粒度差异 + 逐句等价核对(UnknownBG)
+#
+#   旧核心插入点在 `Player::RepopAtGraveyard` **中段**(`m_deathTimer = 0` 之后、找墓地之前),
+#   内容是"传送 homebind + `CastSpell(24171)` + `ResurrectPlayer(1.0f)` + 2 个 `CastSpell` + `return`"。
+#   新核心只在函数**最顶部**给了一个插手点(Player.cpp:5001), 语义是"否决":
+#       if (!sScriptMgr->OnPlayerCanRepopAtGraveyard(this)) return;
+#   ⇒ 本模块在钩子内**原样执行旧分支的 5 句**, 再返回 false 拦下核心流程
+#      (写成 `return !sUkBG->HandleRepopAtGraveyard(player);`)。
+#   ⚠️ 写反的后果: 没参加死亡寻宝的玩家释放尸体后**什么都不发生**(既不复活也不送墓地, 卡尸体)。
+#      这与 47a `DiedTele` / 45 `Tele` 是同一个坑, 三处都必须在同一冒烟用例里一起验。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 5] UnknownBG 的三个文件级全局量收进单例成员
+#
+#   旧 `UnknownBG.cpp:7-9` 定义、`UnknownBG.h:8` `extern` 了三个全局量:
+#       `std::vector<UkBGTemplate> UkBGVec` / `uint32 UKBG_KILLEDSEQUENCE` / `float UKBG_R`
+#   ⇒ 分别收进 `UkBG::_vec` / `_killedSequence` / `_r`(对外 `GetR()` / `SetR()`)。
+#   收编前已 grep 全部引用点(全在 `UnknownBG.cpp` / `UnknownBG.h` 内)⇒ 不会漏改。
+#   ⚠️ `UkBGTriggerAI` 读写 `UKBG_R` 的位置全部走 `sUkBG->GetR()` / `SetR()`, 语义不变。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 6] 三处"旧核心成员/变量声明了但从未使用"⇒ 不迁移(逐条已 grep 确认)
+#
+#   · `UkBGTriggerAI::SummonList Summons`(旧 :241 + 构造 `Summons(me)` 旧 :253)—— 全文件无读取;
+#     `SummonList(Creature*)` 构造是 trivial 的 `me(creature)`, **无副作用**。
+#   · `UkBGTriggerAI::uint32 map = me->GetMapId()`(旧 :248)—— 全文件无读取(读的是 `UkBG::_map`)。
+#   · `spell_bgic_shoot::_x/_y/_z` + `Load()`(旧 :558-566)—— 三个成员只在 `Load()` 里赋值、
+#     从未被读取; `Load()` 恒 `return true`(基类默认实现就是 `return true`)。
+#   ⚠️ 保留它们会触发 `-Werror` 下的 `-Wunused-*` 排查噪声(铁律: "迁移时多写的变量直接删")。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 7] `BGIC::SendScreenMessage` 与 `UnknownBG` 的全服刷屏是**两个不同**的东西
+#
+#   · `BGIC::SendScreenMessage(text)` = 只发给**吃鸡参与者**(遍历 `_PlayersMap`);
+#   · 旧 `sWorld->SendScreenMessage(text)` = **全服中央刷屏**, UnknownBG 用的是这个。
+#   新核心没有 `World::SendScreenMessage` ⇒ 本模块在 `UnknownBG.cpp` 里复刻了一份
+#   `BroadcastScreenMessage()`(匿名命名空间, `CHAT_MSG_RAID_BOSS_EMOTE` + `sWorldSessionMgr->SendGlobalMessage`),
+#   与 47a 的 `CustomEvent::BroadcastScreenMessage`、mod-zh-chars 的 Reincarnation 同款。
+#   ⚠️ 这是"旧核心全局工具的等价物", **不是**跨模块业务接缝 ⇒ 复刻而不跨组件调用。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已修复的旧核心缺陷(逐条: 旧行为 → 修复 → 影响面 + 回退)
+#
+#   BattleIC:
+#   (1) `BGIC::Stop()` 里 `BGICSortMapByValue(...)` 排完序后**把结果整个丢掉**
+#       (旧 BattleIC.cpp 排序后直接遍历 `_PlayersMap`, 榜单顺序 = 哈希表顺序)。
+#       修复: 用排序后的 `tVector` 决定榜单顺序, 吃鸡者 = 排序后第一个仍在线者。
+#       影响面: 本组件关闭态 ⇒ 可达行为**零变化**; 一旦开启, 榜单从"随机顺序"变成"按击杀数降序"。
+#       回退: 删掉 `tVector` 那几行, 改回直接遍历 `_PlayersMap`。
+#   (2) `BGIC::Stop()` 里 `std::ostringstream oss1` 声明在**循环外**, 逐玩家拼接时**从不重置**
+#       ⇒ 第 2 个玩家起播报里会叠加上一个人的内容。
+#       修复: 把 `std::ostringstream oss1;` 移进循环体内。
+#       影响面: 同上(关闭态零影响); 开启后播报文案正确。回退: 把声明移回循环外。
+#   (3) `BGIC::Reset()` 里 `_PoisonNpcGUIDVec.clear()` **放在移除循环之前**
+#       ⇒ 循环里遍历的正是这个刚被清空的容器 ⇒ 毒雾 NPC 永远移不掉(每次 Reset 累积一批)。
+#       修复: 把 `clear()` 移到移除循环**之后**(顺序不能反)。
+#       影响面: 关闭态零影响; 开启后不再累积残留 NPC。回退: 把 `clear()` 移回循环前。
+#   (4) `spell_bgic_shoot::Cast()`(旧 BattleIC.cpp:504-539)的**三处空指针解引用**:
+#       ① `caster` 未判空、且未判是不是玩家 ⇒ 生物施法时 `caster->ToPlayer()` 返回 nullptr;
+#       ② `GetSpell()->m_targets.GetDstPos()` 未判空 —— `GetDstPos()` 在"没有目标点"时返回 nullptr;
+#       ③ `caster->FindNearestCreature(3, 100)` 之后**不判空**就用 `victim->GetPositionX()`。
+#       修复: 三个前置条件任一不满足就直接 `return SPELL_CAST_OK`(不改施法结果, 只摘掉崩溃路径)。
+#       影响面: 修复前后**可达行为完全一样**(旧路径要么崩、要么只打一行调试文本 "2")⇒ 纯收益。
+#       回退: 去掉那三个 if。
+#
+#   UnknownBG: **未发现需要修复的缺陷**(逐函数复核过: 越界、未初始化、容器失效、空指针均无;
+#     `CheckDone()` 里对 `rewId` 仍为 0 的败者也调 `sRew->Rew()` 是**旧核心有意为之** ——
+#     `Reward::Rew()` 在 `rewId == 0` 时首行就 return(Reward.cpp:106-107), 不是缺陷)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已知差异(无法在"核心零改动"下等价实现, 逐条注明影响面)
+#
+#   [1] BattleIC 的 `LootExtraItems`(旧 `GameObject::LootExtraItems`, 由核心 `LootMgr.cpp:480-487`
+#       在 `Loot::FillLoot()` 里填充、`Player.cpp:9853` 搬运)**整段不迁移**。
+#       为什么"只迁移一半"更糟: 旧逻辑是"把死者装备从尸体上销毁 + 把同一批物品塞进箱子",
+#       只做销毁那一半 = 玩家白丢装备 ⇒ 宁可整段不做。
+#       ⚠️ 新核心确实有 `PlayerScript::OnPlayerBeforeSendLoot`(Player.cpp:8358, 在
+#       `SMSG_LOOT_RESPONSE` 之前), 理论上能补, 但只对"打开箱子"那一次生效, 且要自己重建
+#       `Loot` 条目 ⇒ 判定为"能做但不做", 避免引入未被验证的掉落逻辑。
+#       ★ 互链(2026-09-20): B7 序位 60 PlayerLoot 对**同一机制**做了注入式替代
+#       (`mod-zh-pvp/src/PlayerLoot/`, OnPlayerBeforeSendLoot + GO_READY 判据) ——
+#       那边"塞装备进箱子"是功能本体(不做 = 功能全死), 这边只是装饰性行为且关闭态恒不生效,
+#       两处处置不同是刻意选择, 不冲突。
+#       影响面: 关闭态下 `_DieLootItemMap` 恒空(它只由 `InitParams()` 填充, 而 `InitParams()`
+#       首行就 return)⇒ **零影响**。
+#   [2] BattleIC 的三处核心侵入不可表达(见 [要点 2])。影响面: **零**(关闭态下恒不生效)。
+#   [3] UnknownBG 的 `HandleRepopAtGraveyard` 会跳过核心在 Player.cpp:5006 的那段
+#       "AREA_FLAG_NEED_FLY 区域 / 掉出地图 ⇒ `ResurrectPlayer(0.5f)` + `SpawnCorpseBones()`"
+#       (旧核心这段在 UkBG 分支**之前**执行过, 新核心在钩子**之后**)。
+#       `ResurrectPlayer(0.5f)` 会被随后的 `ResurrectPlayer(1.0f)` 整体覆写 ⇒ 无差异;
+#       `SpawnCorpseBones()` 在旧核心的 UkBG 分支里**本来也没有对应调用** ⇒ 不补(补了反而会给
+#       "正常情形"引入旧核心没有的行为)。
+#       ⇒ 实际差异: 仅当玩家处于 NEED_FLY 区域或低于地图最低高度时尸体不转骨头; 且该分支在本
+#         组件关闭态下不可达 ⇒ 影响面 **零**。
+#   [4] UnknownBG 的 `PlayerPosCheck()` 把旧的网格搜索换成 `Map::GetPlayers()` + 手工距离判断
+#       (新核心没有 `GetPlayerListInGrid`)。两个条件(存活 / 1000 码内)与距离算法逐字等价
+#       (两侧 `_IsWithinDist` 都是 `dist2compare + GetObjectSize() + obj->GetObjectSize()`)。
+#       ⇒ 判定为**等价改写**, 不是差异; 记录在此仅为留痕。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线依赖(运维侧)
+#   · 无新增数据表: 两个组件都不读表(`BattleIC` 的 `_DieLootItemMap` / `_PosionNpcPosVec` 由
+#     事件参数填充, 而事件参数来自 47a 的 `_事件*` 系列表; `UnknownBG` 完全不读表)。
+#   · `UnknownBG` 依赖线上 `creature_template` 里存在 `ScriptName = 'UkBGTrigger'` 的生物行
+#     (本次迁移**不改**任何 `creature_template` 数据)。脚本名已逐字保留, 无需改库。
+#   · `BattleIC` 依赖 `spell_script_names` 里 `spell_bgic_shoot` 的绑定(脚本名逐字保留)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 开服不应出现任何与 `sUkBG` / `sBGIC` 相关的报错; 若线上有 `ScriptName='UkBGTrigger'` 的
+#      生物, 其重生/脱战会召唤一批游戏物体(见 [要点 3])—— 这是旧行为, 不是迁移引入的。
+#   2) **释放尸体三连测**(验证 47a / 45 / 47b-2 的注册顺序 + 返回值取反):
+#      a) 普通玩家(不在任何活动/副本里)释放尸体 ⇒ 正常去最近墓地;
+#      b) 在活动里的玩家释放尸体 ⇒ 传到活动墓地(47a 的 `DiedTele` 先吃);
+#      c) 在配了死亡传送的副本里的玩家释放尸体 ⇒ 传到配置坐标(45 的 `Tele`);
+#      d) ⚠️ 以上三种都**不应**出现"卡在尸体状态、什么都不发生"。
+#   3) 在 628 号图(Isle of Conquest)上、未排队战场的玩家 PVP 死亡 ⇒ 尸体处应出现一个箱子
+#      (entry 2849); 生物击杀同样应出现。这是 BattleIC 在关闭态下**唯一**可观测的行为。
+#   4) 施放绑定了 `spell_bgic_shoot` 的技能 ⇒ **不应崩服**(验证已修缺陷 (4) 的三个守卫);
+#      若施法者是人形且 100 码内有 entry=3 的生物(标准库里没有)才会打出一行 "2"。
+#   5) 多线程环境(默认 `CONFIG_NUMTHREADS > 1`)下: 大量 PVP 死亡 + 玩家上下线 + 换图同时发生
+#      ⇒ 观察是否崩溃/卡死(验证 `_stateMutex` 与 CustomEvent / InstanceDieTele 的锁没有互相嵌套)。
+#
+# --------------------------------------------------------------------------------------------------
+BattleIC|Reward,CommonFunc,CustomEvent|B5|47b-2|active
+UnknownBG|Reward,CommonFunc,CustomEvent|B5|47b-2|active
+
+# ==================================================================================================
+# 序位 47b-3 ArenaDuel(竞技场擂台赛) + SACity(僵尸围城) + GurubashiChest(古拉巴什宝箱)
+#            + 47a 接缝 3(StageTrigger / HitSpellClone) —— ✅ active (2026-09-19)
+#
+# 旧核心: xiaohuaiazcore/src/server/scripts/Custom/CustomEvent/
+#           ArenaDuel/ArenaDuel.h(117 行) + ArenaDuel.cpp(757 行)   = **710 活行**(95 + 615)
+#           SACity/SA.h(18 行)         + SACity/SAScripts.cpp(227)   = **210 活行**(13 + 197)
+#           GurubashiChest/GurubashiChest.cpp(85 行)                 =  **69 活行**
+#           Event.cpp 的 StageTrigger(160-236) / HitSpellClone(238-440) = **214 活行**(59 + 155)
+#         四者合计 **1203 活行**(脚本实测, 去注释与空行)。
+#
+# ★ 本序位是 47b 的**第三半**(2026-09-19 三级拆分):
+#     47b-1 FixedTimeBG(定时战场)                        —— ✅ 已完成
+#     47b-2 BattleIC + UnknownBG                        —— ✅ 已完成
+#     47b-3 本序位(四块)                                  —— ✅ 本序位
+#
+# --------------------------------------------------------------------------------------------------
+# ★★ 共同结论: **四个子组件在旧核心里全都是"真在跑"** —— 与 47b-2 的两个"关闭态"完全相反
+#
+#   判据 = **逐入口抄第一个守卫**(见 MIGRATION_PROGRESS.md §9.9 判据 2 / §9.10 判据 1)。
+#   本序位四个子组件的证据(逐条):
+#
+#   ArenaDuel —— 4 个入口**全部可达**:
+#     ① 报名: 旧 `MiscHandler.cpp:118` 的**早派发** `sEvent->AcceptInvitation(player, menuId)`
+#        在 `eventId == ARENA_DUEL_SIGNUP_EVENT_ID(100)` 时走 ArenaDuel 分支 —— 100 能穿过
+#        `IsActiveEvent`(`game_event` 表里配了 id=100 即可) ⇒ **可达**;
+#     ② 开始: 旧 `Event.cpp:1100` `sArenaDuel->SetState(ARENA_DUEL_STATE_START)`(eventId == 101);
+#     ③ 逐图 tick: 旧 `Map.cpp:883` `sArenaDuel->Update(this, t_diff)` —— 在 `Map::Update` 里
+#        **无条件**调用(不像 `sEvent->Update` 那样先判活动) ⇒ **必然执行**;
+#     ④ NPC: `CreatureScript("ArenaDuelCreatureScript")` 由线上 `creature_template.ScriptName`
+#        绑定 ⇒ 有该 NPC 就会走。
+#     ⚠️ 唯一关闭态 = **下注(赌博)子系统**: `ARENA_DUEL_GAMBLE_ENABLE == false`(编译期常量)
+#        ⇒ 进不了 `ARENA_DUEL_STATE_GAMBLE` ⇒ `PopGamble()` / `menuId 7779` /
+#        `OnPlayerGossipSelectCode` / `_gambleMap` 写入**全不可达**;
+#        `CloseGamble()` **可达**(`EndDuel()` 无条件调), `EndGamble()` 可达但恒空转。
+#
+#   SACity —— 5 条证据:
+#     ① 线上 `creature_template.ScriptName = 'SATrigger'` 的生物即绑定;
+#     ② `SATriggerAI::Reset()` **无守卫** ⇒ 每次刷新无条件召唤 7 + 5 个物体 + 19 个生物;
+#     ③ `EVENT_NOTICE` 分支 **无守卫** ⇒ `Reset()` 后 **30 秒**全服刷屏("[僵尸围城]僵尸两分钟后出现…");
+#        ⚠️ 2026-09-19 勘误: 原写"30 ms"是**单位误读**(`IN_MILLISECONDS = 1000`, Common.h:53)
+#           ⇒ `30 * IN_MILLISECONDS` = 30 秒、`150 * IN_MILLISECONDS` = 150 秒。详见下方
+#           "编译修复(第二批)"里的 (b) 勘误。
+#     ④ `EVENT_SUMMON` 里 `FindNearestCreature` 判重与 `StopEvent` **不在**
+#        `IsActiveEvent(EVENT_ID_SA)` 守卫之内 ⇒ 每 1000 ms 都跑一次;
+#     ⑤ `CorpseCreatureAI::Reset()` 无守卫, `UpdateAI` 一旦在 5 码内找到可破坏建筑就
+#        `setDeathState(JustDied, true)` **自毁(不可逆)** ⇒ 脚本名/坐标不能错。
+#
+#   GurubashiChest —— 脚本内**零守卫**: `InitializeAI()` 直接排 3 个事件, **不判**活动是否开启。
+#     "只在活动期存在"由核心 `game_event_creature`(event 112)的刷怪机制保证
+#     ⇒ 登记为**上线依赖**, **不加守卫**(加了才是发明行为)。
+#
+#   StageTrigger / HitSpellClone —— 两个野外 CreatureScript, `Reset()` 都没有活动守卫
+#     ⇒ 与 47a 的活动框架(`_EventId` 驱动)**完全解耦**。
+#
+#   ⇒ 迁移策略统一为: 每一处常量 / 脚本名 / 坐标 / 法术 id / 数量都**逐字保留**;
+#      与 47b-2 的"逐字复刻关闭态"是**相反**的处置。
+#
+# --------------------------------------------------------------------------------------------------
+# 旧核心侵入面 → 新落点(逐条)
+#
+#   ArenaDuel(6 处, 全部 (A) 级):
+#   旧核心位置                                            | 新落点                                 | 级别
+#   ------------------------------------------------------|----------------------------------------|-----
+#   Map.cpp:883 sArenaDuel->Update(this, t_diff)          | AllMapScript::OnMapUpdate              | (A)
+#   ArenaDuel.cpp:663 ArenaDuelPlayerScript::OnDuelEnd    | PlayerScript::OnPlayerDuelEnd          | (A)
+#   ArenaDuel.cpp:674 ::OnGossipSelectCode                | PlayerScript::OnPlayerGossipSelectCode | (A)不可达
+#   ArenaDuel.cpp:703 CreatureScript("ArenaDuelCreature…") | CreatureScript(同名, 脚本名逐字保留)    | (A)
+#   Event.cpp:864-875 / :1098-1102(两处接缝)               | CustomEvent::AcceptInvitation / Start  | (A)
+#   DataLoader.cpp:285 sArenaDuel->Load()                 | WorldScript::OnLoadCustomDatabaseTable | (A)
+#
+#   SACity(2 处, 全部 (A) 级, **无接缝 / 无数据表 / 无 PlayerScript**):
+#   CreatureScript("SATrigger")       | CreatureScript("SATrigger")       | (A)
+#   CreatureScript("CorpseCreature")  | CreatureScript("CorpseCreature")  | (A)
+#
+#   GurubashiChest(1 处):
+#   CreatureScript("npc_gurubashi_chest") | CreatureScript(同名) | (A)
+#
+#   StageTrigger / HitSpellClone(2 处, 落在 47a 的 CustomEventHooks.cpp 内):
+#   Event.cpp:170 CreatureScript("StageTrigger")   | CreatureScript("StageTrigger")   | (A)
+#   Event.cpp:239 CreatureScript("HitSpellClone")  | CreatureScript("HitSpellClone")  | (A)
+#   (旧 `AddSC_CustomEventScript()` 一并注册三个脚本 ⇒ 本模块同样在
+#    `AddSC_zh_instance_customevent()` 里注册, 1:1 映射, **不另开注册函数**)
+#
+#   (A) = 语义完全等价(含守卫逐字保留)。本序位**没有** (B) 级落点。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 1] ArenaDuel 的 `OnPlayerDuelEnd` 两道守卫必须**逐字**保留, 顺序也不能换
+#
+#   旧 `ArenaDuel.cpp:663-672`:
+#       if (!sGameEventMgr->IsActiveEvent(ARENA_DUEL_START_EVENT_ID)) return;   // 守卫 1
+#       if (winner->GetAreaId() != ARENA_DUEL_AREA_IN) return;                  // 守卫 2
+#       sArenaDuel->EndDuel(winner, loser);
+#
+#   守卫 1 是**必需**的, 不是可选优化: `OnPlayerDuelEnd` 对**每一场**决斗都会触发
+#     (玩家对玩家的普通 `/决斗` 也算)。101 号事件不在跑 ⇒ 这局不是擂台赛 ⇒ 放过。
+#     ⚠️ 省掉它的后果: 任何人在区域 2177 里赢下一场**普通**决斗都会被 `EndDuel()` 当成
+#        擂台赛冠军处理 —— 直接发 `ARENA_DUEL_CHAMPION_SPELL`、把双方传走、把活动置 END。
+#   守卫 2 把接管范围限制在擂台赛场地内(`ARENA_DUEL_AREA_IN == 2177`)。
+#     ⚠️ 只判 `winner` 不判 `loser` 是旧核心原文, **逐字保留**。理论上存在"胜者还在场内、
+#        败者已被打出场外"的边界, 但擂台赛判负是打到 1 HP 而非打死(双方都还在 2177 内)
+#        ⇒ 走不到; 万一走到, 本局按普通决斗结算, 后果只是"这一局不算数" ⇒ **不修**。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 2] ArenaDuel 的 2 个文件级全局量收进单例成员 + 3 个持锁口(★ 线程安全核心)
+#
+#   旧 `ArenaDuel.cpp` 定义、`ArenaDuel.h` `extern` 了两个全局量:
+#       `std::map<uint32, ArenaDuelTemplate> ArenaDuelMap`        → `_signupMap`
+#       `std::unordered_map<uint64, int64> AreaDuelGambleMap`     → `_gambleMap`
+#   收编理由(不是风格问题): 旧核心把 `ArenaDuelMap` 暴露成全局符号, 于是 `Event.cpp`(报名分支)
+#     与 `ArenaDuel.cpp`(业务)各自**无锁**读写同一张表; 新架构下 `Update()` 跑在地图 worker
+#     线程、`AcceptInvitation()` 跑在世界会话线程 ⇒ 对 `std::map` 的并发读写是**真 UB**。
+#   ⇒ 收进成员 + 统一走 `_stateMutex`(recursive, 理由见 .h), 跨组件访问改由**三个持锁口**完成:
+#       `IsSignupOpen()` / `IsSignedUp(Player*)` / `SignupIfAbsent(Player*)`
+#     (`CustomEvent::AcceptInvitation` 与 `ArenaDuelCreatureScript` 已改用它们,
+#      **不**直接触碰 `_signupMap`)。
+#   ⚠️ 旧核心的"查不到才 Signup, 但无论查没查到都发那条报名成功提示"**逐字保留**
+#      ⇒ 重复点报名会再提示一次, 这是旧行为。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 3] ★ `EndDuel()` 里**绝不能**清 `Player::duel` —— 新核心的钩子调用点在函数**中段**
+#
+#   `EndDuel()` 是从 `OnPlayerDuelEnd` 钩子进来的, 而该钩子的调用点(新 `Player.cpp:6619`)
+#   在 `Player::DuelComplete` 的**中段**: 其后 6671-6710 一大段仍要解引用
+#   `duel->Initiator` / `duel->StartTime` / `duel->Opponent`, `duel.reset(nullptr)` 在
+#   6727-6728 才执行 ⇒ **提前清 = 必然空指针崩服**。
+#   ⇒ 本模块的 `EndDuel()` 只做业务(发奖/传送/置 END), 清理由核心完成。
+#   ⚠️ 这一条是"新核心结构变了"导致的**新**风险, 旧核心没有(旧 `duel` 是裸 `new`, 无自动清理)。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 4] 新核心的 `DuelInfo` 是**完全不同的结构**, 必须逐字段重映射
+#
+#   旧 `Player.h:317-328`(POD, 默认构造后逐字段赋值):
+#       Player* initiator; Player* opponent; time_t startTimer; time_t startTime;
+#       time_t outOfBound; bool isMounted; bool istop;
+#   新 `Player.h:363-373`(有构造、成员 **const**):
+#       DuelInfo(Player* opponent, Player* initiator, bool isMounted);
+#       Player* const Opponent; Player* const Initiator; bool const IsMounted;
+#       DuelState State = DUEL_STATE_CHALLENGED; time_t StartTime = 0; time_t OutOfBoundsTime = 0;
+#   映射(逐字段对照旧 `StartDuel()` 的两段赋值):
+#       旧 `duel->initiator = _DUELER_1` + `opponent = _DUELER_2` + `isMounted = false`
+#         ⇒ `std::make_unique<DuelInfo>(/*opponent=*/d2, /*initiator=*/d1, false)`
+#       旧 `duel2->initiator = _DUELER_1` + `duel2->opponent = _DUELER_1` + `isMounted = false`
+#         ⇒ `std::make_unique<DuelInfo>(/*opponent=*/d1, /*initiator=*/d1, false)`
+#       ⚠️ 第二段的 `opponent` 就是 `_DUELER_1` —— 那是**对的**(`Opponent` = "持有这份
+#          `DuelInfo` 的玩家的对手", 对 d2 而言对手就是 d1)。**不是笔误, 逐字保留**。
+#   旧 `startTime = 0` / `startTimer = 0`: `StartTime` 默认就是 0 ⇒ 不用写;
+#       `startTimer` 在新核心由 `State` 承担 ⇒ 见 [已知差异 2]。
+#   ⚠️ **新核心没有 `DuelInfo.h`**(`struct DuelInfo` 直接定义在 `Player.h:363`;
+#      旧核心同样定义在 `Player.h:317`, 全仓从来没有过这个头文件)⇒ **不要写那个 include**。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 5] 脚本名是**数据库绑定**, 逐字保留; 类名可以改
+#
+#   | 旧写法 | 必须逐字保留的部分 | 绑定点 |
+#   |--------|-------------------|--------|
+#   | `CreatureScript("ArenaDuelCreatureScript")` | 字符串 | `creature_template.ScriptName` |
+#   | `CreatureScript("SATrigger")` / `("CorpseCreature")` | 字符串 | `creature_template.ScriptName` |
+#   | `CreatureScript("npc_gurubashi_chest")` | 字符串 | `creature_template.ScriptName` |
+#   | `CreatureScript("StageTrigger")` / `("HitSpellClone")` | 字符串 | `creature_template.ScriptName` |
+#   | `PlayerScript("ArenaDuelPlayerScript")` | **无**(只用于日志) | — |
+#
+#   ⇒ 类名按本模块惯例统一加 `ZhInstance` 前缀; `CreatureScript(...)` 的字符串**一个字都不动**。
+#   ⚠️ 为什么不用新核心推荐的 `RegisterCreatureAI(X)`(脚本名 = `#X`): 那要求类名就叫
+#      `SATrigger` / `CorpseCreature` / … , 与旧核心的"外层 CreatureScript + GetAI"结构对不上。
+#      本模块沿用**项目既有惯例**(见 UnknownBGHooks.cpp ★ 2 / StageHooks.cpp ★ 1)。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 6] ArenaDuel 的 `characters_arena_duel` 沿用**英文表名 + 英文列名**(DDL 见模块 SQL)
+#
+#   旧核心对它的**全部**接触点(已全仓 grep):
+#       旧 `CharacterDatabase.cpp:598` `CHAR_REP_ARENA_DUEL` = `REPLACE INTO characters_arena_duel
+#                                     (guid, selected, winnum) VALUES (?, ?, ?)`
+#       旧 `CharacterDatabase.cpp:599` `CHAR_DEL_ARENA_DUEL` = `TRUNCATE TABLE characters_arena_duel`
+#       旧 `ArenaDuel.cpp:53`           `SELECT guid,selected,winnum FROM characters_arena_duel`
+#   **全仓没有任何 DDL** ⇒ 不知道真实列类型/主键(与序位 32 `character_custom_skill` /
+#   37 `character_recruit` / 40 `account_rank` 同类处置)。
+#   ⇒ ★ 2026-09-21 更新: 不再登记 verify_exempt, DDL 已并入 `mod_zh_instance_characters.sql`
+#     (本模块**第一份角色库 SQL**); 列名由代码反推、类型由 C++ 类型强推、主键为推测。
+#     复位判据(线上权威) = `SHOW CREATE TABLE characters_arena_duel;`
+#   ⚠️ 新核心已**没有** `CHAR_REP_ARENA_DUEL` / `CHAR_DEL_ARENA_DUEL` 两个 PreparedStatement
+#      枚举(已 grep 确认)⇒ 改走 `CharacterDatabase.Query(...)` / `.Execute(...)` 的**裸 SQL**。
+#   ⚠️ 旧核心"无主键表 + `REPLACE INTO`"的手法在本表**不适用**(这是存量表, 结构未知, 不动它)。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 7] SACity 的 `SACity` 空单例**不迁移**(死代码论证)
+#
+#   旧 `SA.h:5-17` 的 `class SACity` **类体是空的**(无成员/方法/状态), 只有 `sSACity` 宏。
+#   全旧核 grep: `sSACity` 命中 1 处 = `SA.h:17` 自己的宏定义; `SACity` 命中 6 处, 除 `SA.h`
+#   自身外只有 `Event.cpp:14` 与 `CustomEvent.cpp:14` 两个 `#include "SACity/SA.h"`,
+#   而这两个文件**都没有**用到 `sSACity`(它们要的是两个宏)。
+#   ⇒ 用户数 = 0、无状态可迁 ⇒ **不迁移**(与 47b-2 对 `UkBGTriggerAI::Summons` 同款处置)。
+#   ⚠️ 反过来说: 凭空保留一个空单例只会让人误以为"这里面有共享状态, 改它要加锁", 是**误导**。
+#   保留的是两个跨文件契约宏: `EVENT_ID_SA`(80) 与 `CorpseCreature_ENTRY`(50008)。
+#
+# --------------------------------------------------------------------------------------------------
+# [要点 8] GurubashiChest 是 47b-3 里**最小**的子组件 ⇒ 单文件, 不为凑三件套造空头文件
+#
+#   旧 `GurubashiChest.cpp` 只有 85 行(69 活行): 1 个 `CreatureScript` + 1 个 `ScriptedAI`,
+#   没有 `.h`、没有数据表、没有钩子、没有跨文件契约。
+#   ⇒ 只写 `src/GurubashiChest/GurubashiChestHooks.cpp` 一个文件
+#      (**不**造 `GurubashiChest.h` / `GurubashiChest.cpp` 两个空壳)。
+#   ⚠️ 旧文件头两行运维注释 `//eventid 112` / `//creature guid 213732` **逐字保留**
+#      —— 它们记录了"这个箱子由哪个事件刷、线上实例 guid 是多少", 是运维排障的唯一线索。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已修复的旧核心缺陷(5 条, 判据见 MEMORY.md 红线 5: 崩溃/UB 一律修)
+#
+#   ArenaDuel:
+#   (1) `ArenaDuel` 的 **11 个成员全部没有初值**(旧核心没有构造函数)⇒ 首次 `Update()` 读
+#       未初始化的 `_State` / `_DUELER_*`。
+#       修复: 全部补默认值(`_state{ARENA_DUEL_STATE_SIGNUP}` / `_waitSecs{ARENA_DUEL_WAIT_SECS}`
+#       / `_pillar[4]{0,0,0,0}` 等)。`ArenaDuelTemplate` 也补了字段默认值 —— 它是**按值
+#       push/insert 进容器的 POD**, 少赋一个字段就是未初始化读(UB)。
+#       影响面: 旧行为本就依赖"恰好为 0"⇒ 与默认值一致 ⇒ **可达行为不变**。回退: 删默认值。
+#   (2) `Player* _DUELER_1` / `_DUELER_2` 是**裸指针长期持有**, 玩家下线/换图后悬垂
+#       (违反 AGENTS.md "don't store a raw `Player*` past the current call/tick" 红线)。
+#       ⚠️ 不是纸面问题: `Update()` 每个 tick 都对它们做 `CheckDueler()`(内部 `IsInWorld()`)
+#          与 `AddAura`, 而决斗双方在 `ARENA_DUEL_STATE_DUEL` 下**可以随时下线**。
+#       修复: 改 `ObjectGuid` + 用时解析(`ObjectAccessor::FindConnectedPlayer`)。
+#       影响面: 修复后"对手已下线"的局会正常走 `CheckDueler()` 的判负分支(旧核心是 UB)。
+#       回退: 改回裸指针。
+#   (3) `StartDuel()` 里 `_DUELER_1->duel = duel;` 覆盖旧值时**泄漏**上一份 `DuelInfo`
+#       (旧核心裸 `new`, 全文件无 `delete`)。
+#       修复: 新核心 `Player::duel` 是 `std::unique_ptr` ⇒ 赋值即自动释放, **不需要额外代码**,
+#       仅在此留痕。回退: 无(结构决定的收益)。
+#
+#   StageTrigger / HitSpellClone(落在 CustomEventHooks.cpp):
+#   (4) `StageTriggerAI::SummonedCreatureDies` 的 `killer->GetName()` 在 `killer == nullptr`
+#       时是**空指针解引用崩服**。可达性: 调用点 `Unit.cpp:14180` 直接把 `Unit::Kill` 的
+#       `killer` 传下来, 而 `Unit::Kill(nullptr, victim)` 是核心与脚本里的**常规写法**
+#       (例 `src/server/scripts/Outland/BlackTemple/boss_illidan.cpp:403`)⇒ 生物"无击杀者
+#       死亡"时 killer 就是空。
+#       修复: 用 `"未知"` 占位; 正常路径(玩家/宠物打死)文案**逐字不变**, 只把崩溃改成不崩。
+#       (与序位 46 `Stage.cpp` 的同类修复同款。)影响面: 纯收益。回退: 去掉那个三元表达式。
+#   (5) `HitSpellCloneAI::MoveSpline` 的三处循环用 `uint8 i` 去比 `i_path->size()`(`size_t`),
+#       且 `_i` 也是 `uint8`。⚠️ `uint8` 在 255 处**回绕**, 而循环条件是 `i < size()`
+#       ⇒ **航点路径节点数 > 255 时死循环, 挂住地图 worker 线程**
+#       (比崩溃更糟: 不产生 crash dump, 表现为该地图整体卡死)。
+#       修复: 三个循环变量与 `_i` 全部改 `size_t`。节点数 <= 255 时行为**逐位相同**。
+#       (注: 原写法在 `-Wall` 下还有 `uint8` vs `size_t` 的 `-Wsign-compare` 告警,
+#        而本仓 CI 是 `-Werror`。)
+#       影响面: 节点数 > 255 时从"卡死"变"正常执行"; 其余逐位相同。回退: 改回 `uint8`。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 已知差异 / 不可表达(3 条)
+#
+#   [1] ArenaDuel 的 `sGameEventMgr->StopEvent(id, false, true)` → `StopEvent(id, false)`。
+#       旧核心的第三参 `custom`(旧 `GameEventMgr.h:108` / 实现 `:194-222`)在 `true` 时会
+#       把 `data.start` 重写成"下一个自然发生的时刻"然后 **return**, 即"手动停掉但不打乱排期"。
+#       新核心的 `StopEvent(uint16, bool overwrite = false)`(GameEventMgr.h:120)**没有**这个参数。
+#       影响面: 只影响 `game_event` 表里 100 / 101 两行的 `start`/`end` 排期字段, **不影响**
+#       "活动停止"本身(RemoveActiveEvent / UnApplyEvent / worldstate 清零 / OnGameEventStop
+#       全部照常发生)。⇒ 运营若发现"停一次后下一轮不再自动开始", 需手工校正这两行的排期。
+#       ⚠️ SACity 的 `StopEvent(id, false, false)` **完全等价**(第三参就是默认值)
+#          ⇒ **SACity 没有这条差异**, 与 ArenaDuel 不同, 不要混为一谈。
+#   [2] ArenaDuel 的假决斗对手"总是可见"(新 `Player::IsAlwaysDetectableFor` 要求
+#       `State != DUEL_STATE_CHALLENGED`, 旧核心对应处**没有任何判据**)。
+#       取舍依据: 新核心把旧的 `startTime` / `startTimer` 合并成了一个 `State`, 而两处判据的
+#       "旧含义"不同 —— 敌意/可攻击判定(`Unit.cpp:7115` / `:10804`)要求
+#       `State == DUEL_STATE_IN_PROGRESS`, 潜行可见性要求 `State != CHALLENGED` ⇒ **无法同时
+#       满足**。本序位选默认的 `CHALLENGED`: 敌意/可攻击与旧核心一致(有实际影响的一条),
+#       代价是"对手总是可见"(旧核心也没开, 但影响面小得多)。影响面: 擂台赛双方无法互相潜行。
+#   [3] [不可表达] ArenaDuel 的**积分**(赌博下注/派奖): 旧 `sCF->GetTokenAmount(pl)` /
+#       `sCF->UpdateTokenAmount(pl, n, ...)`。新架构把积分划归**经济域**
+#       (`mod-zh-framework/features.txt:99` / `mod-zh-base/features.txt:151`), 本序位落地时
+#       经济域仍 **inactive** ⇒ `mod-zh-instance` 侧**没有**可用的积分读写口(框架只提供消费侧
+#       的 `sReq->RegisterTokenReader(...)` 与发奖侧的 `sRew->RegisterTokenRewarder(...)`,
+#       两者都不是"给指定玩家加任意数量积分"的直接调用)。
+#       ⇒ **不发明**临时积分接口; 就地标 [不可表达] + `LOG_WARN`, 并采用**安全失败**写法:
+#         `OnPlayerGossipSelectCode` 直接 `return`(**不登记下注**)。
+#       ⚠️ 为什么必须安全失败: 若跳过扣款继续走, 运营一旦把 `ARENA_DUEL_GAMBLE_ENABLE` 改成
+#          true 就得到"下注不扣积分"的**静默经济漏洞**。现在的写法下, 即使开关被打开, 下注也
+#          只是**无效**(玩家游戏内无任何反馈), 不会白送积分。
+#       ⇒ 恢复路径 = 删掉那个 `return` 并补回两行积分调用(注释里已逐字保留原文)。
+#       ⚠️ 该子系统整体**不可达**(见上文), 故本条的当前影响面 = **零**。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线依赖(运维侧)
+#   · `characters_arena_duel`(角色库)必须**已存在**且列名就是 `guid` / `selected` / `winnum`
+#     —— 本序位**不建表**、不改表。若该表不存在, `Load()` 会报 SQL 错、报名/存档功能静默失效。
+#   · 本序位**不改**任何 `creature_template` 数据。五个脚本名(`ArenaDuelCreatureScript` /
+#     `SATrigger` / `CorpseCreature` / `npc_gurubashi_chest` / `StageTrigger` / `HitSpellClone`)
+#     都已逐字保留, 无需改库。
+#   · GurubashiChest 依赖 `game_event_creature` 里 event 112 的刷怪配置
+#     (**"只在活动期存在"由核心刷怪机制保证, 脚本内不加守卫**)。
+#   · SACity 依赖 `game_event` 表里 id = 80 的行(`EVENT_ID_SA`)。
+#   · ArenaDuel 依赖 `game_event` 表里 id = 100 / 101 两行(`_req` 1001 / `_rew` 1000-1004
+#     也必须在运营表里配好)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 上线回归点(本地无工具链, 需在开服冒烟里实测):
+#   1) 开服日志不应出现 `characters_arena_duel` 相关的 SQL 报错(验证 [要点 6] 的裸 SQL 改写)。
+#   2) **擂台赛全流程**(100 报名 → 101 开始 → 选人 → 决斗 → 每分钟发奖 → 结束):
+#      a) 报名: 点 NPC 出报名菜单; 报名后 `characters_arena_duel.selected` 应为 1;
+#      b) 决斗: 胜者应收到 `ARENA_DUEL_WIN_REW_ID`, 败者收到 `ARENA_DUEL_LOS_REW_ID`;
+#      c) ⚠️ **普通 `/决斗` 在 2177 区域外**不应被擂台赛接管(验证 [要点 1] 的守卫 1 + 2);
+#      d) ⚠️ 决斗结束**不应崩服**(验证 [要点 3]: 本模块没有提前清 `Player::duel`)。
+#   3) 下注菜单(7779)在线上**不应出现**(`ARENA_DUEL_GAMBLE_ENABLE == false`)——
+#      若出现了, 说明有人改了那个宏, 必须先补回 [已知差异 3] 的两行积分调用。
+#   4) SACity: 到僵尸围城场地应看到 12 个物体 + 19 个生物被召唤; **30 秒**后应有一条全服刷屏,
+#      再过 120 秒(累计 150 秒)开始出现僵尸 —— 三者与播报文案"两分钟后出现"自洽。
+#      ⚠️ `CorpseCreature` 自毁(entry 50008)后**不会**再出现 —— 这是旧行为(不可逆), 不是 bug。
+#   5) GurubashiChest: 活动期间到箱子处应能打开并拿到掉落(验证 `RemoveGameObjectFlag`
+#      确实去掉了 `GO_FLAG_NOT_SELECTABLE`)。
+#   6) StageTrigger / HitSpellClone: 对应的野外生物应正常刷新与行动;
+#      ⚠️ 重点验证**无击杀者死亡**不再崩服(缺陷 (4))。
+#   7) 多线程(默认 `CONFIG_NUMTHREADS > 1`)下: 擂台赛进行中大量玩家上下线 + 换图 + 报名
+#      ⇒ 观察是否崩溃/卡死(验证 `_stateMutex` 与 CustomEvent 的锁没有互相嵌套)。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-19 编译修复(第一批, 真编译器 MSVC 反馈)
+#
+# [C2664 ×2] `ArenaDuel.cpp:579-580`
+#     d1->SetUInt64Value(PLAYER_DUEL_ARBITER, pGameObj->GetGUID());
+#     d2->SetUInt64Value(PLAYER_DUEL_ARBITER, pGameObj->GetGUID());
+#   根因: 新核心 `ObjectGuid` **没有**到 `uint64` 的隐式转换(旧核心有, 所以旧代码能直接塞
+#   `GetGUID()`) ⇒ `Object::SetUInt64Value(uint16, uint64)` 报 C2664。
+#   ★ 修法选的是**类型化助手 `SetGuidValue`**(而不是 `SetUInt64Value(..., GetGUID().GetRawValue())`):
+#     ① AGENTS.md 明令"用类型化助手, 不用裸 flag 访问"; ② 核心自己那段**一模一样的**"造决斗旗物体"
+#     代码就是这么写的 —— `SpellEffects.cpp:4186-4187`(同一个 `// create duel-info` + 同一个
+#     `SetSpellId(7266)` 流程), 读侧也统一 `GetGuidValue`。两者功能等价, 但后者丢了类型化助手。
+#   ⚠️ 这两个字段是 `PLAYER_DUEL_ARBITER`(决斗仲裁物体), 写错会直接导致客户端决斗框不出现,
+#   所以是**功能正确性**问题, 不只是编译问题。
+#   [同类排查] 已全模块扫过 `ObjectGuid`↔`uint64` 混用(`SetUInt64Value(...GetGUID())` /
+#   `uint64 x = ...GetGUID()` / `ObjectGuid = GetUInt64Value()` / `to_string(GetGUID())` /
+#   `GetGUID() 与 0 比较`): 本模块仅此 2 处, 已全修。`verify_module.py` 复跑仍"全部通过"。
+#
+# 另: 本模块另有 3 处已由 2026-09-19 的 B5 跨模块待办改动(序位 43 MapMod / 44 Deadline /
+#   46 Challenge 读 `sCF->GetMapChallengeLevel`), 见各节 [已知差异 3] —— 不属本次编译修复。
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-19 编译修复(第二批, 真编译器 MSVC 反馈) —— 18 条错误 / 3 个文件 / 5 类根因
+#   (报告来自 Stage.cpp / ArenaDuel.cpp / SACityHooks.cpp; 排查中另在**第 4 个文件**
+#    `GurubashiChestHooks.cpp` 主动抓到 3 处同类问题, 一并修了 —— 见 [D] 的同类排查)
+#
+# [A] C2027 `Stage.cpp:316` 使用了未定义类型 `CreatureAI`
+#     `creature->AI()->Reset()` 里 `AI()` 返回 `CreatureAI*`, 而本文件只 include 了
+#     `Creature.h`(对 `CreatureAI` **只有前置声明**)⇒ 缺 `#include "CreatureAI.h"`。已补。
+#     [同类排查] 全模块扫过"用了 `->AI()->` / 继承 `CreatureAI` / 声明 `CreatureAI*` 但没直接
+#     include `CreatureAI.h`"的文件: 另有 4 个(`Scripts.cpp` / `UnknownBGHooks.cpp` /
+#     `CustomEventHooks.cpp` / `StageHooks.cpp`), 但它们都 include 了 **`ScriptedCreature.h`**,
+#     而后者内部 include 了 `CreatureAI.h`(ScriptedCreature.h:20 附近)⇒ **传递性成立, 不是错误**。
+#     ⚠️ 判"缺不缺 include"必须回 include 链确认, 不能只看"本文件有没有那一行"。
+#
+# [B] C2228 + C2664 ×3 + C2440(共 5 条, 同一根因)`ArenaDuel.{h,cpp}`
+#     成员 `_pillar` 原为 `uint64 _pillar[4]{0,0,0,0}`(照抄旧核心的 `uint64 _DUEL_PILLAR[4]`)。
+#     旧核心 `ObjectGuid` 可隐式转 `uint64`, 新核心**不行** ⇒ 三处连锁报错:
+#       `_pillar[i].Clear()`            → C2228(`uint64` 没有 `.Clear()`)
+#       `map->GetGameObject(_pillar[i])`→ C2664(`uint64` 转不成 `const ObjectGuid&`) ×3
+#       `_pillar[i] = go->GetGUID()`    → C2440(`ObjectGuid` 转不成 `uint64`)
+#     修复: 类型改 **`ObjectGuid _pillar[4]{};`** —— 新核心的 `ObjectGuid` 本身就是 GUID 载体,
+#     与同文件既有的 `_dueler1` / `_dueler2` 一致; `{}` 走 `ObjectGuid()`(`_guid{0}`, ObjectGuid.h:249)
+#     ⇒ 与旧 `{0,0,0,0}` **逐位等价**。`.Clear()`(ObjectGuid.h:138)/ `GetGameObject` / 赋值全部成立。
+#     ⚠️ 这 5 条是**同一个成员类型选错**的连锁, 不是 5 个独立缺陷 —— 报错行看着分散(672/735/790/853/953),
+#     其实改一处类型全消。**遇到"同一批错误分散在一个类的多处", 先找共同的数据成员。**
+#
+# [C] C3646 + C4430 + C2614 + C2065 ×4(共 7 条, 同一根因)`SACityHooks.cpp`
+#     `SATriggerAI` 的成员 `SummonList _summons;` —— `SummonList` 定义在
+#     **`src/server/game/AI/ScriptedAI/ScriptedCreature.h:32`**, 本文件没 include 它
+#     ⇒ 声明处报 C3646(把 `_summons` 当成了重写说明符)+ C4430(假定 int);
+#     构造函数初始化列表 `_summons(me)` 报 C2614(不是基或成员);
+#     四处使用报 C2065(未声明的标识符)。
+#     修复: 补 `#include "ScriptedCreature.h"`(按本仓惯例放在 `ScriptMgr.h` 之后)。
+#     ⚠️ 又一处"**一个类型没引入 ⇒ 报出一堆看似无关的错**"。MSVC 的 C3646 "未知重写说明符"是
+#     这种情形的**特征指纹**: 看到它 + 紧随的 C4430, 直接去查那个标识符的**类型**是否可见。
+#
+# [D] C2665 ×5(同一根因)`SACityHooks.cpp` —— `EventMap::ScheduleEvent` 第二参是 `Milliseconds`
+#     新签名: `void ScheduleEvent(EventId eventId, Milliseconds time, GroupIndex = 0u, PhaseIndex = 0u)`
+#     (EventMap.h:129)。`Milliseconds = std::chrono::milliseconds`(Duration.h:25), 而
+#     `std::chrono::duration` **从整数的转换构造是 explicit** ⇒ 旧核心"传裸整数毫秒"的写法
+#     (`ScheduleEvent(uint32 eventId, uint32 time, ...)`, 旧 Util.h:692)**不再隐式成立**。
+#     核心惯用写法是 **chrono 字面量**(`ScheduleEvent(EVENT_X, 5s)` / `0ms`, 见 `pet_shaman.cpp` /
+#     `boss_hakkar.cpp`; `Duration.h` 末尾有全局 `using namespace std::chrono_literals;`)。
+#     修复(数值逐字不变, 只换单位写法):
+#       `150 * IN_MILLISECONDS` → `150s`   `30 * IN_MILLISECONDS` → `30s`
+#       `1000` → `1s`(×2)                  `0` → `0ms`
+#     [同类排查] 全模块扫过 `ScheduleEvent` / `RescheduleEvent` / `RepeatEvent` / `DelayEvents` /
+#     `DespawnAll` / `Schedule` 的全部调用点的**裸整数实参**: 除本文件 5 处外, 另在
+#     **`GurubashiChestHooks.cpp:140-142` 抓到 3 处**(用户本批未报 —— 大概率是编译在报够错误数后停了):
+#       `10` → `10ms`   `40000` → `40s`   `45000` → `45s`(旧签名单位 = 毫秒, 数值不变)
+#     已一并修复。复扫后**全模块 0 处裸整数实参**。
+#
+# [E] ★ 勘误: 撤销 SACityHooks.cpp 文件头的"已知差异 (b)"(不是编译错误, 是**误读导致的假阳性**)
+#     原条目称 `30 * IN_MILLISECONDS` 是 **30 毫秒**、与文案"僵尸两分钟后出现"矛盾 ⇒ 疑为笔误。
+#     事实: **`IN_MILLISECONDS = 1000`**(Common.h:53, 新旧核心一致)⇒
+#       `30 * IN_MILLISECONDS`  = 30000 ms = **30 秒**
+#       `150 * IN_MILLISECONDS` = 150000 ms = **150 秒**
+#     按正确单位读, 时间线**完全自洽**: `Reset()` 后 30 s 播报"两分钟后出现" → 150 s(2.5 min)
+#     开始放僵尸(此后每 1 s 一次)。⇒ **不存在笔误**, 该"已知差异"**撤销**(本序位已知差异仍为 3 条,
+#     全是 ArenaDuel, 见上文"★ 已知差异 / 不可表达(3 条)")。
+#     ⚠️ 教训: 见到 `N * IN_MILLISECONDS` 先确认 `IN_MILLISECONDS` 是 **1000**, 再下"单位写错"的
+#     判断 —— 否则会凭一个算错的数, 把**正确**的代码登记成缺陷, 还会污染后续所有人的判断。
+#     代码值本身逐字沿用旧核心(只是注释/文档里的单位写错), 故**行为零变化**。
+#     [连带修正] 同一个错数共 **4 处**, 已全部改掉: features.txt 上文两处"30 ms"、
+#     `SACityHooks.cpp` 文件头"可达性判定 ③"与 `EVENT_NOTICE` 分支的行内注释。
+#     (⚠️ 不写行号 —— 本文件加注释会漂移, 按内容检索:`30 ms` / `150 ms`。)
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过(include 328 条缺失 0
+#   —— 补入 2 条 include 后由 326 增至 328; SQL 18 张表 0 问题);
+#   `codestyle-cpp.py` 对 4 个改动文件 0 命中。
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-19 编译修复(第三批, MSVC 反馈) —— 1 个文件 / **38 条错误同一个根因**
+#
+# [F] `CustomEvent.cpp` 的 `ReviveAll()` / `StartCall()` / `InitWorldState()` 里写了**裸**
+#     `SessionMap`(3 处声明 + 3 处迭代器 ⇒ 连带 38 条)。MSVC 报的一长串其实是**一个**根因:
+#       C2065 `SessionMap`: 未声明的标识符           (类型名不认)
+#       C2143 语法错误: 缺少";"(在"const"前面)
+#       C4430 缺少类型说明符 - 假定为 int           ← 编译器把它当成了"假定 int"
+#       C2440 无法从 `const WorldSessionMgr::SessionMap` 转换为 `const int&`
+#       C2653 `SessionMap`: 不是类或命名空间名称 / C2065 `const_iterator` / C2146 / C2059 …
+#     ⚠️ 注意 C2440 的提示里**已经把正确写法写给出来了**: `WorldSessionMgr::SessionMap`
+#        —— 它是"名字查不到"而不是"类型不存在", 看到这种"同源一大串"直接取报错里出现的全名。
+#
+#   根因: 旧核心的 `SessionMap` 是 **`World.h` 里的全局 typedef**
+#     (`xiaohuaiazcore/.../World/World.h:593 typedef std::unordered_map<uint32, WorldSession*> SessionMap;`),
+#     新核心把它**收进了 `WorldSessionMgr` 类体**(`WorldSessionMgr.h:64`)且不再导出到全局
+#     ⇒ 凡是"旧核心写裸名"的地方都必须写全限定。
+#     本序位迁移时只做了 **API 改名**(`sWorld->GetAllSessions()` → `sWorldSessionMgr->GetAllSessions()`),
+#     漏了**类型限定** —— 两类改写必须成对做。
+#
+#   修复: 3 处全部改 `WorldSessionMgr::SessionMap`(含 `::const_iterator`), 并在首个出现处
+#     留了根因注释。行为零变化(只是补上名字限定)。
+#
+#   [同类排查] 全模块扫 `SessionMap` / `GlobalPlayerDataMap` / `GlobalPlayerNameMap`
+#     (旧核心 `World.h` 的三个全局 typedef)与 `Map::PlayerList`:
+#     - `ArenaDuel.cpp:1024/1025/1057/1058` 已是全限定 ✅;
+#     - `Map::PlayerList`(ZoneAura/Deadline/UnknownBGHooks/ArenaDuel) 全部全限定 ✅;
+#     - **本文件是唯一漏的一处** ⇒ 修复后全模块 0 处裸 `SessionMap`。
+#     另: mod-zh-chars 的 `SoulStone(Ex).cpp` 也已全限定 ✅; mod-zh-framework `Command.cpp` ×3 ✅;
+#     mod-zh-items `Transmogrification.cpp` ✅。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过(include 328 条缺失 0,
+#   风格 0 问题); 本文件仅剩 4 处 `PLAYERHOOK_ON_MAP_CHANGED` **已知误报**。
+#
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-19 编译修复(第四批, MSVC 反馈) —— 1 个文件 / 7 条错误 / **2 类根因**
+#
+# [G] `FixedTimeBG.cpp` 的 `OnEndReward()` 写了**裸** `BattlegroundScoreMap`(1 处声明 ⇒ 连带 6 条):
+#       C2065 `BattlegroundScoreMap`: 未声明的标识符
+#       C2143 语法错误: 缺少";"(在"const"前面)
+#       C4430 缺少类型说明符 - 假定为 int           ← 被当成"假定 int"
+#       C2440 无法从 `const Battleground::BattlegroundScoreMap *` 转换为 `const int *`
+#       C2737 `itr` 必须初始化 const 对象 / C3536 `itr` 初始化之前无法使用   ← `scores` 变成
+#         `const int*` 后 `scores->find(...)` 无法解析, `auto itr` 拿不到类型 ⇒ **都是它的连带**
+#     ⚠️ 与第三批 [F] 同一族(判据 7 再次生效): C2440 文案里已给出全限定名, 照抄即可。
+#
+#   **与 [F] 的关键区别(新的迁移陷阱)**: 旧核心这个 typedef **本来就是 `Battleground` 的成员 typedef**
+#     (旧 Battleground.h:429 `std::map<uint64, BattlegroundScore*>`), 旧调用点**本身就在 Battleground
+#     的成员函数里**(旧 Battleground.cpp:1032 `PlayerScores.find(...)`)⇒ 裸名在**成员作用域**里能解析。
+#     本模块的函数在 `FixedTimeBG` 作用域 ⇒ 必须写全限定。
+#     ⇒ **判据**: 旧核心的裸名不一定是"全局名", 也可能是"**旧调用点的成员作用域名**"。迁移前要分清
+#       "这名字旧核心是在哪一层解析的", 而不是只查"新核心有没有这个全局名"。
+#     另: key 类型也变了(旧 `std::map<uint64,...>` → 新 `unordered_map<ObjectGuid::LowType,...>`) ⇒
+#     查找键必须是 `player->GetGUID().GetCounter()`。本序位迁移时**已经写对** ✅, 无需改。
+#   修复: 1 处改 `Battleground::BattlegroundScoreMap`(含义上就是"成员 typedef 全限定"), 留根因注释。
+#
+# [H] 同函数第 4 项 `score->GetDeaths() >= 被杀数` —— **新核心读不到被杀数**(实缺陷, 已降级):
+#       C2248 `BattlegroundScore::GetDeaths`: 无法访问 protected 成员
+#     实测 `BattlegroundScore.h`: `protected:` 从 :67 起, **其后没有第二个 `public:`** ⇒ 公开面只有
+#     `GetKillingBlows()` / `GetDamageDone()` / `GetHealingDone()`(:63-65); `GetDeaths()`(:105)、
+#     `GetHonorableKills()`(:106)、`GetBonusHonor()`(:107) 与全部数据成员(:115-123)都在 protected 里。
+#     核心内部唯一读点是 `Battleground.cpp:959`(`EndBattleground` 写战绩表), 靠 `friend class
+#     Battleground`(:60)。已核整个 `src/server/game/Battlegrounds/`: **不存在公开读路** ——
+#     `GetPlayerScores()` 只能给出 `BattlegroundScore*`; 另一条公开路径 `BuildPvPLogDataPacket()`
+#     (:490) 虽然会把 `Deaths` 写进 MSG_PVP_LOG_DATA, 但每个条目的长度随各战场子类的
+#     `BuildObjectivesBlock()` 变化 ⇒ **无法通用解析**(只有"定长条目"才可遍历)。
+#     ⇒ **判据 6(MIGRATION_PROGRESS.md:2422)原文"四个 `Get*()` 直接调用即可"是错的** ——
+#       它把 `GetDeaths()` 也当成了公开取值器。已勘误为"**三个**公开取值器"。
+#     处置: 该项按「**代入 0**」等价替代 —— `被杀数 == 0` 时 `Deaths >= 0` 对 uint32 **恒真**
+#       ⇒ 用常量 true 替代, **零差异**; `被杀数 > 0` 时不可表达 ⇒ 退化为只按伤害/治疗/击杀三条
+#       判定(见 [已知差异 6], 含影响面与回退方案)。**不改核心**(要精确得由核心暴露公开取值器)。
+#
+# [同类排查] 全模块扫两类:
+#   ① 裸用核心**成员 typedef**: `BattlegroundScoreMap` / `BattlegroundPlayerMap` /
+#      `ArenaLogEntryDataMap` / `ToBeTeleportedMap` / `SpectatorList` / `SessionMap` / `Map::PlayerList`
+#      ⇒ 除本处外**全部已全限定** ✅(ZoneAura 的 `Map::PlayerList`、framework `Command.cpp` 的
+#      `WorldSessionMgr::SessionMap` ×3 …)。
+#   ② 读新核心 **protected** 的成员/取值器: `GetDeaths()` / `GetHonorableKills()` / `GetBonusHonor()` /
+#      `GetAttr1..5()` / `->Deaths` ⇒ **0 处残留** ✅。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([1] 风格 0 问题 / [2] include 328 条缺失 0 / [3] ScriptLoader 13-13-13 差集 0 /
+#    [4] 显式钩子类 22 个 0 缺失 / [5] 缺定义 0 / [6] SQL 18 张表 0 问题)。
+#    改动仅 1 个文件(`src/FixedTimeBG/FixedTimeBG.cpp`), **`sql/` 与 `src/` 其它文件零改动**。
+#
+# ★ 2026-09-19 编译修复(第五批, MSVC 反馈) —— **链接期**错误 / 1 个文件 / 1 处
+#
+# [I] `LNK2019 无法解析的外部符号 "public: enum ArenaDuelStates __cdecl ArenaDuel::GetState(void)const"`
+#     + `LNK1120 1 个无法解析的外部命令`; 引用点 `ArenaDuel::Update(Map*, uint32)`。
+#     **本批首次出现链接期错误**(前四批全在编译期) —— 两者分诊方式完全不同:
+#       编译期 ⇒ 查语法/类型;  **链接期 LNK2019 ⇒ 只有一种成因: 声明有、定义无(且被引用)**。
+#
+#   根因: 旧核心 `ArenaDuel.h:69` 是**头内联**写法 —— `ArenaDuelStates GetState(){ return _State; }`
+#     (紧邻 :68 的 `void SetState(ArenaDuelStates state);` 只有声明, 实现本就在 .cpp)。
+#     迁移时 `.h:154` 按"声明式头文件"重排, 只保留了 `ArenaDuelStates GetState() const;`,
+#     **函数体没有跟着搬进 .cpp** ⇒ 变成"纯声明 + 全仓无定义"。
+#     ⚠️ 定论证据(可复用): 旧 `ArenaDuel.h` 全文**只有这一处**带函数体(`){` 结尾)的行
+#       ⇒ 不存在"别处也漏搬"的可能, 一次核对即可结案。
+#     ⚠️ 为什么只有 1 条: `LNK1120` 说"1 个" ⇒ 全仓只有这一个符号缺失。链接器只对**被引用**的符号
+#       报错 —— `Update()` 里引用了 8 次(源码共 22 处出现), 所以它没能像"死声明"那样躲过。
+#       反之: **声明了但无人调用的函数, 链接期是静默的**(无引用 ⇒ 无 LNK2019), 那类只能靠静态扫描抓。
+#   修复: 在 `SetState()` 之后补上定义(与旧核心 .h:68/:69 的相邻顺序一致) —
+#     `ArenaDuelStates ArenaDuel::GetState() const { 加锁; return _state; }`。
+#     新架构 `_state` 由 `_stateMutex`(`mutable std::recursive_mutex`)保护 ⇒ 取锁读, 与持锁口
+#     `IsSignupOpen()` 同款; `recursive_mutex` 保证 `Update()` 持锁期间再取它**不自锁**。
+#     接口保持 public(旧核心即 public); 但**外部组件仍优先用语义化持锁口**
+#     (`IsSignupOpen()` / `IsSignedUp()` / `SignupIfAbsent()`), 本口主要供类内状态机使用。
+#
+# [同类排查] 新手法: **「声明 ∧ 被引用 ∧ 无定义」的三集交集**才是 LNK2019 的精确候选集 ——
+#   只取"声明无定义"会混入大量"只声明不引用"(链接期静默, 非错误); 三个条件缺一不可。
+#   按此法扫 6 个模块 ⇒ **0 处残留** ✅(`AntiFarm`/`CharMod`/`PetMod` 等表面命中皆因**嵌套类型归属**
+#   与**游离函数**(namespace 作用域)造成的假象; `NoPatchItem` 那批位编码助手属**已登记未迁移**的
+#   序位 20, 非缺陷)。
+#
+# [工具修正] ★ `apps/verify_module.py` 第 [5] 项「头文件声明 <-> .cpp 定义」**此前是空转的、永远报 0**
+#   ⇒ **它本来应该拦下本批错误却没拦住**(第四批及以前跑出的 "[5] 缺定义 0" 是**假绿**):
+#     旧实现 `for stmt in logical_statements(body): if ";" not in stmt: continue`, 而
+#     `logical_statements()` 在 depth==0 遇 `;`/`{` 时**只 append 缓冲、不 append 终止符**
+#     ⇒ 每条语句都不含 `;` ⇒ 被无差别 `continue` 掉。
+#   重写为: ① 自己走类体并**记录终止符是 `;` 还是 `{`**(前缀文本完全相同, 只靠文本分不出
+#   "声明"与"头内联定义"); ② 头内联定义一并计入 `defined`(否则所有就地实现的方法全被误报);
+#   ③ 不再因 `override`/`static` 跳过。
+#   验证: 人为删掉 `GetState` 定义 ⇒ 新检查报出「头文件声明了 ArenaDuel::GetState, 但全模块找不到
+#   定义」✅; 六个模块复跑仍全绿 ✅。
+#     ⚠️ 附带影响: **[5] 从"永远 0"变成真检查 ⇒ 以后各批次都会真的报, 不要再当噪声读**。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([1] 风格 0 / [2] include 328 缺失 0 / [3] ScriptLoader 13-13-13 / [4] 钩子类 22 个 0 缺失 /
+#    [5] 缺定义 0(修正后的**真**检查) / [6] SQL 18 张表 0 问题)。
+#    模块侧改动仅 1 个文件(`src/ArenaDuel/ArenaDuel.cpp`: **新增 1 个函数定义** + 根因注释);
+#    **`sql/` 与其它 `src/` 零改动**; 另修正 1 个仓内工具(`apps/verify_module.py`, 非核心)。
+# --------------------------------------------------------------------------------------------------
+# ==================================================================================================
+# ★ 2026-09-20 跨批清账 —— `.reload config` 重载路径 (本域 8 个 WorldScript 全部补齐)
+# ==================================================================================================
+# 背景与判据同 `mod-zh-combat/features.txt` 的 [跨批清账] 节, 此处只记本域结论。
+#   判据 = **补回重载 = 有收益(数据源会随 `.reload config` 变) 且 不引入数据竞争**。
+#
+# 统一形态: `OnLoadCustomDatabaseTable()` 承担启动装载 + `OnAfterConfigLoad(bool reload)` 里
+#   `if (reload) Xxx->Load();` 承担手工重载。
+#   ⚠️ `if (reload)` 守卫**必需**: 启动时 `OnAfterConfigLoad(false)`(`World.cpp:297`)
+#      **早于** `OnLoadCustomDatabaseTable`(`:376`), 不加守卫会把表在启动时白读两遍。
+#
+# 本域 8 个**全部 ✅ 补** —— 与 combat 的 21/25/26(⛔) 形态**相反**: 本域这 8 个的配置容器
+#   **都有互斥量**(`_dataMutex` / `_stateMutex` / `_mutex`), 且 `Load()` 首行就取锁再
+#   `clear()` + 重填 ⇒ 手工重载只是"同一把锁下的另一个写者"。逐项核实(全部通过):
+#     ① 写点唯一且在锁内 —— 逐 `Load()` 确认首行取锁(`Challenge.cpp:61` / `Stage.cpp:44` /
+#        `Deadline.cpp:40` / `MapMod.cpp:77` / `ArenaDuel.cpp:296` / …);
+#     ② 容器**全部读者**在锁内 —— 含**显式标注"调用方需持锁"的私有助手**
+#        (`Challenge::FindTemplate` / `Stage::FindTemplate` / `Deadline::FindTemplate`),
+#        已逐个核对**每一个调用点**都在锁内(`Challenge.cpp:146/154/172`;
+#        `Stage.cpp:93/103/111`; `Deadline.cpp:125/243/303`);
+#     ③ 无"返回容器引用"的 getter ⇒ 无绕过锁的路径;
+#     ④ `Load()` **幂等**且**无注册类副作用** —— 逐 `Load()` 体扫过: 无 `Register*`/`AddSC`/
+#        `INSERT`/`UPDATE`/`DELETE`/`sObjectMgr->` ⇒ 可反复重跑;
+#     ⑤ 重载跑在**世界更新线程**; 而本域读者的线程确有**地图线程**一路
+#        (`AllMapScript::OnPlayerEnterAll`/`OnMapUpdate`/`OnDestroyMap` → `Map.cpp:282/524/61`;
+#         `PlayerScript::OnPlayerMapChanged` → `Map.cpp:282 Map::AddPlayerToMap`;
+#         `PlayerScript::OnPlayerUpdateZone`/`OnPlayerUpdateArea` → `PlayerUpdates.cpp:1297/1221`)
+#        ⇒ 跨线程真实存在, 正是②那把锁要挡的。
+#
+# 序位 42 ResetInstance   `sResetIns->Load()`        ⇒ ✅ 补
+# 序位 43 MapMod          `sMapMod->Load()`          ⇒ ✅ 补(**reload 分支排除 `RegisterProviders()`**)
+# 序位 44 Deadline        `sDeadline->Load()`        ⇒ ✅ 补
+# 序位 45 InstanceDieTele `sInstanceDieTele->Load()` ⇒ ✅ 补
+# 序位 46 Challenge       `sChallenge->Load()`       ⇒ ✅ 补(**reload 分支排除 `RegisterProviders()`**)
+# 序位 46 Stage           `sStage->Load()`           ⇒ ✅ 补
+# 序位 47b-1 FixedTimeBG  `sFTB->Load()`             ⇒ ✅ 补
+# 序位 47b-3 ArenaDuel    `sArenaDuel->Load()`       ⇒ ✅ 补
+#
+# ⚠️ 43 / 46 的**刻意排除**: `MapMod::RegisterProviders()` 与 `Challenge::RegisterProviders()`
+#   是往 base 中立注册表里 `Register*` 的**装配动作**(提供器 lambda 读的是 `sMapMod`/`sChallenge`
+#   的成员, 而成员已被本次 `Load()` 换新) ⇒ 重载时**不需要也不应该**重新注册。
+#   两个文件里都写了这条注释。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([1] 风格 0 / [2] include 328 缺失 0 / [3] 13-13-13 / [4] 钩子类 22 个 0 缺失 /
+#    [5] 缺定义 0 / [6] SQL 18 张表 0 问题)。
+#   ⚠️ [4] 会打 4 条 `多列了 PLAYERHOOK_ON_MAP_CHANGED(非致命)` —— **是预期行为, 不是缺陷**:
+#     该钩子的分发在 `AllMapScript.cpp:191-194` 用的是 `ExecuteScript<PlayerScript>(...)`,
+#     而 `ExecuteScript`(`ScriptMgrMacros.h:56-65`) **只看 `ScriptPointerList`, 不查
+#     `EnabledHooks`** ⇒ 这个钩子是**无条件触发**的, 列不列都不影响功能; 列了就是"多列"。
+#     检查器正是靠这一点提醒 ⇒ 无需改代码, 也**不要**去改检查器(改了会开始误报"缺少")。
+# ==================================================================================================
+
+ArenaDuel|CommonFunc,MainFunc,Requirement,Reward|B5|47b-3|active
+SACity|-|B5|47b-3|active
+GurubashiChest|-|B5|47b-3|active
+
+# ==================================================================================================
+# [2026-09-21 追加] 存量表缺失的**优雅降级**（序位 47b-3 ArenaDuel）
+# --------------------------------------------------------------------------------------------------
+# 背景: 功能测试阶段开服报 `[1146] Table 'acore_characters.character_recruit' doesn't exist`
+#   (序位 37, 属 mod-zh-chars)。排查时发现**同类问题共 8 张存量表**, 本模块占 2 张:
+#     · `characters_arena_duel`(角色库, 序位 47b-3) —— **开服装载**路径, 本次一并加降级;
+#     · `_地图装备控制`(世界库, 序位 43) —— **早就有**降级(`MapMod.cpp:110`), 是本次对齐的先例。
+#   这些表都是旧核心遗留、**全仓无任何 DDL** ⇒ 刻意"沿用原名、只读写不建表",
+#   登记在 `sql/base/verify_exempt.txt`。**全新安装**若未从线上 dump 导入, 必然查不到。
+#   为什么校验全绿: `verify_module.py [6]` 只核对"已建表 <-> SELECT 列序", `verify_exempt.txt`
+#   恰好把这类表压掉 ⇒ **工具绿 + 运行时炸**。
+#
+# 落点: `ArenaDuel::Load()`(`src/ArenaDuel/ArenaDuel.cpp:301`)对 `characters_arena_duel` 的
+#   `CharacterDatabase.Query(...)` 原本是**裸 Query**, 失败时只让底层刷 [1146]。
+#   现补 `else` 分支打一条 INFO:
+#     LOG_INFO("server.loading", ">> 未找到 `characters_arena_duel`, 序位 47b-3 的擂台赛报名记录不生效。");
+#   口径与本模块**既有先例** `MapMod.cpp:110` 一致 ⇒ 对齐, 不发明新手法。
+#
+# 影响(刻意偏离, 已登记): 旧核心同样只刷 [1146]。本改动把"预期缺口"变成可读 INFO,
+#   便于与**真 bug** 区分(否则每次启动 + 每次 `.reload config` 都刷错误)。**不改变功能语义**。
+#
+# 重建途径(按代码反推, **非权威**): ★ 2026-09-21 更新 —— `characters_arena_duel` 已**并入模块 SQL**
+#   `mod_zh_instance_characters.sql`(原 `apps/legacy_tables/` 独立脚本已删除)。
+#   权威结构仍只能从旧核心线上库 dump。
+#   ⚠️ 更正(2026-09-22): 下文"`_地图装备控制` 不可重建"与"它缺失时本来就只打 INFO、
+#     不影响开服"**两条都错** —— 它**可以重建**、且缺它 worldserver **直接起不来**(`[1146]` ⇒
+#     `ABORT()`)。见本文件末尾「追加 3」。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([1] 风格 0 / [2] include 328 缺失 0 / [3] 13-13-13 / [4] 钩子类 22 个 0 缺失 /
+#    [5] 缺定义 0 / [6] SQL 1 份文件 18 张表 0 问题 / [7] 自定义类型 69 个 0 未定义)。
+# ==================================================================================================
+
+# ==================================================================================================
+# [2026-09-21 追加 2] ★ 存量表 DDL **并入模块 SQL**（用户决定；取代上一条的"只读写不建表"）
+# --------------------------------------------------------------------------------------------------
+# 起因(现象): 上一条把 `ArenaDuel::Load()` 的裸 Query 加了降级, 但**表本身仍然不存在** ——
+#   全新安装开服照样报 [1146](降级只是把"错误"降成"INFO", 并没有让功能可用)。用户要求
+#   "把 sql 表放到相应的模块里面" ⇒ 7 张可重建的存量表全部并入各模块 `sql/base/`。
+#
+# 落点(本模块 1 张 + **新建本模块第一份角色库 SQL**):
+#   · **新增文件** `sql/base/mod_zh_instance_characters.sql`(此前本模块的表全在世界库
+#     `mod_zh_instance_world.sql`) —— 内含 `characters_arena_duel`(3 列, 序位 47b-3):
+#       `guid`(PK) / `selected` TINYINT(1) / `winnum` INT UNSIGNED。
+#       PK(guid) 是**必须**的: 写入用 `REPLACE INTO`, 没有唯一键会退化成 INSERT 并堆行。
+#   · 表名/列名**故意保持英文原名**(铁律 8 例外段 —— 旧核心这张表本来就无中文分支);
+#     表上方写明 `[判定依据]`(旧核心三条活语句) / `[列名依据]` / `[主键依据]` / `[类型依据]`。
+#   · ⚠️ 新文件**必须**回 `apps/import_module_sql.sh` 的「[2/3] 角色库」段补挂 —— 已同批补挂
+#     (清单 25 → **26** 份, 两边条数核对相等), 未成为第 4 次"漏挂静默"事故。
+#   · ⚠️ **更正(2026-09-22)**: 原文写 `_地图装备控制`(序位 43, 世界库)"**仍然不建表** /
+#     MySQL 不允许重名列 ⇒ 结构上不可重建, 只能 dump / 是 8 张里**唯一仍需人工**的一张 /
+#     `verify_exempt.txt` 保留这一条豁免" —— **五条全错**。它**已建表**
+#     (`mod_zh_instance_world.sql`, 18 列)、豁免登记已移除、**零人工步骤**。
+#     见本文件末尾「追加 3」。
+#
+# 影响(刻意偏离, 已登记):
+#   · 上一条加的降级**保留**(语义变了): 走到 `else` = **模块 SQL 没导入**, 不再是"设计上不建表";
+#     该处注释已改判。
+#   · `sql/base/verify_exempt.txt` 里 `characters_arena_duel` 的登记**已移除**(仅保留
+#     `_地图装备控制`)。
+#   · 原先放在 `apps/legacy_tables/` 的独立重建脚本**已删除**(模块 SQL 是唯一落点)。
+#   · ★ 附带收益: `verify_module.py [6]` 现在会逐列核对 `characters_arena_duel` 的列序。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([1] 风格 0 / [5] 缺定义 0 / [6] SQL **2 份文件 19 张表** 0 问题 /
+#    [7] 自定义类型 69 个 0 未定义; [2]–[4] 与上一轮一致 —— 本轮只改注释)。
+#   ★ 其中 `characters_arena_duel`(3 列) 是 `✔` —— 列序核对通过。
+# ==================================================================================================
+# [2026-09-22 追加 3] ★★ 两条定案（**推翻**上面「追加」「追加 2」里的旧结论）
+# --------------------------------------------------------------------------------------------------
+# 触发(现象): 用户实测开服 ——
+#   ① `[1146] Table 'acore_characters.character_recruit' doesn't exist`(序位 37, 属 chars);
+#   ② 补上 7 张表后**仍报** `[1146] Table 'acore_world._地图装备控制' doesn't exist` +
+#      `Your database structure is not up to date. Please make sure you've executed all queries
+#      in the sql/updates folders.`;
+#   ③ 重启后 authserver 报 `No valid realms specified`。
+#
+# 【定案 1】`[1146]` / `[1054]` 是**致命错误**, 不是"跳过" ⇒ **"优雅降级"是死代码**
+#   `MySQLConnection::_HandleMySQLErrno`(src/server/database/Database/MySQLConnection.cpp:628-635)
+#   对 `ER_BAD_FIELD_ERROR` / `ER_NO_SUCH_TABLE` 执行: `LOG_FATAL(就是那句 "Your database structure
+#   is not up to date...")` + `sleep_for(10s)` + **`ABORT()`**(= `Acore::Abort` = 打印 + sleep +
+#   `Crash()`, src/common/Debugging/Errors.cpp:139-146) ⇒ **进程终止**。
+#   ⇒ 「表缺失 ⇒ `Query()` 返回空 ⇒ 走 `else` 优雅降级 ⇒ 继续加载」**是错的**: `Query()` 不返回。
+#   ⇒ 上面「追加」「追加 2」里那句"降级只是把错误降成 INFO"、"好在它缺失时本来就只打 INFO,
+#     不影响开服" **是错的** ⇒ **缺任何一张表 = 开不了服**(不是"功能降级")。
+#   ⇒ 那 13 处 `else LOG_INFO(">> 未找到 \`X\`...")` **只在"表存在但 0 行"时**才会打印。
+#
+# 【定案 2】`_地图装备控制` **可以重建** —— 推翻「追加 2」的"结构上不可重建"
+#   关键: MySQL 只禁止**建表**时重名列; **`SELECT` 列表里同一列出现两次完全合法**(结果集返回
+#   两个同名列、同值)。旧 `SELECT`(`MapMod.cpp:94`)20 项里 `戒指`/`饰品` 各出现两次
+#   (FINGER1/2、TRINKET1/2 共用一列) ⇒ 按**去重后的 18 个唯一列**建表, 代码那条 SELECT 自动
+#   取两遍(`fields[10]`/`fields[11]` 同列同值) ⇒ **行为等价**。
+#   落点: `sql/base/mod_zh_instance_world.sql`(`CREATE TABLE IF NOT EXISTS`, 18 列; 只读 ⇒ 只给
+#   `KEY` 不给 PK); `sql/base/verify_exempt.txt` 里**最后一条豁免已移除** ⇒ 本模块豁免清单**已空**。
+#
+# 【定案 3】`realmlist.flag` 因果链(解释"重启后又出现")
+#   `authserver/Main.cpp:134` **每次启动**对所有 realm 执行 `flag |= 2`(fork 特有, 上游没有) +
+#   `LOGIN_SEL_REALMLIST` 查询是 `WHERE flag <> 3`(LoginDatabase.cpp:51)。
+#   `worldserver/Main.cpp:284` 在世界加载**一开始**置 `1`, 只有 `:372`(加载完成)才 `&= ~1`。
+#   ⇒ 世界加载中撞到缺表 ⇒ `[1146]` ⇒ `ABORT()` ⇒ `:372`/`:411` 都到不了 ⇒ **`flag` 永久停在 `1`**
+#     (`World.cpp:1290-1294` 的周期自愈在 `World::Update` 里, 而 worldserver 已死 ⇒ 永不执行;
+#     且它**只清 OFFLINE 位、不清 VERSION_MISMATCH**)。
+#   ⇒ 下次起 authserver: `1 | 2 = 3` ⇒ 被查询排除 ⇒ `No valid realms specified` ⇒ 致命退出、**不重试**。
+#   ★ 边界: **「authserver 先起」是安全的**(`2|2 = 2` 通过) ⇒ 雷区只有"worldserver 起不来"。
+#   治标 `UPDATE realmlist SET flag = flag & ~3 WHERE id = 1;`; 治本 = 先起 worldserver 并等
+#   `(worldserver-daemon) ready...`(worldserver/Main.cpp:385) 再起 authserver。
+#
+# 本轮改动(本模块):
+#   · `sql/base/mod_zh_instance_world.sql`: 新增 `_地图装备控制` 建表(18 列, 见上「定案 2」)。
+#   · `sql/base/verify_exempt.txt`: 移除最后一条豁免(文件现只剩说明注释)。
+#   · 7 处降级文案改口径(文案 ">> 未找到 `X`" ⇒ ">> `X` 表内无数据", 并就地补更正注释):
+#     `MapMod.cpp` ×3(`_地图装备控制` / `_属性调整_地图` / `_属性调整_地图_玩家`) /
+#     `Challenge.cpp`(`_副本_挑战模式`) / `Stage.cpp`(`_副本_闯关模式`) /
+#     `InstanceDieTele.cpp`(`_副本_死亡传送`) / `Deadline.cpp`(`_副本_限时模式`)。
+#     (其余 6 处在 chars / combat / pvp —— 那三个模块的 features.txt 各自留痕。)
+#   · `apps/verify_module.py` 第 [6] 项: 修"SELECT 里重复列 ⇒ 有序子序列判定**假阳**"的 bug
+#     (`is_ordered_subsequence` 用的是**有状态迭代器**, 第二次遇到 `戒指` 时游标已越过它)
+#     ⇒ 重复列先 `dict.fromkeys` 去重再判。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-instance` → 全部通过
+#   ([6] SQL **2 份文件 20 张表** 0 问题, 其中 `✔ _地图装备控制(18 列)`; [7] 69 个 0 未定义)。
+#   本模块**已无 verify_exempt 豁免项**。
+# ==================================================================================================
+

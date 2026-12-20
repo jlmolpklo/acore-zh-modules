@@ -1,0 +1,19 @@
+# mod-zh-custom 功能清单
+# 本模块收纳"影响基础机制的新增功能/配置"(非旧核心迁移), 不设迁移批次/序位。
+# 格式: 功能名|依赖(逗号分隔)|状态(active/inactive)
+# active   -> 源码已落地、已挂 ScriptLoader;
+# inactive -> 未落地, 目录不放入 src/。
+#
+# 红线(与移植模块同守):
+#   1) 脚本类 override 了钩子, 必须把钩子枚举逐条列进构造函数 enabledHooks, 否则静默失效;
+#   2) 占位符: 核心 ChatHandler 系走 Acore::StringFormat 用 {}, 模块自带 CoreString::Format 用 %;
+#   3) 数据库: 表名/列名/建表遵循 modules/mod-zh-base/CONVENTIONS.md, 表文件放 sql/base/,
+#      一律 CREATE TABLE IF NOT EXISTS、绝不 DROP; `__通用配置` 开关 INSERT 前配 DELETE 保证幂等。
+#
+# 开关段位: SwithTypes 400~499 预留给本模块 (见 mod-zh-base/src/Switch/Switch.h)。
+# 数据库: sql/base/mod_zh_custom_world.sql (_平衡_急速技能名单 + __通用配置 400~404 号开关)
+#         另有 SqlBootstrap 启动自检自建(worldserver 起服自动补缺失表/开关行, 零人工导入);
+#         .sql 文件仍是权威 DDL 备份, 与 SqlBootstrap.cpp 内嵌 DDL 修改时必须同步。
+SqlBootstrap|mod-zh-base:Switch|active
+CombatBalance|mod-zh-base:Switch|active
+RuneHaste|mod-zh-base:Switch|active

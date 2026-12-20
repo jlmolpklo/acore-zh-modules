@@ -1,0 +1,2884 @@
+# mod-zh-misc 领域功能清单 (B8 杂项/系统域)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#
+# ★ 并发红线(全项目级): 玩家登录/登出钩子跑在世界会话线程上, PlayerScript 的其余钩子跑在
+#   玩家所在地图的更新线程上(MapUpdater 多线程并行) ⇒ 模块自管的"按 GUID/账号索引"容器
+#   必须用 std::mutex 保护, 临界区只放读改写。
+#
+# ★ 本模块是 B8 新建模块(2026-09-21): 骨架 = CMakeLists.txt(仅 set SOURCE_GROUP) +
+#   src/ZhMiscScriptLoader.h + src/ScriptLoader.cpp(定义 Addmod_zh_miscScripts) + sql/base/ +
+#   本文件。模块由 modules/CMakeLists.txt 的 GetModuleSourceList **自动发现**, 不需要在根
+#   CMakeLists / conf 里登记; 加载函数名 = 目录名把 `-` 换成 `_` 后的
+#   `Addmod_zh_miscScripts()`(ConfigureScriptLoader 的 string(REGEX REPLACE ...))。
+
+# ==================================================================================================
+# ★ B8 总纲: 本域的特点 —— "杂项 / 系统类功能, 大量与内核既有机制重叠"
+#
+# 一、本域的两个来源
+# --------------------------------------------------------------------------------------------------
+#   a) `MIGRATION_FINAL.md §7.1` 直接列出的 B8 序位 67-79(13 个独立目录功能);
+#   b) 序位 66 `Other(拆分)` 从 `Custom/Other/` **拆出来归 B8 的 10 个文件**
+#      (`AutoJoinGuild` / `CampAttack` / `FactionBossBattle` / `Fountain` / `OnLogin` / `Test` /
+#       `TimeReward` / `TrainerNPC` / `World_chat` / `killstreak`)。
+#      §7.1 的 B8 列表只列了 13 个独立目录功能, 没有为这 10 个文件单独编号
+#      ⇒ **它们的序位在各自落地时登记**(本文件末尾"待分配池"), 不要凭空给它们编号。
+#
+# 二、本域与"内核既有机制重叠"的三条判据(来自 B7 的两次交锋 + §6.2/§6.4 决策点)
+# --------------------------------------------------------------------------------------------------
+#   1. 先查**新核心是否已经内置**: 序位 79 `Fix` 整条就是这个判据的产物(逐条核对后删除)。
+#   2. 再查**官方/社区模块是否已覆盖**: §6.2 `Faker` / §6.4 `DBCCreate` 是决策点;
+#      `MIGRATION_FINAL.md` 也提示"公告/欢迎"可由 `mod-server-announce` 或官方自带覆盖。
+#   3. 最后才自建。自建时若发现"钩子不存在 / 链路不可表达", 按本项目判据
+#      **定案不迁移 + 逐条留证**(先例: B5 序位 47b-1 CFBG 部分、B7 序位 66 `CFBG.cpp`)。
+#
+# 三、跨批次待办(从 B7 带过来的, 落地时必须处理)
+# --------------------------------------------------------------------------------------------------
+#   * `Other/World_chat.cpp` 有**两处**消费 `player->faction`(世界频道按门派分频道)
+#     —— 旧 `PvP.cpp:185` 读核心字段 `Player::faction` 的同一类问题。B7 序位 61 Faction 已把
+#     该字段搬成 `sReq->GetFaction(player)`(framework 层注册的读取器), 序位 64 PvP 已示范
+#     "改读 sReq->GetFaction"。⇒ 本模块落地 World_chat 时**直接照做, 不要**再找核心字段。
+#   * `Other/killstreak.cpp:182` 的 `sPvP->RewOnKill(...)` —— B7 序位 64 已预置公开出口
+#     `PvP::RewOnKill`。⇒ 落地时**直接调**, 不要重写一份。
+#   * ~~序位 61 Faction 的 `__自定义阵营.名字后缀` 列, 消费方 = B8 的 **CharNameMod(序位 73)**
+#     ⇒ 落地 73 时要一并接上(见 mod-zh-pvp/features.txt 序位 61 节)。~~
+#     ✅ **已收口(2026-09-21)**: 序位 73 `CharNameMod` **定案不迁移**(不可表达) ⇒ 该列
+#     **永远不会有消费方**(照读不显示)。落地其它序位时**不要**为它留接缝。
+#   * `Other/killstreak.cpp` 与序位 74 `Boss` 都可能要"全服公告" ⇒ 优先复用本模块序位 67 的
+#     `sServerAnnounce` 出口, 不要各自再写一份发包代码。
+
+# ==================================================================================================
+# ★ B8 批次内进度(2026-09-21 开批)
+# ==================================================================================================
+
+# --- 序位 67 ---
+ServerAnnounce|-|B8|67|active
+
+# --- 序位 68 ---
+# GateWay|DataLoader,CommonFunc|B8|68|inactive  ← ✅ 已定案(2026-09-21): **不迁移**
+#   (服务端 TCP 从未注册 ⇒ 旧核心从未启用; 新核心已内置 account/ip 封禁; 注册链路不可表达。
+#    详见文末"★ 序位 68 GateWay(MAC/IP 封禁) —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.27)
+
+# --- 序位 69 ---
+QuickResponse|-|B8|69|active
+
+# --- 序位 70 ---
+# NPC|-|B8|70|inactive  ← ✅ 已定案(2026-09-21): **不迁移**
+#   (双断链 —— `Story::Load()` 函数体 100% 是注释 ⇒ `StoryMap` 恒空; 且全仓
+#    `data/sql` / `xiaohuaiazcore/data` 搜不到 `creature_template.script_name = 'StoryNPC'`
+#    绑定 ⇒ 脚本没有任何生物挂载, `OnGossipHello` 的调用者不存在。能力已由 B1
+#    framework `_自定义AI_生物` 与新核心 SmartAI 完整覆盖。详见文末"★ 序位 70 NPC(自定义 NPC)
+#    —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.29)
+
+# --- 序位 71 ---
+# Trigger|-|B8|71|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (旧实现**完整可用** —— `AddSC_TriggerScript()` 真注册 + `DataLoader.cpp:238` 真装载 +
+#    `Load()` 函数体是真的; 但能力已由新核心 SmartAI **逐条覆盖且更强**:
+#    `SMART_EVENT_NEAR_PLAYERS`(101) + `SMART_ACTION_TELEPORT`(62)/`DISMOUNT`(206)/`ADD_AURA`(75),
+#    且 `smart_scripts.entryorguid` **负数 = 按生物 GUID**, 与旧核心的 `GetGUIDLow()` 粒度一致。
+#    详见文末"★ 序位 71 Trigger(触发器) —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.30)
+
+# --- 序位 72 ---
+Quest|Requirement,Reward,MainFunc,Scripts(坐标模板)|B8|72|active
+#   ✅ 已落地(2026-09-21, **经用户拍板**: "迁 ③④⑤⑥ + 两个内容脚本一并落地")。
+#   ⚠️ 两个子功能**定案不迁移**(①② 接任务前需求门槛 / 任务详情附加描述)——
+#      它们靠**改核心**实现, 而新核心那两个位置**没有任何脚本钩子**
+#      (`Player::CanAddQuest` / `PlayerMenu::SendQuestGiverQuestDetails` 函数体内一处
+#       `sScriptMgr->` 都没有) ⇒ **[不可表达]**。表里那两列保留但无消费者。
+#   ★ 顺带纠出 `MIGRATION_FINAL.md` §7.1 的一处**假命题**: 原文写 Quest "需
+#      `character_queststatus_rewarded.active`(可规避, 见 §6.5)" —— 但该列**新核心本来就有**
+#      (`data/sql/base/db_characters/character_queststatus_rewarded.sql:26` +
+#       `CharacterDatabase.cpp:111/521/524/525/528` + `CharacterHandler.cpp:2435/2446`),
+#      用法与旧核心一一对应; 且 **§6.5 根本不存在**(§6 只有 §6.1–§6.4 + 附表)
+#      ⇒ **不需要**任何"模块自管标记表"。详见文末"★ 序位 72 Quest(任务增强) —— 迁移留痕"
+#      与 MIGRATION_PROGRESS.md §11.31。
+
+# --- 序位 73 ---
+# CharNameMod|Faction|B8|73|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (⚠️ §7.1 把它标成"改名"**不精确** —— 读旧实现: 它是"**名字前缀/后缀显示**", 不是改角色名。
+#    旧核心三件套 `Player::namePrefix/nameSuffix` 字段 + `World::UpdateNamePrefixSuffix()` +
+#    `characters.namePrefix/nameSuffix` 两列, 在新核心**三者全无**; 且 `CMSG_NAME_QUERY`
+#    没有任何脚本钩子、全仓无 opcode 注册口 ⇒ **[不可表达]**。
+#    §7.1 那句"先解 PvP 环"的**前提早已满足**(B7 序位 64 于 2026-09-21 落地), 且与本结论无关。
+#    详见文末"★ 序位 73 CharNameMod(名字前缀/后缀) —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.32)
+
+# --- 序位 74-79 ---
+# Boss|-|B8|74|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (⚠️ §7.1 的"3 个自定义 Boss"实际是 **3 个文件 / 5 个脚本** —— `boss_bartimus.cpp`(Volazj 魔改)
+#    / `boss_collection.cpp`(boss_1=Taldaram 去门禁, boss_2=Nadox 去蛋化, boss_3=原创火焰)
+#    / `boss_darksaw.cpp`(Molten WoW 社区脚本)。**源码侧全通**(判据 11 第七次正面印证:
+#    `ScriptLoader.cpp:100/101/102` 声明 + `:839/840/841` 调用), 但数据侧零线索。
+#    ⚠️ 本序位是**第一次纯靠取舍定案**的序位(判据 1 不完全适用 —— 三个上游副本是"**去场景化
+#    改造版**"有真实增量; 而上游原版依赖 `InstanceScript`, 挂世界地图会 `nullptr` 崩)。
+#    详见文末"★ 序位 74 Boss —— 定案: 不迁移"的**可恢复说明书**(第四节逐个档案 +
+#    第五节三条恢复路径)与 MIGRATION_PROGRESS.md §11.33)
+# FakePlayers|-|B8|75|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (⚠️ §7.1 的"列表假人"**只对了一半** —— 它的效果**分两半**:
+#    ① **`/who` 列表塞假人 + 伪造匹配总数** → 落点是**核心文件** `MiscHandler.cpp:432-455`
+#       直接读 `FakePlayersVec`(裸 `extern` 全局) ⇒ 新核心 `HandleWhoOpcode` 干净、无 `/who`
+#       钩子、无 opcode 注册口 ⇒ **不可表达**;
+#    ② **伪造"上线/下线"全服公告** → 模块自己 `SendGlobalText`, 由 `game_event` **71/72/73**
+#       驱动(旧 `Event::Start` 三处转发), 且**接缝已就位**(`CustomEvent.cpp:1051-1053` 对
+#       70/71/72/73 全部提前 return)+ **依赖链完整**(base `GetPlayerTotalName` 完整保留
+#       `fakeplayer` 分支、`ST_FAKE_PLAYERS/ST_LOG_IN/ST_LOG_OUT` 已保留) ⇒ **可表达**。
+#    ★ 定案理由 = **"矛盾判据"**(**不是**不可表达): 只迁 ② ⇒ 公告说"XX 上线了"而 `/who`
+#      查不到 XX ⇒ 自相矛盾, 比不迁更糟。
+#    ★★ **连锁影响**: 已**证伪 `MIGRATION_FINAL.md` §6.2 方案 1 的前提**("若在线列表假人够用
+#      ⇒ Faker 整体不迁") ⇒ **序位 76 必须重新评估**。详见文末序位 75 节"七"与 §11.34)
+# Faker|-|B8|76|inactive                             # §6.2 决策点 ⚠️ 前提已证伪, 见序位 75 节"七"
+# DBCCreate|-|B8|77|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (⚠️ §6.4 的"现状"描述**是错的** —— 它写"**运行期向 SpellMgr/ObjectMgr 装载流程注入自定义
+#    DBC 数据**", 实际是**控制台驱动的离线 DBC 重打包工具**(`.sql X` = 把**内存里的 DBC store**
+#    导出到 `_dbc_*` 表供人工编辑; `.dbc X` = 从 `_dbc_*` 表生成 `.dbc` 二进制并 `CopyFile` 到
+#    服务端/客户端 DBC 目录)。**不是玩法、不影响线上运行**、Windows 专有、依赖 fork 加进**核心**
+#    的预编译语句。详见文末"★ 序位 77 DBCCreate —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.35)
+# Morph|-|B8|78|inactive  ← ✅ 已定案(2026-09-21, **经用户拍板**): **不迁移**
+#   (★ §7.1 的"已停用(AddSC 注释)"**这次描述是对的**。★★ 更强证据 = **"出生即关闭"**:
+#    仓库里的 commit diff(`xiaohuaiazcore/commit-24bdf9e`, 2021-05-27 "ghost代码增加")显示
+#    `Morph.cpp/.h` 是 **`new file mode` + `--- /dev/null`**, 而加入的内容**已经是注释态**
+#    (`+//class spell_morph`), 且 `-#define sMorph` / `-void AddSC_Morph` / `-class spell_morph`
+#    **全 0 命中** ⇒ **从未在任何版本里启用过**。逐入口 6 个里 **5 个注释**(注册/宏/装载/
+#    gossip 分派/AuraScript), 唯一活的 `.morph <id>` 命令**命令体被掏空**(id 参数被忽略)。
+#    能力已由新核心 `.morph target/reset/mount` + `Unit::DeMorph()` 覆盖核心效果。
+#    详见文末"★ 序位 78 Morph —— 定案: 不迁移"与 MIGRATION_PROGRESS.md §11.36)
+# Fix|-|B8|79|inactive  ← 🔶 已勘察(2026-09-21), **用户指示先跳过** ⇒ 处置待定, 零源码零 SQL
+#   (★ `Custom/Fix/` 只有 **1 个文件** `Quest/QuelDelar.cpp`(1027 行 GBK, 4 个脚本)。
+#    ★★ 目录名 `Fix` 的由来 = 旧核心 `zone_isle_of_queldanas.cpp:452-478` 把**上游**的
+#    `spell_bh_cleanse_quel_delar` **整段 `/* */` 注释**, `:689` 的 `new` 也注释掉 ⇒ fork
+#    在 `Custom/Fix/` 里**重写**了这个事件 ⇒ `Fix` = **对上游 Quel'Delar(奎尔德拉)任务链的
+#    手写重写版**。判据 11 **第九次正面印证**: `AddSC_queldelar()` 真注册
+#    (`ScriptLoader.cpp:233` 声明 + `:971` 调用)。
+#    ★ 新核心**已有上游全套且完整接线**: `37205`→`npc_bh_thalorien_dawnseeker`
+#    (`creature_template.sql:28610`) + `37552` 的 SAI `SET_DATA(1,1)` 指向附近 37205
+#    (`smart_scripts.sql:37722`) + `37763`→`npc_grand_magister_rommath` + `spell_script_names`
+#    绑 `70477/70548`→`spell_bh_cleanse_quel_delar`。
+#    ★ fork 侧: `spell_bh_cleanse_quel_delar` 是**唯一真接线**的(脚本名被注册 + spell 被绑定),
+#    但它要找的 `NPC_TRIGGER = 38056` **无绑定**(`AIName='NullCreatureAI'`, `ScriptName=''`)
+#    ⇒ `CAST_AI` **静默失败**; 另 3 个 creature 脚本(`npc_thalorien` / `npc_sunwell_warder` /
+#    `npc_queldelar_sunwell_plateau`)**全零数据绑定**(且 `37205` 已被上游占用 ⇒ 结构性不可绑)。
+#    ⇒ 形态 = **"半接线"**(比"完全没接线"更隐蔽)。详见文末"★ 序位 79 Fix"与 §11.37)
+
+# --- 序位 80 ---
+LoginAnnounce|Switch,MyString,CommonFunc|B8|80|active
+#   ✅ 已落地(2026-09-24, 用户指示"**只做登录广播**": 不做登出、不做首登)。
+#   ★ 来源 = 序位 66 `Other(拆分)` 待分配池里的 `World_chat.cpp` **的一部分** ——
+#     该文件有两个类, 本次只落 `LoginAnnounce`(登录广播); 同文件的 `World_Chat`
+#     (世界频道, 按门派分频道)**仍待办**, 落地时另取序位号(建议 81)。
+#   ★ 编号依据: §7.1 的 B8 独立目录功能占 67–79 ⇒ 池内文件"落地时登记序位", 取下一个空号 80
+#     (已核: 全仓 `序位 80` / `|80|` 零命中)。
+#   ★ 功能 = 玩家登录时全服广播一条"谁来了"; 文案里的 `%s` 由 base `GetPlayerTotalName()`
+#     按 `__通用配置` ID=25(`ST_LOG_IN`)配的**名类型串**填充 ⇒ 可带职业/种族/军衔/**VIP 图标称号**。
+#   ⚠️ **两处运营数据缺任一项功能都静默**(不报错): `__通用配置` ID=25 + `__提示文本` ID=2。
+#      后者已补进仓库根 `提示文本待导入.sql` 的 **A' 段**。详见文末"★ 序位 80 登录广播"节 (7)。
+#   ⚠️ 本序位**零 SQL 文件** ⇒ `apps/import_module_sql.sh` 挂载条数不变量(26)未破。
+
+# ==================================================================================================
+# ★ 序位 66 `Other(拆分)` 归 B8 的 10 个文件(待分配池)
+# --------------------------------------------------------------------------------------------------
+# 来源: `xiaohuaiazcore/src/server/scripts/Custom/Other/`(逐文件行数见 mod-zh-pvp/features.txt
+#       序位 66 节的"逐文件归属表")。这里只登记"归本模块", 序位在各自落地时补。
+#
+#   文件                行数  内容                                落地时的注意点
+#   ----------------------------------------------------------------------------------------------
+#   AutoJoinGuild        37   新角色自动入会                       需查新核心 Guild 接口是否可表达
+#   CampAttack          191   营地攻防(事件型)                     用 sWorld->SendGlobalText 的地方要换新 API
+#   FactionBossBattle   165   阵营 Boss 战                         与 B7 序位 61 Faction 的门派体系有交集
+#   Fountain             66   许愿池                               gossip NPC
+#   OnLogin              95   登录期杂项整理                        ⚠️ "内容"列原写"登录提示/欢迎"**是错的**, 见下★
+#   Test                214   调试用脚本(上线前确认是否还需要)       ⚠️ 若纯调试 ⇒ 判"不迁移"
+#   TimeReward           16   在线时长奖励                         定时型, 需 EventMap/TaskScheduler
+#   TrainerNPC          250   训练师 NPC 扩展                       gossip + 学习接口
+#   World_chat          158   世界频道(按门派分频道)               ⚠️ 两处消费 player->faction, 见总纲三
+#   killstreak          167   连杀播报                             ⚠️ 调 PvP::RewOnKill(序位 64 出口)
+# ----------------------------------------------------------------------------------------------
+#
+# ★ 2026-09-24 勘误 + 进展(读旧源码后订正两处)
+# --------------------------------------------------------------------------------------------------
+#   1. `OnLogin.cpp`(95 活行)的"内容"列**原写"登录提示/欢迎", 是错的** —— 逐行读源码后确认它
+#      **一条消息都不发**, 实际是**登录期杂项整理**, 两个类:
+#        `WhenLogin` —— `SetUnderACKmount()` + 军衔刷新(`ST_HR_ACCOUNT_BIND`) + `SetLootRate()`
+#                       + 在线数超限踢人(`onlineIsAllowed`) + 统一 RELIC(`ST_SAME_RELIC`)。
+#        `LootCheck` —— 拾取验证(`OnLogin` 装载 / `OnLogout` 保存 / `OnGossipSelectCode` 校验)。
+#      ⇒ 与序位 67"全服提示"**不重叠**(那条"职责重叠, 先比对"的备注作废)。落地时按两个类分开评估。
+#      ⚠️ 里面多数能力**新核心/B 批次已各自落地**(掉率走 base `RegisterLootRateProvider`、
+#        军衔走序位 39、RELIC 走 `ST_SAME_RELIC`)⇒ 落地前先查"是否已被别处覆盖"。
+#   2. `World_chat.cpp`(158 活行)**已部分落地** —— 其中的 `LoginAnnounce` 类(登录广播)
+#      已作为 **序位 80** 迁移(见文末"★ 序位 80 登录广播")。
+#      **仍待办** = 同文件里的 `World_Chat` 类(世界频道, 按门派分频道) —— 落地时
+#      **改读 `sReq->GetFaction(player)`**(总纲三的跨批次待办), 序位号建议取 81。
+
+# ==================================================================================================
+# ★ 序位 67 ServerAnnounce(全服提示) 落地留痕(2026-09-21)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   `xiaohuaiazcore/src/server/scripts/Custom/ServerAnnounce/`
+#     ServerAnnounce.h   24 行 (UTF-8)
+#     ServerAnnounce.cpp 152 行 (**GBK 编码** —— 抄中文字符串前必须 iconv 解码)
+#
+#   单例 `ServerAnnounce` 持有一个 `std::vector<ServerAnnounceTemplate>`:
+#     struct ServerAnnounceTemplate { uint32 entry; uint8 flag; uint8 announceType; std::string text; }
+#
+#   全部调用点(grep `sServerAnnounce|ServerAnnounce` 于旧 `src/`, 共 4 处调用 + 1 处死引用):
+#     a) `DataLoader.cpp:232` `sServerAnnounce->Load();`            —— 在 `DataLoader::LoadAll()` 内
+#     b) `Player.cpp:9918`    `Announce(this, go->GetEntry(), 0);`   —— `Player::SendLoot()` GO 分支
+#     c) `Player.cpp:9964`    `Announce(this, item->GetEntry(), 1);` —— `Player::SendLoot()` item 分支
+#     d) `Player.cpp:13407`   `Announce(this, pItem->GetEntry(), 2);`—— `StoreNewItem(5 参)` 末尾
+#     e) `GameEventMgr.cpp:1362` `CreatureRespawn(creature);`        —— `GameEventMgr::GameEventSpawn()`
+#   ⚠️ `SpellHandler.cpp:34` 也 `#include "../Custom/ServerAnnounce/ServerAnnounce.h"`, 但
+#      **该文件内没有任何调用**(逐行 grep 确认) ⇒ **死引用**, 不构成侵入面。
+#
+#   ⚠️ 旧核心**本来就支持 `.reload config` 重载本表**: `DataLoader::LoadAll()` 里就有
+#      `sServerAnnounce->Load()`(DataLoader.cpp:232), 而 `DataLoaderWorldScript::OnAfterConfigLoad`
+#      会调 `sDataLoader->LoadAll()`(DataLoader.cpp:283) ⇒ 新实现补 `.reload config` 是**等价的**,
+#      不是新功能。
+#
+# (2) 文件级重构(相对旧那个"单例 + 4 个自由函数"的 .cpp)
+# --------------------------------------------------------------------------------------------------
+#   1. **业务层 / 钩子层分开**(与全项目一致):
+#        ServerAnnounce.h / .cpp      业务层(装载 / 查找 / 文案替换 / 发包)
+#        ServerAnnounceHooks.cpp      钩子层(WorldScript ×1 + PlayerScript ×1)
+#      旧核心把 `Load()` / `Format()` / `GetNameLink()` / `GetItemLink()` / `Announce()` /
+#      `CreatureRespawn()` 全塞在一个 .cpp 里, 且**没有任何钩子注册代码**(侵入面全是核心直接调)。
+#   2. **裸数字命名化**:
+#        flag 0/1/2/3            → `ServerAnnounceFlag` 枚举(`SERVER_ANNOUNCE_*`)
+#        announceType 0/1        → `ServerAnnouncePosition` 枚举(`SERVER_ANNOUNCE_BOTTOM_LEFT/_SCREEN_MID`)
+#        实参个数 2              → `kAnnouncePlaceholderCount`
+#        SQL 语句                → `kSelectEntriesSql`(带列序注释)
+#      **值一概未改**。
+#   3. **消除重复实现**: 旧 `ServerAnnounce::GetItemLink(uint32)` 与新核心 base 模块的
+#      `sCF->GetItemLink(uint32)`(`mod-zh-base/src/CommonFunc/CommonFunc.cpp:168`)**逐字同构**
+#      ⇒ 直接复用 base 接缝(纯查表, 按项目约定"纯函数走 base 直调, 不走注册表"),
+#      本模块不再抄一份。
+#   4. **查找收进具名函数**: 旧 `Announce()` 里那个 `for (i < len) if (entry==.. && flag==..)`
+#      收成 `FindLocked(entry, flag)`, 调用点只看到"取命中行"这一个意图。
+#   5. **文案替换独立成纯函数** `SubstitutePlaceholders(text, 名, 物名)` —— 与发包解耦, 可单独核对。
+#
+# (3) 新核心落点对照(逐条)
+# --------------------------------------------------------------------------------------------------
+#   旧核心出处                      新核心落点                                    状态
+#   ----------------------------------------------------------------------------------------------
+#   DataLoader.cpp:232 Load()       WorldScript::OnLoadCustomDatabaseTable        已迁移
+#   DataLoader.cpp:280 LoadAll()    WorldScript::OnAfterConfigLoad(带 if(reload)) 已迁移
+#   Player.cpp:9918 GO 分支         PlayerScript::OnPlayerBeforeSendLoot          已迁移
+#                                   (核心 Player.cpp:8358; 按 lootGuid.IsGameObject() 区分)
+#   Player.cpp:9964 item 分支       同一钩子(按 lootGuid.IsItem() 区分)           已迁移
+#   Player.cpp:13407 StoreNewItem   PlayerScript::OnPlayerStoreNewItem            已迁移
+#                                   (核心 PlayerStorage.cpp:2655)
+#   GameEventMgr.cpp:1362 生物刷新   —— 无等价落点 ——                             **不迁移**
+#                                   (逐条留证见下 (5))
+#
+#   ⚠️ 旧核心是"两个分支各调一次 `Announce`", 新核心是**一个公共点调一次**
+#      (核心 `Player.cpp:8352-8358`, 在 `permission != NONE_PERMISSION` 分支内、`SetLootGUID` 之后、
+#       `SMSG_LOOT_RESPONSE` 发包之前) ⇒ 新实现按 `lootGuid` 的类型分发, 其余类型静默跳过。
+#   ⚠️ 类型判定的对应关系: 旧 `IS_GAMEOBJECT_GUID` / `IS_ITEM_GUID` 宏 →
+#      新 `ObjectGuid::IsGameObject()` / `IsItem()`(`src/server/game/Entities/Object/ObjectGuid.h:170-171`)。
+#      新核心的 `Player::SendLoot` 已不再用那两个宏(见 AGENTS.md 的 "typed helpers" 规则)。
+#   ⚠️ `StoreNewItem` 重载对应关系: 旧 5 参(`Player.cpp:13360`, 带 `AllowedLooterSet&`) ↔
+#      新 6 参(`PlayerStorage.cpp:2612`, 多一个 `bool refund`), 旧 4 参 ↔ 新 5 参(转发)。
+#      钩子挂在 6 参版末尾 ⇒ 触发面一致(所有"新物品进背包"的路径都经过它)。
+#
+# (4) 已修复的旧核心缺陷(1 处 + 2 处加固)
+# --------------------------------------------------------------------------------------------------
+#   ★ (a) **`Format()` 返回局部数组的地址 = 悬垂指针**。
+#        旧: `const char* Format(const char *format, ...) { char str[2048]; ...; return str; }`
+#        —— 函数返回后栈帧失效, 调用方拿到的是悬垂指针。旧核心恰好每次都"立刻把返回值当实参
+#        传给下一个函数"才没炸, 属**纯运气**。新实现返回 `std::string`。
+#   ★ (b) **把数据库里的文本当 printf 格式串用**(同源加固, 不计入缺陷数):
+#        旧: `vsnprintf(str, 2048, 配置文案, ...)` 且只给 2 个 `const char*` 实参
+#        ⇒ 文案里出现 `%d` 会按整数解读一个 `const char*`、出现 `%n` 就是**任意地址写**,
+#        而这一列来自运维手填的数据库。新实现**只认 `%s`**(`%%` → 字面 `%`, 其它 `%x` 原样保留),
+#        兼容线上已有的 `%s` 文案, 同时消掉格式串风险。
+#   ★ (c) **`flag 0` 分支未判空的 `GetGameObjectTemplate(entry)->name`**:
+#        旧核心在 gameobject 分支直接解引用, 模板缺失即空指针崩溃。新实现判空后回退空串。
+#
+#   刻意**保留**(不修、不发明行为):
+#     * `switch (flag)` 的 `default` 与 `switch (announceType)` 的 `default` 旧核心都是空的
+#       ⇒ 未配置的取值**静默不发**。新实现保持静默。
+#     * `ItemQualityColors[quality]` 无上界检查 —— 该实现已由 base 接缝承担, 与旧核心逐字同构
+#       (属既有基线, 不重复计缺陷)。
+#
+# (5) ★ flag 3(生物刷新)**不迁移** —— 逐条留证
+# --------------------------------------------------------------------------------------------------
+#   1. **旧触发点在新核心已不存在**: `GameEventMgr::GameEventSpawn`(新 `GameEventMgr.cpp:1434`)
+#      现在只做 `AddCreatureToGrid` + `LoadCreatureFromDB`, **不调用任何脚本钩子**
+#      —— 上游把旧核心那行 `sServerAnnounce->CreatureRespawn(creature)` 删掉了。
+#   2. **新核心没有"事件刷出生物"钩子**: `GameEventScript` 只有 `OnStart` / `OnStop` /
+#      `OnEventCheck` 三个(`src/server/game/Scripting/ScriptDefines/GameEventScript.h:27-31`)。
+#   3. **唯一可用的"生物进世界"钩子语义不同**: `AllCreatureScript::OnCreatureAddWorld`
+#      (核心调用点 `Creature.cpp:333`, 在 `Creature::AddToWorld()` 内)。但**网格加载路径**
+#      `GridObjectLoader::AddObjectHelper`(`src/server/game/Grids/GridObjectLoader.cpp:36`)也显式调
+#      `obj->AddToWorld()` ⇒ **玩家走近一次就触发一次**。用它播报 = 把"事件公告"变成"全服刷屏",
+#      那是**新功能而不是迁移**(与本项目"半个功能比不迁更糟"的判据一致)。
+#   4. **复刻"只对活跃事件生物生效"的两条路都不干净**:
+#      a) 在 `OnCreatureAddWorld` 里读 `sGameEventMgr->GetActiveEventList()` /
+#         `GameEventCreatureGuids` —— 这两个成员由**世界线程**在事件启停时改写
+#         (`GameEventMgr.cpp:146-148`), 而本钩子跑在**地图线程** ⇒ **数据竞争**
+#         (本项目刚在 AntiCheat/AntiFarm 上修过同类问题, 不应反向引入)。
+#      b) 改挂 `GameEventScript::OnStart` 再反查活体生物 —— 但 `sScriptMgr->OnGameEventStart`
+#         在 `ApplyNewEvent`(= 刷生物)**之后**才触发(`GameEventMgr.cpp:1417/1478`), 首批生物
+#         必然漏播; 且需要 `CreatureData` → `MapMgr::FindMap` → `Map::GetCreature` 的深度耦合,
+#         脆弱且本机无编译环境无法验证。
+#   5. **线上无任何数据**: 全仓(含旧核心 `data/sql` 与 3.3 MB 补丁 `commit-24bdf9e`)
+#      搜不到 `__全服提示` / `_server_announce` 的 **DDL 或 INSERT**
+#      ⇒ 不迁移不会让任何**仓库内**配置失效; 且旧核心的 flag 3 本就只对"游戏事件刷出的生物"
+#      生效(普通生物刷新**本来就静默**)。
+#
+#   ★ 复位判据: 若将来新核心出现"生物刷新 / 事件刷出生物"钩子(例如 `GameEventScript` 增加
+#     `OnSpawn`), 恢复方式 = 在新钩子里按 `creature->GetEntry()` 查 `flag == 3` 的行,
+#     文案拼装沿用旧核心三步 `[区域名] + [生物名] + 文本`(区域名取
+#     `sAreaTableStore.LookupEntry(areaId)->area_name[4]` —— ⚠️ 新核心**没有**
+#     `GetAreaEntryByAreaID()`), 播报分支为 `0 = sWorld->SendGlobalText`(全服聊天框) /
+#     `1 = 每人 WorldSession::SendAreaTriggerMessage`(屏幕上方) / `3 = 两者都发`。
+#
+# (6) 已知差异 / 等价简化 / 刻意保留
+# --------------------------------------------------------------------------------------------------
+#   [已知差异 1] `OnPlayerBeforeSendLoot` 只在 `permission != NONE_PERMISSION` 时触发
+#                (核心 `Player.cpp:8352`), 而旧核心 GO 分支的 `Announce` 是**无条件**调的
+#                (旧 `Player.cpp:9918` 在任何 `permission` 判定之后, 没有 NONE 守卫)。
+#                ⇒ 观测差异: "玩家打开一个**无拾取权限**的 gameobject" 时, 旧核心仍会播报,
+#                  新实现不会。判据: 打开失败时还播报"某某打开了某物"属**误报**,
+#                  新行为更正确; 且旧 item 分支恒为 `OWNER_PERMISSION`(不受影响)。
+#                回退: 若必须逐字一致, 只能改核心 —— 与"零核心改动"冲突 ⇒ 保留差异。
+#   [已知差异 2] flag 3(生物刷新)**整条不迁移**(见 (5))。
+#   [等价简化 1] 旧 `Announce()` 在**循环体内**逐行计算触发者名与物品名; 新实现提到循环外算一次
+#                (两个值都与循环变量无关, 结果完全相同)。
+#   [等价简化 2] 旧 `Load()` 是 `clear()` + 逐行 `push_back`; 新实现先装到局部容器再一次换入
+#                —— 观测效果相同(查不到行 ⇒ 配置为空), 但不会出现"清了一半再失败"的半截状态。
+#   [刻意保留 1] `提示位置` 的 `default` 静默不发(旧核心同样没有 `default` 分支)。
+#   [刻意保留 2] 同一 `(物品或物体ID, 动作类型)` 配多行 ⇒ **逐行都播报**(旧核心遍历整个 vector)
+#                ⇒ 建表时**刻意不设 PRIMARY KEY**(见 sql/base/mod_zh_misc_world.sql 内注)。
+#   [行为变更 1] 文案里出现 `%d` / `%n` / 超出 2 个的 `%s` 时, 旧核心是未定义行为,
+#                新实现**原样保留那几个字符**。判据: 让运维在游戏里直接看到自己写错了,
+#                而不是让进程去读栈垃圾。回退: 改回 `vsnprintf` 即可(不推荐)。
+#
+# (7) 数据库侧
+# --------------------------------------------------------------------------------------------------
+#   * 表: 世界库 `__全服提示`(旧英文名 `_server_announce`)。
+#     ⚠️ **沿用中文表名** —— 旧核心 `ServerAnnounce.cpp:13` 是
+#     `sWorld->getBoolConfig(CONFIG_ZHCN_DB) ? 中文分支 : 英文分支` 的三元式, 线上跑中文分支
+#     ⇒ 中文名就是线上真实表名(CONVENTIONS.md §4.5, 该行已登记:`__全服提示 | _server_announce`)。
+#     英文表 `_server_announce` **不迁移**(与序位 37 `__招募` / 60 `__玩家掉落` / 61 `__自定义阵营`
+#     同一判据)。
+#   * 建表: `sql/base/mod_zh_misc_world.sql` 只写 `CREATE TABLE IF NOT EXISTS`, **不加 DROP TABLE**
+#     (内容是运维手工配置, 无法由线上 dump 复原; 线上表已存在时本语句是空操作)。
+#   * 列序核对(4 列, 与 `ServerAnnounce.cpp` 的 SELECT 逐字对齐):
+#       0 物品或物体ID / 1 动作类型 / 2 提示位置 / 3 提示文本
+#   * 数据迁移: **零迁移**(新旧核心读写同一张表, 表名/列名/列序一字未改)。
+#   * 语句形式: **裸 SQL**(`WorldDatabase.Query(kSelectEntriesSql)`)而不是 `PreparedStatement`
+#     —— 语句枚举(`WORLD_SEL_*`)在核心源码里, 模块不许改核心 ⇒ 加不了语句 ID
+#     (与 B5 序位 47b-3 ArenaDuel / B7 序位 66 ArenaTopTeams 同一判据)。
+#
+# (8) 线程与钩子枚举
+# --------------------------------------------------------------------------------------------------
+#   * `WorldScript::OnLoadCustomDatabaseTable` —— 世界线程, 启动装载, 只写 `_entries`。
+#   * `WorldScript::OnAfterConfigLoad(bool reload)` —— 世界线程, 手工 `.reload config`
+#     (带 `if (reload)` 守卫: 启动时这个钩子也会跑一遍, 不加守卫就查两遍库)。
+#   * `PlayerScript::OnPlayerBeforeSendLoot` / `OnPlayerStoreNewItem` —— **地图更新线程**
+#     (MapUpdater 多线程并行), 只读 `_entries`。
+#   ⇒ 读写分属不同线程 ⇒ `std::mutex` 保护 `_entries`; **锁内只取快照, 查表/发包一律在锁外**
+#     (与 AntiCheat / AntiFarm 的"锁内纯判定 / 锁外副作用"同款)。
+#   * 两个脚本类的 `enabledHooks` **都显式列出**且已列全:
+#       WorldScript  → WORLDHOOK_ON_LOAD_CUSTOM_DATABASE_TABLE + WORLDHOOK_ON_AFTER_CONFIG_LOAD
+#       PlayerScript → PLAYERHOOK_ON_BEFORE_SEND_LOOT + PLAYERHOOK_ON_STORE_NEW_ITEM
+#     (漏一个 = 那个钩子静默失效, 无编译期报错 —— 见 MIGRATION_PROGRESS.md §5.1.1)
+#   * 注册表键: **不占用** MainFunc / GCAddon / codeSender / Req / Rew 的任何键
+#     (4 处钩子全是事件型, 与 B7 序位 60/63/64/66 同类)。
+#
+# (9) 校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * `python apps/verify_module.py modules/mod-zh-misc` —— 全项通过:
+#       [2] include 面 / [3] ScriptLoader 三方一致(声明 1 / 定义 1 / 调用 1, 差集 0)
+#       [4] 钩子面(2 个脚本类, 期望集合与实际一致) / [5] 声明↔定义 双向 0
+#       [6] SQL 列序(1 份文件 1 张表 0 问题) / [7] 模块自定义类型 使用↔定义 0 未找到
+#   * 红线核实: `find src data/sql -type f -mmin -N` 为空(未动核心与既有 SQL)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# (9.1) 附带改动(模块外, 非核心) —— 一键导入清单补挂(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * 文件: `apps/import_module_sql.sh`(不属 `src/` 与 `data/sql`, 可改)。
+#   * 为什么必须改: 该脚本是**手工维护的文件名列表**, 不会自动发现新模块的 `sql/base/*.sql`;
+#     漏挂的后果是**静默**的 —— verify_module / CMake 全绿, 只有开服才报
+#     `[1146] Table 'acore_world.__全服提示' doesn't exist`。脚本头部自记"已发生过三次"
+#     (序位 39 chars_auth / 序位 60 pvp_world / **本次序位 67 misc_world**)。
+#   * 改动: `[1/3] 世界库` 批次末尾追加 `mod_zh_misc_world.sql`;
+#     头部注释 `B0~B7 全部 24 份` → `B0~B8 全部 25 份`, 并补上核对命令。
+#   * 核对(两边必须相等, 实测 25 == 25): 
+#       `grep -c '^    "$ROOT"/modules/' apps/import_module_sql.sh`
+#       `find modules -path '*/sql/base/*.sql' -type f | wc -l`
+#     + `bash -n apps/import_module_sql.sh` 语法通过。
+#   * 回退方式: 删掉那一行 + 把头部份数改回 24。
+#
+# (10) 冒烟点(开服后按序验)
+# --------------------------------------------------------------------------------------------------
+#   1. 启动日志出现 `>> 已装载 N 条全服提示配置(__全服提示)`。
+#   2. 配一行 `动作类型 = 0`(某宝箱 gameobject entry, `提示位置 = 0`), 开箱 ⇒ 左下角出现文案。
+#   3. 同上但 `提示位置 = 1` ⇒ 屏幕中间出现文案(CHAT_MSG_RAID_BOSS_EMOTE)。
+#   4. 配一行 `动作类型 = 2`(某物品 entry), 任意途径获得该物品 ⇒ 文案里的 `%s` 被替换成
+#      「触发者显示名」与「带品质色的物品链接」。
+#   5. 文案写 `%%` ⇒ 显示一个字面 `%`; 写 `%d` ⇒ 原样显示 `%d`(不是乱码/不是崩溃)。
+#   6. 同一 `(entry, flag)` 配两行 ⇒ 两条都播报。
+#   7. 手工 `.reload config` ⇒ 再次打印装载日志, 新改的文案立即生效(无需重启)。
+#   8. 配一行 `动作类型 = 3` ⇒ **确认它永远不触发**(这是预期的: 见 (5))。
+#
+# (11) 下一个序位
+# --------------------------------------------------------------------------------------------------
+#   68 `GateWay`(MAC/IP 封禁)。⚠️ 落地前先读 B8 总纲第二节的三条判据 —— 新核心
+#   `LoginDatabase` 已有 `ip_banned` / `account_banned` 表与 `sBanMgr`, 先确认本功能是否属
+#   "内核已内置"(若已内置, 按序位 79 `Fix` 的判据处理)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 68 GateWay(MAC/IP 封禁) —— 定案: 不迁移(2026-09-21)
+# ==================================================================================================
+# 旧核心: `Custom/GateWay/GateWay.h`(20 行, UTF-8) + `GateWay.cpp`(327 行, **GBK**)
+#         + `SocketHelper.{h,cpp}` —— **两个 0 字节空文件**(那个外部注册器不在仓库里)。
+# 结论与 `MIGRATION_PROGRESS.md` §11.27 一致。
+# ★ 形态与 B6 序位 58 `Armory` 同款("装载活着、消费者全死"), 是第三种变体(见八、判据 12)。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、判定: 未启用(玩家侧不可达) —— 逐入口可达性表
+# --------------------------------------------------------------------------------------------------
+#   入口                                                    状态
+#   -----------------------------------------------------------------------------------------------
+#   ① `GateWayScript::OnStartup()` → 6000 端口 TCP 服务      ❌ **死** —— `AddSC_GateWayScript()`
+#      (`CreateThread(GateWayRun)`, Winsock2 专有)             函数体**只有一行注释**
+#                                                             `//new GateWayScript();`。
+#                                                             ⚠️ 而 `ScriptLoader.cpp:908`
+#                                                             **确实**调用了 `AddSC_GateWayScript()`
+#                                                             ⇒ 第三次印证判据 11:
+#                                                             **"被调用" ≠ "有注册"**。
+#   ② `GateWayRun`(收包 → 分发 4 个 opcode)                   ❌ 死 —— 唯一调用者是 ①
+#   ③ `CreateAccount` / `ModPassword` / `ResetChar`          ❌ 死 —— 唯一调用者是 ②; 且三者都是
+#      (`.cpp` 内全局函数, **头文件里没有声明**)                `GateWay.cpp` 内的**全局函数且无头
+#                                                             文件声明** ⇒ 别的编译单元根本调不到。
+#   ④ `IsMacBaned`(机器码判定)                               ❌ 死 —— 唯一调用者是 ③ 的 4 处
+#                                                             (`GateWay.cpp:80/101/121/199`)
+#   ⑤ `string_To_UTF8` / `UTF8_To_string` / `GetStrByIndex`  ❌ 死 —— 只被 ②③ 调
+#   ⑥ `DataLoader::LoadAll()` → `sGateWay->Load()`            ✅ **活** —— `DataLoader.cpp:242`,
+#                                                             启动 + `.reload config` 都会跑
+#   ⑦ `.ban pc` / `.unban pc` → `BanPc` / `UnBanPc`           ✅ **活** —— `cs_ban.cpp:96/118`;
+#      (`cs_ban.cpp`, SEC_GAMEMASTER)                          `banCommandTable`(:67) 与
+#                                                             `unbanCommandTable`(:44) 里
+#                                                             **都已注册 `pc` 条目**
+#
+#   ⇒ **数据流是断的**: `.ban pc 张三` → 查 `characters.account` → 查 `account.pcIDCode`
+#     → `INSERT INTO pc_ban` → `Load()` 重读 → 填 `MacBanedVec` → **无人消费**
+#     (`MacBanedVec` 的唯一读者是 ④ 的 `IsMacBaned`, 不可达)。
+#   ⇒ **旧核心的"机器码封禁"从未真正封住任何人**: 没有任何路径拒绝"机器码被封"的玩家
+#     登录 / 注册 / 改密(全仓 grep `pcIDCode` 只命中 `AccountMgr` + `GateWay` +
+#     `LoginDatabase` 三处, **登录链上零校验**)。可达的那半边只剩"往登录库写一行 + 读回来空转"。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、三项"内核已内置"(B8 总纲判据 1) —— 目的已被官方机制覆盖
+# --------------------------------------------------------------------------------------------------
+#   1. `data/sql/base/db_auth/account_banned.sql` + `ip_banned.sql` —— 两张表**已在核心 base SQL 里**
+#      (`account_banned`: id/bandate/unbandate/bannedby/banreason/active;
+#       `ip_banned`: ip/bandate/unbandate/bannedby/banreason)。
+#   2. `LoginDatabase.h` 有一整套语句枚举: `LOGIN_INS_ACCOUNT_BANNED` / `LOGIN_UPD_ACCOUNT_NOT_BANNED`
+#      / `LOGIN_INS_IP_BANNED` / `LOGIN_DEL_IP_NOT_BANNED` / `LOGIN_SEL_ACCOUNT_BANNED_*` /
+#      `LOGIN_DEL_EXPIRED_IP_BANS` / `LOGIN_UPD_EXPIRED_ACCOUNT_BANS` …
+#   3. `BanMgr`(`src/server/game/Misc/BanMgr.h`, `#define sBan BanMgr::instance()`)提供
+#      `BanAccount` / `BanAccountByPlayerName` / `BanIP` / `BanCharacter` + 4 个 `Remove*`;
+#      GM 侧 `.ban account|character|playeraccount|ip` + `.unban …` + `.banlist …` + `.baninfo …`
+#      **全套齐备**(新 `cs_ban.cpp:53-78`; 旧核心这 4 条与新版**逐条同名**, 是上游自带)。
+#   ⇒ 运营要"封某个玩家"有官方手段; 缺的**只是** machine-code / `pcIDCode` 这一维度。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、即便强行接线也接不上: 6 处不可表达
+# --------------------------------------------------------------------------------------------------
+#   a) ★★ **`AccountMgr::CreateAccount` 第 3 参语义变了**(判据 13):
+#        旧 `AccountMgr.h:28`  `CreateAccount(username, password, std::string pcIDCode = "")`
+#        新 `AccountMgr.h:53`  `CreateAccount(username, password, std::string email = "")`
+#      **位置相同、类型相同、语义完全不同** ⇒ 照抄旧调用 `CreateAccount(name, pwd, mac)`
+#      会把**机器码写进 `email` 列**, **编得过、不报错、静默错位**。
+#      且这是**核心方法**, 模块加不了第 4 参。
+#   b) 旧 `account` 表有 **`pcIDCode`** 与 **`pwd`**(明文密码)两列; 新核心 `account` 表**都没有**
+#      ⇒ 旧 `LOGIN_INS_ACCOUNT`(被改成 `INSERT INTO account(..., pcIDCode) VALUES(?,?,?,NOW(),?)`)
+#      与 `LOGIN_UPD_PWD`(`UPDATE account SET pwd = ?`)在新核心**无法复刻**。
+#   c) `LOGIN_INS_PCCODE` / `LOGIN_DEL_PCCODE` / `LOGIN_UPD_PWD` 是**核心语句枚举**
+#      (旧 `LoginDatabase.h:115-117` 新增) ⇒ 模块**加不了语句 ID** ⇒ 只能裸 SQL。
+#      ⚠️ 这一条**本身可解**(与 B5 47b-3 / B7 序位 66 同判据), **不是**否决理由 —— 记在此处只为完整。
+#   d) `pc_ban` 表: 旧核心 `data/sql` 里**既无 DDL 也无 INSERT**(grep 零命中) ⇒ 线上表是
+#      **运维手工建的**(与序位 63 `_xlchar` 同款形态)。`CONVENTIONS.md` §4.7 已把它登记为
+#      "旧核心仅英文名 ⇒ 沿用英文名"。
+#   e) **6000 端口 TCP 服务本身不可迁移**: `Winsock2.h` / `SOCKET` / `CreateThread` / `WSAStartup`
+#      全是 Win32 专有; 新核心跨平台。在模块里起监听线程属**新功能**(且旧核心从未启用过它),
+#      不在"迁移"的语义内。
+#   f) **注册路径根本够不着**: 新核心**没有自助注册** —— 全仓 `CreateAccount` 的唯一调用者是
+#      `.account create` GM 命令(`cs_account.cpp:296`), authserver 侧无注册流程。
+#      `GateWay` 当年是**唯一**的自助注册入口, 而它从未启用。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、哪几处不可表达 / 哪几处"其实可表达但不做"(★ 后者最容易被后人误认为"当时没看见")
+# --------------------------------------------------------------------------------------------------
+#   [不可表达 —— 不迁移是唯一选项]
+#     * ① TCP 服务 + 4 个 opcode(注册 / 改密 / 解卡 / 机器码校验) —— 见三.e / 三.f
+#     * ④ `IsMacBaned` 机器码判定 —— 其唯一调用者 ③ 不可达; 且判定要读 `MacBanedVec`,
+#       而那个容器在新架构下**没有任何数据来源**(见五)。
+#     * ③ `ResetChar` 的"解卡" —— 旧核心走 `sWorld->GetGlobalPlayerGUID()`(新核心**没有**,
+#       已核实全仓零命中) + `ObjectAccessor::FindPlayerInOrOutOfWorld`(新核心**没有**,
+#       只有 `FindConnectedPlayer` —— 语义不同, 多一层 `IsInWorld()` 过滤)
+#       + `CharacterDatabase.DirectPExecute("UPDATE characters SET position_x=…")`
+#       ⇒ 三处都要改造。⚠️ **且解卡本身已被官方覆盖**: 新核心有 `Player::TeleportTo` 与
+#       `.character unstuck`(`cs_misc.cpp:125`)。
+#   [可表达但不做 —— 写明理由, 免得后人以为漏了]
+#     * ⑦ `.ban pc` / `.unban pc` + `pc_ban` 表读写: **技术上可迁**(裸 SQL 读写登录库 `pc_ban`
+#       + 一句 `PSendSysMessage`)。**不做**的理由 = 本项目"**半个功能比不迁更糟**"判据
+#       (B7 序位 66 `CFBG` 同款): 迁过来只会得到"能往一张**没人读**的表里写行, 并且告诉 GM
+#       『机器码已被封禁』"的空壳 —— 那是**对 GM 撒谎**, 比没有这条命令更糟。
+#     * ⑥ `Load()` + `MacBanedVec`: 同上, 填一个**零读者**的容器 = 纯空转。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、运营影响 + 上线依赖(必须让运营看见)
+# --------------------------------------------------------------------------------------------------
+#   1. ⚠️ **线上 `pc_ban` 表里的历史行在新核心里不会被任何代码读取** ⇒ 若运营以为"封了机器码",
+#      那些封禁**从未生效过**(旧核心也一样 —— 判定侧不可达)。
+#   2. 迁移后**不再有** `.ban pc` / `.unban pc` 命令; 要封人请用官方 `.ban account` /
+#      `.ban character` / `.ban playeraccount` / `.ban ip`(与 `.unban` 同名子命令)。
+#   3. 新核心**没有** machine-code 维度 ⇒ 若运营确实需要"封机器"能力, 那是一项**新功能**
+#      (需要 `account` 表加列 + 客户端上报机器码 + 登录期校验), **不属本次迁移范围**。
+#   4. ★ **已向用户确认(2026-09-21)**: 外部注册器 / 启动器**不再使用** ⇒ 按"整体不迁移"处置;
+#      若将来得知它其实直接读 `pc_ban` 表, 则退回"只迁 ⑦ 那半边"的方案(见六)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、复位判据(将来什么情况下要重新考虑)
+# --------------------------------------------------------------------------------------------------
+#   同时满足以下两条时才重做, 且那时按**当时的接口**重新设计, **不要**照抄旧核心:
+#     ① 运营明确要求"机器码封禁"能力(产品决策, 不是迁移决策);
+#     ② 新核心出现 authserver 侧的自助注册钩子, 或 `account` 表官方加了机器码列。
+#   ⚠️ 另有一条**弱**复位条件(单独成立即可退回"只迁 ⑦"): 得知外部启动器**直接读 `pc_ban` 表**
+#      ⇒ 那时只需迁 `BanPc` / `UnBanPc`(裸 SQL)+ 一句提示, 判定侧仍登记为不可表达。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、数据库侧: **本序位不建表、不迁移、不改 `apps/import_module_sql.sh`**
+# --------------------------------------------------------------------------------------------------
+#   `pc_ban` 沿用线上英文原名(§4.7), 模块**不读写它** ⇒ 不需要 `CREATE TABLE`,
+#   也**不需要**登记进 `sql/base/verify_exempt.txt`(那份清单是给"读了别人的表"用的)。
+#   本序位**零 SQL、零源码文件** ⇒ `ScriptLoader.cpp` 不变。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、可复用判据(与 B6 序位 58 的判据 9 互为补充)
+# --------------------------------------------------------------------------------------------------
+#   **判据 11 —— "被调用" ≠ "有注册"**(本序位是**第三次**印证: 56 → 58 → 68)。
+#     `ScriptLoader.cpp:908 AddSC_GateWayScript();` 看起来"这个功能是接上的",
+#     但**函数体只有一行注释** ⇒ 必须**打开 `AddSC_*` 的函数体看**, 不能只看"它被调用了"。
+#
+#   **判据 12 —— 找"业务链的最后一跳"**(三种"半死"形态):
+#     | 序位 | 形态                              | 断在哪 |
+#     |------|-----------------------------------|--------|
+#     | 55   | 调用**活** + 遍历**空容器**        | 数据源 |
+#     | 58   | 容器**有数据** + **零读者**        | 消费者 |
+#     | 68   | 装载**活** + 写入**活** + 判定**死** | 消费者的**调用者** |
+#     查法: **沿数据流走完** —— 写入口(`BanPc`)→ 存储(`pc_ban`)→ 装载(`Load`)→
+#     消费(`IsMacBaned`)→ 消费者的调用者(`GateWayRun`)→ 它的注册(`AddSC_*`) ⇒ 断在最后一跳。
+#
+#   **判据 13 —— 核心方法的"参数位置相同但语义变了"是最隐蔽的坑**:
+#     `CreateAccount(…, pcIDCode)` → `CreateAccount(…, email)` **编得过**(都是 `std::string`),
+#     运行时把机器码写进 email 列。⇒ 迁"旧核心自加参数"时必须**回旧实现读那一列的用途**,
+#     不能只看类型对得上(与技能第 2 步"多出来的参数与被合并的字段"同族)。
+#
+#   **判据 14 —— 旧核心"自带 TCP 服务"类组件先问"它注册了吗"**:
+#     `SocketHelper.{h,cpp}` 是 **0 字节**、`AddSC_*` 被注释 ⇒ 这类"外部工具 + 服务端监听"的
+#     组合在旧核心里常常是**没做完的**。判据: ①`AddSC_*` 函数体是否真的 `new` 了;
+#     ②配套的 socket 帮助文件是否为空; ③那个外部工具是否在仓库里(不在 ⇒ 无法验证协议)。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `python apps/verify_module.py modules/mod-zh-misc` 与序位 67
+#     收官时**完全一致**(全项通过), 无新增问题。
+#   * 红线核实: `find src data/sql -type f -mmin -N` 为空(未动核心与既有 SQL)。
+#   * `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   69 `QuickResponse`(快捷回复)。⚠️ 动手前先按 B8 总纲三条判据核一遍"是否内核已内置"
+#   (新核心有 `.whisper` / `ChatHandler` 侧机制, 先比对再决定自建还是定案)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 69 QuickResponse(抢答) —— 迁移留痕(2026-09-21)
+# ==================================================================================================
+# 旧核心: `xiaohuaiazcore/src/server/scripts/Custom/QuickResponse/`
+#         (QuickResponse.h 65 行 UTF-8 / QuickResponse.cpp 185 行 **GBK**)
+# 新落点: modules/mod-zh-misc/src/QuickResponse/QuickResponse.h          (业务层接口)
+#         modules/mod-zh-misc/src/QuickResponse/QuickResponse.cpp        (业务层实现)
+#         modules/mod-zh-misc/src/QuickResponse/QuickResponseHooks.cpp   (钩子层: 装载/事件/命令)
+#         modules/mod-zh-misc/sql/base/mod_zh_misc_world.sql             (新增 `__抢答` 建表)
+#         modules/mod-zh-misc/src/ScriptLoader.cpp                       (挂 AddSC_zh_misc_quickresponse)
+#
+# --------------------------------------------------------------------------------------------------
+# 一、驱动方式与侵入面(4 处, **全部落地** —— 与序位 68 GateWay 的"从未启用"正相反)
+# --------------------------------------------------------------------------------------------------
+#   驱动方式 = **借 game_event 当调度器**: 题库在世界库 `__抢答`(一行一题), 事件 id 70 的
+#   "开 / 停"各触发一次业务动作; 玩家用 `.qd A|B|C|D` 作答; 答对人数达到开关
+#   `ST_QUICK_RESPONSE`(= 23) 的阈值时立刻 `StopEvent(70)` ⇒ 触发"停"那一侧。
+#
+#   旧出处                                  新落点                                       状态
+#   -----------------------------------------------------------------------------------------------
+#   DataLoader.cpp:239  Load()              WorldScript::OnLoadCustomDatabaseTable        已迁移
+#   DataLoader.cpp:280  LoadAll()           WorldScript::OnAfterConfigLoad(仅 reload)      已迁移
+#     (经 DataLoaderWorldScript)              ⚠️ 旧核心**本来就**支持 .reload 重载本表
+#   Event.cpp:1057 → Anounce()              GameEventScript::OnStart(过滤 id == 70)       已迁移
+#   Event.cpp:1169 → Reward()               GameEventScript::OnStop(过滤 id == 70)        已迁移
+#   旧 QuickResponse.cpp:118 `.qd`           自带 CommandScript(表项 "qd", SEC_PLAYER)     已迁移
+#
+#   ★ `AddSC_QuickResponse()`(旧 QuickResponse.cpp:181-184)**真的 `new QuickResponseScript();`**
+#     ⇒ 命令**已注册**(判据 11: 必须打开 `AddSC_*` 的**函数体**看, 不能只看 ScriptLoader 有没有调它)。
+#   ★ 分发权接缝: B5 序位 47a 已让新 `CustomEvent::Start()` 对 70 **提前 return**, 把分发权交给
+#     "各自模块的 GameEventScript"(见 mod-zh-instance/src/CustomEvent/CustomEvent.cpp:1050)
+#     ⇒ 本模块**自带一份事件 id 常量**, 不跨模块 #include(架构红线)。
+#   ⚠️ `GameEventScript::OnStart/OnStop` 会收到**全部** game_event id ⇒ 钩子层**必须**过滤。
+#     漏掉过滤 = 服务器上任何一个游戏事件开始/结束都会抽一次题 / 发一次奖。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、逐条等价性核对
+# --------------------------------------------------------------------------------------------------
+#   * **时序**: 新旧一致 —— `OnGameEventStart` 都在 `AddActiveEvent` **之后**(新 GameEventMgr.cpp
+#     :145→155 / :173→188); `OnGameEventStop` 都在 `RemoveActiveEvent` **之后**(:199→237)。
+#     ⇒ 不引入新差异。
+#   * **抽题**: 旧 `urand(0, len-1)` + `for` 扫描找 `i == urand_i` ⇒ 等价于直接取下标(已简化)。
+#   * **选项播报**: 旧 4 段重复 `if (!answerX.empty())` ⇒ 新用"成员指针数组 + 选项名数组"同序循环
+#     (`kChoiceMembers` / `kQuickResponseChoices`, 附 `static_assert` 钉死同长)。
+#     输出逐字一致: `|cFFFF1717[抢答]|r [ A ] <选项A>`。
+#   * **作答门禁**: 判据从旧的 `!IsActiveEvent(70) || 标志位` **收敛为标志位单条件**
+#     (观测行为不变, 证明见三(6))。
+#   * **文案与通道**: "已结束！" / "禁止重复答题！" 走 `SendAreaTriggerMessage`(屏幕中上方);
+#     "正确答题格式为：.qd A 或 .qd a" 走 `ChatHandler::PSendSysMessage`(聊天框) —— 逐字保留。
+#   * **发奖与播报**: `sRew->Rew(player, rewId)`(framework 接缝) + 显示名走 base 接缝
+#     `sCF->GetNameLink(player, nameLink, nameLinkWithColor)`, 文案 `<显示名>抢答正确,真是才高八斗！`。
+#   * **查找玩家**: 旧 `FindPlayerInOrOutOfWorld` 的实现就是 `HashMapHolder<Player>::Find`
+#     ⇒ 与 `ObjectAccessor::FindConnectedPlayer` **逐字同构**(**不加载离线玩家**, 旧名字有误导性)。
+#     也**不用** `FindPlayer` / `FindPlayerByLowGUID` —— 那两个带 `IsInWorld()` 过滤, 比旧核心更严。
+#   * **入参**: 旧 `const char* msg` 取整行 ⇒ 新 `Acore::ChatCommands::Tail`, 语义相同。
+#   * **权限**: `SEC_PLAYER`。新 `ChatCommand.cpp:519-523` 对 `RequiredLevel < 200` 走旧 `SEC_*`
+#     路径 ⇒ **不需要任何 RBAC 数据**, 与旧核心逐字等价。旧第 3 参 `AllowConsole = true`
+#     ⇒ 新 `Console::Yes`(控制台无 session, 由空指针守卫兜住)。
+#   * **阈值开关**: `ST_QUICK_RESPONSE = 23`(base Switch.h:37, "可获得奖励的抢答人数设置")。
+#     ⚠️ 旧比较是 `size_t >= int32`, 负值被符号扩展成极大值 ⇒ "永远不自动停事件";
+#     新实现**显式写出同一转换**, 不"顺手修"成 clamp(那会改变线上语义)。
+#   * **空参**: 旧 `.qd` 首行 `if (!*msg) return true;` ⇒ 静默返回。新实现保持静默。
+#   * **fmt 陷阱(新核心侧)**: `PSendSysMessage` / `SendAreaTriggerMessage` 都有
+#     `char const* fmt, Args&&...` 变参模板重载(Chat.h:140 / WorldSession.h:449)⇒ 直接传字面量会被
+#     当格式串解析, 文案含 `{` 就抛异常。新实现一律**显式传 `std::string_view`**。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、已修复的旧核心缺陷(7 条)
+# --------------------------------------------------------------------------------------------------
+#   (1) **完全无锁 ⇒ 真实数据竞争**: 三个入口跨线程(Load 世界线程 / Anounce·Reward 世界线程 /
+#       .qd 世界会话线程), 而 `QuickResponsePlayerVec` / `CorrectResponsePlayerVec`(两个
+#       `std::vector<uint32>`)与 `_answer` / `_answereFlag` / `_rewId` **全裸访问** ——
+#       旧 QuickResponse.cpp:8-10 甚至是**文件级全局变量**。UB: 玩家在事件开始/结束的同一瞬间敲
+#       `.qd` 就可能撞上 `Anounce()` 的 `clear()` 读到已释放内存。
+#       ⇒ 状态收进类内 + `_mutex` 统一保护; 约定"锁内只读写状态与拼串, 锁外发包 / 发奖"。
+#   (2) **`_answereFlag` / `_rewId` 未初始化 + `Load()` 提前 return 的缺口**: 旧 QuickResponse.h:62
+#       是 `bool _answereFlag;`(**无初值**), 而三行初始化排在 `if (!result) return;` **之后**
+#       ⇒ 查询失败(表不存在 / 世界库连不上)时一行都不执行, 标志位保持**不确定值**:
+#       读到 true ⇒ 抢答永远"已结束"; 读到 false ⇒ 未出题也接受作答。
+#       ⇒ 新实现给所有成员**类内初值**, 且 `Load()` **无论成败都完整复位**。
+#   (3) **`Load()` "清了一半再失败"**: 旧写法先 `clear()` 再查库, 失败时题库已空且状态未复位。
+#       ⇒ 新实现先装局部容器、最后一次 `swap` 换入(与序位 67 同款)。
+#   (4) **`urand(0, len - 1)` 题库为空时无符号下溢**: `len == 0` ⇒ 实参 `0xFFFFFFFF`
+#       (全靠 `for` 循环一次都不命中才"没出事")。⇒ 新实现先判空再取随机数, 并显式收尾
+#       (`_closed = true` + 记一条 LOG_WARN, 不播报 —— 与旧核心的实际观测效果一致)。
+#   (5) **`::toupper` 的未定义行为**: 旧 `std::transform(..., ::toupper)` 直接把 `char` 传给
+#       `::toupper`; `char` 为负值(UTF-8 / GBK 高位字节)时是 UB。⇒ 先转 `unsigned char`。
+#   (6) **`Reward()` 在"无人答对"时提前 return, 留下未复位状态**: 标志位不置位、作答名单不清,
+#       旧核心只靠 `!IsActiveEvent(70)` 兜住 —— 而那是一次**跨线程裸读** `GameEventMgr::_activeEvents`。
+#       ⇒ 新实现让 `Reward()` **无条件收尾**, 于是"是否在出题中"由**单一状态位**即可判定。
+#       可判定性: `_closed` 只被三处改写 —— `Load()` 置 true / `Anounce()` 置 false /
+#       `Reward()` 置 true; 后两者分别只由 `OnStart` / `OnStop` 触发
+#       ⇒ `_closed == false` **当且仅当**本模块正处于一轮出题中。
+#   (7) **命名化裸字面量**: 前缀 `|cFFFF1717[抢答]|r ` 旧手写 6 次、4 次 `strcmp` 硬判 `"A".."D"`、
+#       4 段重复选项播报 ⇒ 收进 `kQuickResponseTag` / `kQuickResponseChoices` 与同序循环。
+#   ⚠️ 不计入缺陷数、但一并登记:
+#       * 旧成员名 `_answereFlag` 是拼写笔误 ⇒ 新按语义命名 `_closed`(同向, 避免双重否定读错)。
+#       * 旧 `GetAnswer()` 返回 `std::string` **按值** ⇒ 新不暴露 `_correctAnswer` 的拷贝接口。
+#       * 旧 `.qd` 在**控制台**下 `pChat->GetSession()->GetPlayer()` 是**裸解引用**(console session
+#         为 nullptr ⇒ 崩溃)⇒ 新实现加空指针守卫。属旧核心潜在缺陷, 本次顺手修掉。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、已知差异 / 不迁移项
+# --------------------------------------------------------------------------------------------------
+#   * **无"不迁移"项** —— 四个侵入面全部落地(与序位 68 GateWay 相反)。
+#   * **唯一有意差异**: 三 (2)(3)(4)(6) 涉及的"查询失败 / 题库为空 / 无人答对"三种边角情形的
+#     状态复位。正常路径(查询成功 + 有人答对)逐字等价。
+#   * ⚠️ 旧 `Load()` 成功时会 `SetAnswer("A")`(把正确答案预置成 "A"); 新实现改为 `clear()`。
+#     两者**观测等价**: 该值只在 `_closed == false` 时被比较, 而 `_closed` 只在 `Anounce()` 里被置
+#     false, 同一临界区内就会写入真实答案。
+#   * ⚠️ `.reload config` 发生在一轮抢答进行中时: 旧 `Load()` 会把标志位置 true(本轮作废)但**不清**
+#     `CorrectResponsePlayerVec`, 于是事件停止时 `Reward()` 会拿着 `_rewId = 0` 给旧名单发奖(空操作)。
+#     新实现连同本轮作答记录一起清掉 ⇒ 不发奖。两者观测等价, 后者更干净。
+#   * ⚠️ `正确选项` 列**必须是大写单字母**: 玩家作答在比较前会转大写, 而这一侧不转
+#     ⇒ 线上若配小写, **旧核心本来就永远不匹配**。新实现**保持同一行为**(不擅自改数据契约 ——
+#     改了等于静默改变发奖结果)。这是**运营数据自洽性**问题, 不在迁移范围内改动。
+#   * ⚠️ 代码**不校验** `正确选项` 与四个选项的一致性: 若 `正确选项 = 'A'` 而 `选项A` 为空,
+#     该题仍可被答对(只是玩家看不到 A 的内容)。旧核心既有行为, 同样不改。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、数据库侧
+# --------------------------------------------------------------------------------------------------
+#   * 全仓(含旧核心 `data/sql` 与 3.3 MB 补丁 `commit-24bdf9e`)搜不到 `__抢答` / `_quick_response`
+#     的 **DDL 或 INSERT** ⇒ 表是线上运维手建的(与序位 67 `__全服提示` 同结论)。
+#   * 本模块在 `sql/base/mod_zh_misc_world.sql` **追加**一份 `CREATE TABLE IF NOT EXISTS __抢答`:
+#       线上表已存在 ⇒ 空操作; 全新部署 ⇒ 有表可用。**不 DROP**、**不建英文表**。
+#   * **不设 PRIMARY KEY(刻意)**: 每一行是一道独立的题, 全部参与随机抽取; 没有自然键,
+#     两行题目文本相同也只是让该题被抽中的概率翻倍。与序位 60 / 61 / 67 同一判据。
+#   * `apps/import_module_sql.sh` **无需改动** —— 本序位只往**已挂载**的
+#     `mod_zh_misc_world.sql` 里追加建表, 没有新增文件(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-misc` ⇒ **全部通过**(7 项):
+#       [1] 风格通过 / [2] include 45 条缺失 0 / [3] ScriptLoader 声明 2 定义 2 调用 2 差集 0 /
+#       [4] 钩子 4 个类 0 处缺失 / [5] 声明↔定义 0 缺 / [6] SQL 1 份文件 2 张表 0 处问题 /
+#       [7] 自定义类型 13 个未找到定义 0 处。
+#     ⚠️ 首次运行时 [6] 报了 1 处:`C++ 读取 `__抢答` 但 sql/base 未建表` ⇒ 补建表后归零。
+#        这正是 [6] 项"双向核对"的价值: 它把"代码在读一张不存在的表"这种**只有开服才报错**
+#        的静默缺口拦在了提交前。
+#   * 红线核实: `find src data/sql -type f -mmin -240` **为空**(未动核心与既有 SQL)。
+#   * 行长: 全部新增文件 0 处超 120 字符(Python `len`, 非 `awk length` 的字节数)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   70 `NPC`(自定义 NPC) —— ✅ 已于 2026-09-21 定案为**不迁移**, 见下一节。
+#   ⇒ 实际下一个 = 71 `Trigger`(触发器)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 70 NPC(自定义 NPC) —— 定案: 不迁移(2026-09-21)
+# ==================================================================================================
+# 旧核心: `Custom/NPC/NPC.h`(35 行, UTF-8) + `NPC.cpp`(281 行, **GBK + CRLF**)。
+# 结论与 `MIGRATION_PROGRESS.md` §11.29 一致。
+# ★ 形态 = **判据 12 的第五种变体**: "数据源断 + 订阅方不存在"**双断链叠加**
+#   (前四种: 55 断在数据源 / 58 断在消费者 / 68 断在消费者的调用者 /
+#    69 分发点已就位但订阅方不存在)。本序位是**两条链同时断**。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、逐入口可达性表(先看"它到底跑不跑")
+# --------------------------------------------------------------------------------------------------
+#   入口                                              状态
+#   ----------------------------------------------------------------------------------------------
+#   ① `AddSC_StoryNPC()` → `new StoryNPC()`          ✅ **活** —— `ScriptLoader.cpp:212` 声明 +
+#      (`NPC.cpp:278-281`)                             `:950` 调用; 函数体**真的** `new StoryNPC();`
+#                                                      ⇒ 判据 11"被调用≠有注册"的**第四次正面印证**
+#                                                      (56/58/68 是反面, 本序位是正面)。
+#   ② `DataLoader.cpp:261 sStory->Load()`            ✅ **活** —— 启动装载, 真的会跑
+#   ③ `StoryMap`(文件级全局容器)                     ❌ **恒空** —— 见二.①
+#   ④ `StoryNPC::OnGossipHello`                      ❌ **调用者不存在** —— 见二.②
+#   ⑤ `StoryNPC::OnGossipSelect` → `DoAction(1)`     ❌ **调用者不存在** —— 唯一调用者 ④
+#   ⑥ `StoryNPCAI::UpdateAI` 的 7 支 switch          ❌ **永不执行** —— `_start` 只能被 ⑤ 置真
+#   ⑦ `Story::GetParams`                             ✅ 活但**恒无效** —— 被 ④⑥ 调, 查空 map 后
+#                                                      静默保持入参不变(不报错、不返回失败)
+#
+#   ⇒ **两个入口(①②)活着, 但都只是"装载一个空容器"**; 真正的业务链(④⑤⑥)全部无调用者。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、两条断链(这是"不迁移"的核心论据)
+# --------------------------------------------------------------------------------------------------
+#   ① **数据源断: `Story::Load()` 的函数体 100% 是注释。**
+#      `NPC.cpp:7-84` 里只有第 9 行 `StoryMap.clear();` 是活的 —— 第 11 行到第 83 行
+#      **整段被 `//` 注释**(`//QueryResult result = WorldDatabase.PQuery("SELECT entry,id,
+#      action,param1,param2 FROM _npc");` 起, 到 `//} while (result->NextRow());` 止)
+#      ⇒ `StoryMap` **永远为空** ⇒ `GetParams` 永远查不到 ⇒ 7 支 action 全部无从谈起。
+#      ⚠️ 且那张 `_npc` 表在 `xiaohuaiazcore/data` 里**既无 DDL 也无 INSERT**(零命中)
+#      ⇒ **连"把注释恢复成真查询"都跑不通**(表不存在) —— 这是"半成品"而非"被关掉的功能"。
+#
+#   ② **挂载断: 全仓没有任何生物挂 `StoryNPC` 脚本。**
+#      `StoryNPC() : CreatureScript("StoryNPC")` 要求某条 `creature_template.script_name = 'StoryNPC'`
+#      才能被 `ObjectMgr` 关联上; 但 `data/sql` 与 `xiaohuaiazcore/data` **零命中**
+#      (`commit-24bdf9e` 里也只有脚本自身的 3 处提及, 无 SQL 绑定)
+#      ⇒ **没有任何生物会拿到这个 `CreatureScript`** ⇒ `OnGossipHello` 永不触发
+#      ⇒ `OnGossipSelect` 永不触发 ⇒ `DoAction(1)` 永不触发 ⇒ `_start` 永远为假
+#      ⇒ `UpdateAI` 里那 7 支动作(移动/说话/大喊/表情/技能/结束)**一行都不会执行**。
+#
+#   ⇒ 两条链**同时断**, 且**互补**: 就算把 `_npc` 表建起来 + 恢复注释(修①), 因为没有
+#     挂载点(②), 玩家侧**仍然完全不可达**; 反过来给某个生物挂上脚本(修②), 因为 `StoryMap`
+#     恒空(①), `OnGossipHello` 会拿到空的 `param1`/`param2` ⇒ `atoi("") = 0` ⇒
+#     `GetQuestTemplate(0)` 返回 `nullptr` ⇒ 走 `!quest` 分支显示一个**空文案**的 gossip 条目,
+#     点了之后 `DoAction(1)` → `GetParams(index=2)` 查空 → `action` 仍是 `NONE` →
+#     `ScheduleEvent` 排上一个 `NONE` 事件 ⇒ `UpdateAI` 的 switch **匹配不到任何 case**
+#     ⇒ **事件链永久停摆**(既不 `index++` 也不重排)。**两边都修才可能跑**。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、B8 总纲三条判据的逐条核对
+# --------------------------------------------------------------------------------------------------
+#   判据 1「新核心是否已内置」 ⇒ **命中, 且命中两次**:
+#     (a) **本项目自己的 framework 已覆盖**: `mod-zh-framework/src/Scripts/`
+#         (B1 序位 12, 数据表 `_自定义AI_生物` / `_自定义AI_物体` / `_模板_坐标`) 提供
+#         `CreatureActionTypes`: `ACTION_TYPE_TALK`(1说 2喊 3密语 4区域文字 5区域弹窗
+#         6弹窗+文字 7中央刷屏) / `ACTION_TYPE_CAST_SPELL` / `ACTION_TYPE_SUMMON`(带坐标ID) /
+#         `ACTION_TYPE_ACTIVE_OR_DEACTIVE_OBJECT` / `ACTION_TYPE_ALT_PHASE` /
+#         `ACTION_TYPE_ALT_GOB` / `ACTION_TYPE_MOVE_RANDOM` + `CreatureEventTypes`
+#         (战斗/击杀/血量 6 档/死亡/重置)。
+#         ⇒ 旧 `STORY_ACTION_SAY|YELL|SPELL|MOVE` **逐条有对应物**, 且触发条件从旧核心的
+#           **单一"gossip 点击"** 扩展成 10 种事件; 数据侧是**已落地的表**(不是注释)。
+#         ★ 坐标读取走公开 API `sCustomScript->GetCoord(uint32 coordId, CoordTemplate& out)`
+#           (`Scripts.h:139`) —— 旧 `STORY_ACTION_MOVE` 要的 `PosMap`(旧 `../CustomEvent/Event.h`,
+#           属 **B5 `mod-zh-instance` CustomEvent 域**)在新架构里就是这张共享 `_模板_坐标` 表,
+#           **跨域接缝本来就已经存在**(本项不构成障碍, 记此仅为完整)。
+#     (b) **新核心自带 SmartAI 表达力严格更强**: `SMART_EVENT_GOSSIP_HELLO`(64) /
+#         `GOSSIP_SELECT`(62) / `TEXT_OVER`(52, 做"说完再下一步"的时序, 旧核心靠 `atoi(param2)`
+#         猜毫秒) / `WAYPOINT_REACHED`(108) + `SMART_ACTION_TALK`(1) / `SIMPLE_TALK`(84) /
+#         `PLAYER_TALK`(220) / `PLAY_EMOTE`(5) / `SET_EMOTE_STATE`(17) / `CAST`(11) /
+#         `SELF_CAST`(85) / `MOVE_TO_POS`(69) / `WAYPOINT_START`(232) /
+#         `START_CLOSEST_WAYPOINT`(113) / `SET_UNIT_FLAG`·`REMOVE_UNIT_FLAG`(19) +
+#         ★ **`CALL_GROUPEVENTHAPPENS`(26) / `CALL_AREAEXPLOREDOREVENTHAPPENS`(15) /
+#         `CALL_KILLEDMONSTER`(33)** —— 正是旧 `STORY_ACTION_END` 那句
+#         `player->CompleteQuest(questId)` 的现成替代(配 `SMART_TARGET_PLAYER_RANGE`)。
+#         ⇒ 连"给附近玩家完成任务"都不需要写 C++。
+#   判据 2「官方/社区模块是否已覆盖」 ⇒ `MIGRATION_FINAL.md` §3 清单里**无直接对应项**
+#     (不构成替代路径; 真正的替代路径是判据 1 的 SmartAI / 本项目 framework)。
+#   判据 3「最后才自建; 若发现链路不可表达 ⇒ 定案不迁移 + 逐条留证」 ⇒ **本序位落在这里**:
+#     (a) 新核心**没有** `StoryNPC` 同名或近义脚本(全仓 `src/` + `modules/` 零命中);
+#     (b) 旧实现**自身链路不可达**(二.① + 二.② 双断链);
+#     (c) 唯一"让它活起来"的路径 = **替对方把没做完的功能做完** ——
+#         恢复 80 行注释 SQL + 新建 `_npc` 表 + 恢复 7 个中文字符串→枚举映射
+#         (`开始/移动/说话/大喊/表情/技能/结束`) ⇒ **这是产品决策(要不要这套自定义剧情 NPC
+#         编排系统), 不是迁移决策** ⇒ 按本项目判据登记"定案不迁移", 并把"要不要做"交回用户。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、可表达但不做 —— 写明理由(免得后人以为漏了)
+# --------------------------------------------------------------------------------------------------
+#   * 技术上**可迁**: `StoryAction` 枚举 / `Story::GetParams` 的只读查找 / `StoryNPC` 的
+#     gossip 两钩子 / `StoryNPCAI` 的 7 支动作 —— 全部能在新核心表达(`CreatureScript` +
+#     `EventMap` + `sCustomScript->GetCoord` + `SmartAI`)。**成本也不高**(约 200 行)。
+#   * **不做**的理由 = 本项目"**半个功能比不迁更糟**"判据(先例: B6 序位 58 `Armory`、
+#     B7 序位 66 `CFBG`、B8 序位 68 `GateWay` ⑦):
+#     迁过来会得到"**一个没有任何生物挂载、且数据源恒空**的脚本" —— 零行为、零可见收益,
+#     却让后来人以为"这个功能已经迁完了", 比明确记着"没迁"更危险。
+#   * ★ 另有**一处旧核心缺陷**属"迁了才会暴露"的坑: `STORY_ACTION_START` 这个枚举值
+#     **在 `UpdateAI` 的 switch 里没有对应 case**(`NPC.cpp:199-267` 只有 MOVE / SAY / YELL /
+#     EMOTE / SPELL / END 六支), 而 `Load()` 的注释 SQL 会把 `"开始"` 映射成
+#     `STORY_ACTION_START` ⇒ 若照抄, 任何一条"开始"行都会让**事件链永久停摆**(见二.②末段)。
+#     ⇒ 迁这个功能必须**重新设计**状态机, 不能逐字复刻。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、其余旧核心缺陷与死代码(留证, 不修 —— 因为整体不迁移)
+# --------------------------------------------------------------------------------------------------
+#   1. ★ **索引设计自相矛盾**: `OnGossipHello` 读 `index = 1`(把 `param1` 当 gossip 文案、
+#      `param2` 当 `questId`), 而 `DoAction(1)` 先 `index++`(→2) 再 `GetParams` ⇒
+#      **索引 1 那行的 `action` 字段被永久丢弃**; `Reset()` 又把 `index` 复位成 1 ⇒ 每轮都
+#      从 2 开始 ⇒ 索引 1 只能承载"入口行", 设计意图与实际行为对不上。
+#   2. `Reset()` 里 `me->GetMotionMaster()->MoveTargetedHome()` —— 对**非战斗状态**的 NPC 是
+#      无意义操作(甚至可能把剧情 NPC 拽回出生点), 与"剧情结束复位"语义混淆。
+#   3. `MoveInLineOfSight(Unit*)` 与 `SummonedCreatureDies(Creature*, Unit*)` 是**空重写**
+#      —— 覆盖了基类行为, 属死代码(`SummonList Summons` 因此也几乎无用)。
+#   4. `me->SetFlag(UNIT_FIELD_FLAGS, …)` / `RemoveFlag(…)` 是**裸位操作** ⇒ 新核心须改
+#      typed helper(`SetUnitFlag` / `RemoveUnitFlag`)。
+#   5. `me->GetPlayerListInGrid(playersNearby, 100.0f, true)` + `player->hasQuest(questId)` →
+#      `player->CompleteQuest(questId)` —— **无 `IsInWorld()` / `IsDuringRemoveFromWorld()` 守卫**,
+#      且 `CompleteQuest` 在非 GM 路径下会**触发奖励与物品发放** ⇒ "隔空给 100 码内所有接了
+#      该任务的玩家直接交任务并发奖", 有被滥用的风险。
+#   6. `#pragma execution_character_set("utf-8")`(MSVC 专有) + `strcmp` 直接比中文字面量
+#      —— 依赖源码文件编码(该文件实际是 **GBK**)与运行期编码一致, 在新核心的 UTF-8 环境里
+#      会静默匹配失败。
+#   7. `Story::GetParams` 用**入参引用回填 + 查不到就静默不动**的接口形态 ⇒ 调用方无法区分
+#      "查到了"与"没查到", 是"索引 1 的 action 被丢弃"这类缺陷长期不被发现的根因。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、数据库侧: **本序位不建表、不迁移、不改 `apps/import_module_sql.sh`**
+# --------------------------------------------------------------------------------------------------
+#   * `_npc` 是旧核心的**未完成设计**(无 DDL、无 INSERT、装载代码被注释) ⇒ 模块**不建它**:
+#     建一张"既没有写入方、也没有读取方"的表 = 纯空转, 与判据"半个功能比不迁更糟"冲突。
+#   * 不登记进 `sql/base/verify_exempt.txt`(那份清单是给"读了别人的表"用的; 本模块不读任何表)。
+#   * 本序位**零源码、零 SQL** ⇒ `ScriptLoader.cpp` 不变, 导入清单不变(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、运营影响 + 复位判据(必须让运营/后来人看见)
+# --------------------------------------------------------------------------------------------------
+#   1. 迁移后**没有**"自定义剧情 NPC"能力; 旧核心**也没有**(双断链 ⇒ 从未生效过)。
+#      ⇒ **不存在"功能退化"**, 只是把一段从未跑起来的代码留在旧仓库里。
+#   2. 若运营要做"NPC 讲剧情 / 走到指定点 / 说话喊话 / 放技能 / 说完给附近玩家交任务":
+#      **首选 SmartAI**(`smart_scripts` + `creature_text` + `waypoint_path`), 零 C++、可视化、
+#      且表达力覆盖全部 7 支动作 + 更多事件;
+#      **次选**扩展本项目 B1 framework 的 `_自定义AI_生物` 表(它已经有 TALK / CAST / SUMMON /
+#      MOVE_RANDOM 与 10 种事件);
+#      **不要**照抄旧 `_npc` 表设计(它没有事件维度、没有时序维度, 且状态机有停摆缺陷)。
+#   3. ★ **复位条件**(同时满足两条才重做, 且按**当时的接口**重新设计):
+#      ① 运营明确要求"自定义剧情 NPC 编排"能力(**产品决策**, 不是迁移决策);
+#      ② 且已确认 SmartAI + `creature_text` + waypoint **不足以**表达(需给出具体表达不了的点)。
+#      ⇒ 那时也**不要**复活 `_npc` 表: 应改为"给 framework `_自定义AI_生物` 加剧情链维度"
+#        或"用 SmartAI 的 `SMART_ACTION_ADD_TIMED_ACTIONLIST`"。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、可复用判据(补进技能"常见失败模式")
+# --------------------------------------------------------------------------------------------------
+#   **判据 12 第五种形态 —— "双断链叠加"(数据源断 + 订阅方不存在)**:
+#     前四种(55 数据源 / 58 消费者 / 68 消费者的调用者 / 69 订阅方不存在)都是**单点**断,
+#     本序位是**两条独立链同时断**, 且**互补**(只修一条仍然不可达)。
+#     ⇒ 查法: **"装载入口活 + 业务入口死"时, 必须分别回答两个问题** ——
+#       (a) **数据从哪来?** 装载函数真的查库了吗?(不是"被调用了"就算 —— 要看函数体)
+#       (b) **谁触发它?** 脚本的挂载点(`creature_template.script_name` /
+#           `spell_script_names` / gossip 菜单 / 命令 / opcode)在 SQL 里存在吗?
+#     ⇒ ★ 关键: **"(a) 装载函数被调用"与"(a) 装载函数真的装载了数据"是两件事**;
+#       **"(b) 脚本被注册"与"(b) 脚本被某条数据挂载"也是两件事**。
+#       本序位两处都是前者为真、后者为假 ⇒ 与判据 11("被调用≠有注册")同族, 但更深一层:
+#       **判据 11 是"注册体是空的", 本判据是"注册体是真的, 但没人用它 / 它读不到东西"**。
+#
+#   **判据 15 —— 旧核心"自定义数据表驱动"的功能, 先查那张表的 DDL 在不在**:
+#     `_npc` / `pc_ban`(序位 68)/ `_leader_reward`(B6 序位 59) **三个先例全部是
+#     "线上运维手建的表"或"根本没建"**。判据: `grep -rn "CREATE TABLE \`<表名>\`"` 与
+#     `grep -rn "FROM <表名>"` 双查 —— **代码里 SELECT 它 ≠ 仓库里有它的 DDL**。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `python3 apps/verify_module.py modules/mod-zh-misc` 与序位 69
+#     收官时**完全一致**(7 项全通过), 无新增问题。
+#   * 红线核实: `find modules -type f -mmin -N` 非空(自验命令有效);
+#     `find src data/sql -type f -mmin -N` **为空**(未动核心与既有 SQL)。
+#   * `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   71 `Trigger`(触发器) —— ✅ 已于 2026-09-21 定案为**不迁移**, 见下一节。
+#   ⇒ 实际下一个 = 72 `Quest`(任务增强; §7.1 注明"active 列可规避")。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 71 Trigger(触发器) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+# 旧核心: `Custom/Trigger/Trigger.h`(634 B) + `Trigger.cpp`(3983 B, **GBK + CRLF**)。
+# 结论与 `MIGRATION_PROGRESS.md` §11.30 一致。
+# ★ 形态与序位 70 `NPC` **不同**: NPC 是"双断链 + 半成品"; 本序位是
+#   **"实现完整可用, 但能力已被内核逐条覆盖"** ⇒ 定案依据落在 **B8 总纲判据 1**(而非可达性)。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、旧核心形态(语义)
+# --------------------------------------------------------------------------------------------------
+#   给某个生物设 `creature_template.script_name = 'TriggerScript'` + 在世界库
+#   `_自定义AI_触发器`(旧英文名 `_trigger`, CONVENTIONS.md §4.5 已登记) 配一行 ⇒
+#   **玩家走近该生物 X 码**时按 `类型` 三选一执行, 并带一条可选提示:
+#
+#     `TriggerTemplate` 列(9 个): guid / type / distance / A_PosId / H_PosId /
+#                                 A_AuraId / H_AuraId / notice / noticeType
+#     `type`:  1 = 传送(用 `posId` → `Tele()`)   2 = 下马   3 = 给光环(用 `auraId`)
+#     联盟与部落**各一套**坐标与光环(`A_` / `H_` 前缀, 按 `player->GetTeamId()` 二选一)
+#     `noticeType`: 0 ⇒ `SendAreaTriggerMessage`(区域消息) / 非 0 ⇒ `SendNotification`(屏幕通知)
+#
+# --------------------------------------------------------------------------------------------------
+# 二、可达性 —— 本次是**完整可用**的(判据 11 第五次**正面**印证)
+# --------------------------------------------------------------------------------------------------
+#   入口                                          状态
+#   ----------------------------------------------------------------------------------------------
+#   ① `AddSC_TriggerScript()`                    ✅ **活** —— `ScriptLoader.cpp:164` 声明 +
+#                                                   `:903` 调用; 函数体**真的**
+#                                                   `new TriggerScript();`
+#   ② `DataLoader.cpp:238 sTrigger->Load()`      ✅ **活** —— 启动装载真的会跑
+#   ③ `Trigger::Load()` 的函数体                  ✅ **是真的** —— 真的 `PQuery` + 逐列 `Fetch`
+#                                                   + `TriggerVec.push_back`(与序位 70 `NPC`
+#                                                   那 80 行全注释**正相反**)
+#   ④ `Trigger::GetParam` / `Tele`               ✅ 活 —— 只被 `TriggerScriptAI` 调
+#   ⑤ `TriggerVec`                               ✅ 有数据源(见三.②)
+#   ⑥ `creature_template.script_name` 绑定       ⚠️ **仓库内搜不到** —— 但**无法据此判定
+#                                                   线上是否在用**, 见三.②
+#
+# --------------------------------------------------------------------------------------------------
+# 三、两个"不确定项"的定性与处置(★ 本节是本次勘察最有价值的部分)
+# --------------------------------------------------------------------------------------------------
+#   ① ★ **`_自定义AI_触发器` 表在仓库里没有 DDL**(全仓零命中) —— 但这**不是**"从未启用"的证据!
+#      同族的 `_自定义AI_物体` / `_自定义AI_生物` / `_模板_坐标` **也没有 DDL**,
+#      而它们在 B1 序位 12 被**正常迁移**了 —— `mod_zh_framework_world_scripts.sql` 的注释
+#      写明"**数据由线上 mysqldump 导出导入, 此处仅保证表存在**"。
+#      ⇒ **本族表的正常形态就是"线上手建 + 有数据, 仓库只建表"**。
+#      ⚠️ **判据 15 的结论必须分两种情况**(本次修正):
+#        (a) 表属于**已确认线上有数据的同族**(如本族 3 张) ⇒ "无 DDL" 只是"线上手建"的
+#            正常形态, **不能**推断"从未启用";
+#        (b) 表是**孤立表** 且 **代码装载也被注释**(如序位 70 `_npc` 的 `Story::Load()`) ⇒
+#            "无 DDL" + "装载断" 两条合起来才能推出"未完成设计"。
+#
+#   ② ★ **`TriggerScript` 的 `creature_template.script_name` 绑定搜不到 —— 证据强度已校准为"弱"。**
+#      校准测试(可复用):
+#        * 旧核心 `data/sql` **是上游 AC base**, **不是** fork 的线上快照:
+#          `base/db_world` 共 167 个文件, **零** `_` / `__` 开头的自定义表 dump,
+#          且 fork 自加的列(`pcIDCode`)在其中**零命中**;
+#        * 但该 base **确实携带 `creature_template` 数据**: `npc_innkeeper` 59 行 / `boss_` 473 行;
+#        * 而 `TriggerScript` / `StoryNPC` / `ResetInsNPC` / `FactionBossTrigger` 等
+#          **自定义脚本名在该 base 里全部零命中**。
+#      ⇒ 结论: **作者的自定义生物配置只存在于线上库, 从未 dump 回仓库**
+#        ⇒ "仓库里搜不到绑定" **既不能证明"没用过", 也不能证明"用过"**。
+#      ⇒ 这是"**仓库外的事实**" ⇒ 按技能判据 **该问就问**(本次已问, 用户拍板"不迁移")。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、B8 总纲三条判据的逐条核对
+# --------------------------------------------------------------------------------------------------
+#   判据 1「新核心是否已内置」 ⇒ **命中, 且逐条覆盖 + 更强**(这是本序位定案的**唯一依据**):
+#
+#     旧 Trigger 的触发                                 新核心 SmartAI
+#     ------------------------------------------------------------------------------------------
+#     按生物 **GUID** 配置(`me->GetGUIDLow()`)          `smart_scripts.entryorguid` **负数 = 按 GUID**
+#                                                        (`SmartScriptMgr.cpp:155` 走 entry 分支 /
+#                                                         `:199` 走 `GetCreatureData(abs(guid))` 分支)
+#     `MoveInLineOfSight` + `IsWithinDistInMap(d)`       **`SMART_EVENT_NEAR_PLAYERS`(101)**
+#     (**无冷却 / 无重复间隔 / 无最小人数**)              `min, radius, firstTimer, repeatMin, repeatMax`
+#                                                        另有 `NEAR_PLAYERS_NEGATION`(102, 玩家离开)、
+#                                                        `NEAR_UNIT`(103)/`NEAR_UNIT_NEGATION`(104)、
+#                                                        `OOC_LOS`(10)/`IC_LOS`(26)、
+#                                                        `AREATRIGGER_ONTRIGGER`(46)、
+#                                                        `DISTANCE_CREATURE`(75)/`DISTANCE_GAMEOBJECT`(76)
+#     type 1 传送(`TeleportTo`)                          **`SMART_ACTION_TELEPORT`(62)**
+#     type 2 下马(`Dismount`+`RemoveAurasByType`)        **`SMART_ACTION_DISMOUNT`(206)**
+#     type 3 给光环(`AddAura`)                          **`SMART_ACTION_ADD_AURA`(75)**
+#     提示文案(区域消息 / 屏幕通知)                       `SMART_ACTION_TALK`(1)/`SIMPLE_TALK`(84)/
+#                                                        `PLAYER_TALK`(220) + `creature_text`;
+#                                                        或 framework 已迁的 `gob_ACTION_TALK`
+#                                                        (4 区域文字 / 5 区域弹窗 / 6 两者 / 7 中央刷屏)
+#     联盟/部落分流(`A_`/`H_` 两套值)                    `conditions` 表 **`CONDITION_TEAM`(6)**
+#                                                        (469=联盟 / 67=部落)
+#     ------------------------------------------------------------------------------------------
+#     ★ 加成: SmartAI 有 **Keira3 可视化编辑器** + **`.smartai` 调试命令** + `event_chance` /
+#       `event_phase_mask` / `link` 事件链 / `event_flags`(如 `NOT_REPEATABLE`) ⇒ 表达力**严格更强**。
+#
+#   判据 2「官方/社区模块是否已覆盖」 ⇒ `MIGRATION_FINAL.md` §3 清单里**无直接对应项**
+#     (SmartAI 属**内核机制**而非模块, 归判据 1 更准确)。
+#
+#   判据 3「最后才自建」 ⇒ **不适用**(判据 1 已给出结论), 但仍按项目要求
+#     **把"可表达但不做"逐条写出来**(见五), 免得后人以为"当时没看见"。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、可表达但不做 —— 写明理由(免得后人以为漏了)
+# --------------------------------------------------------------------------------------------------
+#   * 技术上**完全可迁**: `TriggerTemplate`(9 列) / `Trigger::Load`(真查询) /
+#     `GetParam`(线性查找) / `Tele`(坐标查表) / `TriggerScriptAI::MoveInLineOfSight`(三支 switch)
+#     —— 全部能在新核心表达(`CreatureScript` + 每生物一份状态; 坐标走 framework 公开 API
+#     `sCustomScript->GetCoord(uint32, CoordTemplate&)`(`Scripts.h:139`) —— 旧 `Tele()` 用的
+#     `PosMap`(旧 `../CustomEvent/Event.h`, 属 **B5 mod-zh-instance CustomEvent 域**)在新架构里
+#     就是这张共享 `_模板_坐标` 表 ⇒ **跨域接缝本来就已存在**, 不构成障碍)。成本约 200 行。
+#   * **不做**的理由 = ①**判据 1 已逐条覆盖且更强**; ②迁过来会让仓库里出现**第三套**
+#     "表驱动 AI 动作"引擎(SmartAI + framework `_自定义AI_*` + 本模块 `Trigger`),
+#     **降低**可维护性 —— 与本项目"提升可读性/可维护性"的目标**相反**;
+#     ③`_自定义AI_触发器` 与 framework 的 `_自定义AI_生物` **职责重叠**(前者"玩家靠近"、
+#     后者"战斗/血量/死亡", 同一个生物两个引擎抢着驱动 ⇒ 语义冲突面)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、其余旧核心缺陷与坏味道(留证, 不修 —— 因为整体不迁移)
+# --------------------------------------------------------------------------------------------------
+#   1. ★ **无冷却 / 无重复间隔**: `MoveInLineOfSight` 在"移动后重新判定可见性"时会被**反复调用**
+#      (核心链路: `GridNotifiers.cpp:127 CreatureUnitRelocationWorker` → `:138
+#      c->AI()->MoveInLineOfSight_Safe(u)` → `CreatureAI.cpp:169` → `MoveInLineOfSight`),
+#      而旧实现**没有任何频率限制** ⇒ 玩家停在范围内会**反复执行动作**。
+#      目前不炸是因为**各动作自带幂等守卫**(type 2 判 `IsMounted()`、type 3 判 `!HasAura()`,
+#      提示文案在同一个 `if` 内) —— 即"正确性依赖守卫的完备性", 而非依赖节流。
+#      ⚠️ 唯一非幂等的边界: type 1 若传送目标点**仍在触发半径内** ⇒ **无限传送循环**。
+#   2. ★ **`distance` 类型截断**: `TriggerTemplate::distance` 声明为 **`uint32`**,
+#      而 `Load()` 里写 `Temp.distance = fields[2].GetFloat();` ⇒ **float → uint32 截断**
+#      (DB 里 `范围距离` 带小数就丢小数部分)。属"类型与列语义不匹配"。
+#   3. **`GetParam` 查不到时静默保持入参** ⇒ AI 成员保留**上一轮的值**(与序位 70 `NPC` 的
+#      `Story::GetParams` 同族缺陷)。首轮 `type=0, distance=0` ⇒ `IsWithinDistInMap(player, 0)`
+#      恒假 ⇒ 不触发(可接受); 但**表重载后该 guid 消失时, AI 会继续用旧值**。
+#   4. **`GetParam` 在距离判定之前调用** ⇒ 每次视野事件都先做一次 **O(n) 线性扫描** `TriggerVec`,
+#      即使玩家在范围外。`notice` 还会被 `std::string` 拷贝一次。
+#   5. **`MoveInLineOfSight` 覆盖基类且不调 `ScriptedAI::MoveInLineOfSight`** ⇒ 该生物
+#      **永不主动进入战斗/仇恨**。对"触发器 NPC"是**刻意**的, 但代码里**没有一句注释说明**
+#      ⇒ 后人会误以为是漏调基类。
+#   6. **守卫不一致**: type 2 有 `player->IsInWorld()`, type 1 / type 3 **没有**;
+#      且 `player->GetSession()` **未判空**(三支的提示分支都直接用)。
+#   7. **`Tele()` 依赖跨域全局 `PosMap`**: `Trigger.cpp` 直接 `#include "../CustomEvent/Event.h"`
+#      —— 旧核心"领域直调领域"形态(新架构红线 5 禁止)。
+#   8. **`SummonList Summons` 从未使用**(死成员, 与序位 70 `NPC` 同款)。
+#   9. `#pragma execution_character_set("utf-8")`(MSVC 专有) + 文件实际是 **GBK**。
+#  10. **命名与注释有历史包袱**: 字段叫 `A_PosId` / `H_PosId`(Alliance/Horde), 但
+#      `GetParam` 里保留的**注释**写的是 `sEvent->GetTeam(player) == C_TEAM_DEFENSE`
+#      (CustomEvent 的**攻/防**阵营) ⇒ 说明它**原本设计挂在活动阵营体系上**, 后被改成
+#      联盟/部落 ⇒ 留下两套语义的注释与命名。另 `type` 是**裸数字 1/2/3**(无枚举)。
+#  11. `me->GetGUIDLow()` 是旧 API(新核心 `AGENTS.md` 要求改用 `ObjectGuid` 系列)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、数据库侧: **本序位不建表、不迁移、不改 `apps/import_module_sql.sh`**
+# --------------------------------------------------------------------------------------------------
+#   * `_自定义AI_触发器`(旧英文名 `_trigger`) **不由本模块建表** —— 本模块**不读它**。
+#   * `CONVENTIONS.md` §4.5 里的那条登记**保留不动**: 它是"旧→新 中英对照"的参考资料
+#     (由旧源码逐表提取), 不是"本仓已落地表"的清单 ⇒ 不因本序位不迁移而删除。
+#   * 本序位**零源码、零 SQL** ⇒ `ScriptLoader.cpp` 不变, 导入清单不变(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、运营影响 + 复位判据(必须让运营/后来人看见)
+# --------------------------------------------------------------------------------------------------
+#   1. 迁移后**没有** `TriggerScript`。若线上 `_自定义AI_触发器` **确有数据**且生物挂了该脚本,
+#      那些"走近即传送/下马/给光环"的配置**不会自动生效** ⇒ 需按下面的模板**改写成 `smart_scripts`**。
+#   2. ★ **改写模板**(运营可直接照用; 这是本序位给出的**可执行交付**):
+#
+#      -- 例: 生物 GUID = 12345(注意 entryorguid 用**负数**表示按 GUID),
+#      --     玩家进入 10 码就传送到坐标, 并给一条区域消息
+#      INSERT INTO `smart_scripts`
+#        (`entryorguid`,`source_type`,`id`,`link`,`event_type`,`event_phase_mask`,`event_chance`,
+#         `event_flags`,`event_param1`,`event_param2`,`event_param3`,`event_param4`,`event_param5`,
+#         `event_param6`,`action_type`,`action_param1`,`action_param2`,`action_param3`,
+#         `action_param4`,`action_param5`,`action_param6`,`target_type`,`target_param1`,
+#         `target_param2`,`target_param3`,`target_param4`,`target_x`,`target_y`,`target_z`,
+#         `target_o`,`comment`)
+#      VALUES
+#        (-12345, 0, 0, 0, 101, 0, 100, 0,
+#         1, 10, 0, 5000, 5000, 0,           -- NEAR_PLAYERS: min=1 人, radius=10 码, 首触发 0s, 重复 5s
+#         62, 0, 0, 0, 0, 0, 0,              -- TELEPORT
+#         12, 0, 0, 0, 0, 0, 0, 0,           -- target = 触发者玩家
+#         <x>, <y>, <z>, <o>, '自定义触发器改写: 走近传送');
+#
+#      * **下马** ⇒ `action_type = 206`(`SMART_ACTION_DISMOUNT`)
+#      * **给光环** ⇒ `action_type = 75`(`SMART_ACTION_ADD_AURA`), `action_param1 = <光环ID>`
+#      * **联盟/部落分流** ⇒ 写**两行** + 各自挂一条 `conditions`(`CONDITION_TEAM` 6,
+#        `condition_value1` = 469 联盟 / 67 部落), 两行的 `condition_id` 分别指向它
+#      * **提示文案** ⇒ 另加一行 `action_type = 1`(`SMART_ACTION_TALK`) + `creature_text` 配文案;
+#        或走 framework 的 `_自定义AI_物体` 的 `说话` 动作(支持 区域文字/区域弹窗/中央刷屏)
+#      * ⚠️ 改写时**顺手补上旧实现没有的** `repeatMin/repeatMax`(旧核心无冷却)
+#
+#   3. ★ **复位条件**(同时满足两条才重做, 且按**当时的接口**重新设计):
+#      ① 运营明确要求"走近生物即触发"的**表驱动**配置能力(**产品决策**, 不是迁移决策);
+#      ② 且已确认 SmartAI 的 `NEAR_PLAYERS` + `conditions` + `creature_text` **不足以**表达
+#         (须给出**具体**表达不了的点, 不能只说"不习惯")。
+#      ⇒ 那时**优先**给 `mod-zh-framework` 的 `_自定义AI_生物` **加一个"玩家靠近"事件类型**
+#        (同族引擎已在维护中, 加一个 `CreatureEventTypes` 成员 + 一个检测分支即可),
+#        **不要**复活 `_自定义AI_触发器` 那套独立表 + 独立 AI 类。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `python3 apps/verify_module.py modules/mod-zh-misc` 与序位 70
+#     收官时**完全一致**(7 项全通过), 无新增问题。
+#   * 红线核实: `find modules -type f -mmin -N` 非空(自验命令有效);
+#     `find src data/sql -type f -mmin -N` **为空**(未动核心与既有 SQL)。
+#   * `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   72 `Quest`(任务增强)。⚠️ `MIGRATION_FINAL.md` §7.1 注明"**active 列可规避**" ⇒
+#   动手前先核: 旧核心是不是在读 `character_queststatus_rewarded.active` 这一列?
+#   若是, 新核心的规避路径见 §6「附: 可规避的伪核心改动」表末行
+#   (「`character_queststatus_rewarded.active` 列 → `QuestScript` + 模块自管标记表」, 归 misc)。
+#   ✅ **2026-09-21 已兑现**(见本文件末尾的序位 72 节)。上面那段是**当时的勘察指引**, 保留作历史;
+#      实际结论: 该列**新核心本来就有**, 且 **§6.5 不存在** ⇒ 上述"规避路径"是**假命题**, 不需要。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 72 Quest(任务增强) —— 迁移留痕(2026-09-21, 经用户拍板)
+# ==================================================================================================
+# 旧核心: `xiaohuaiazcore/src/server/scripts/Custom/Quest/`
+#         (`QuestMod.h` 40 行 UTF-8 / `QuestMod.cpp` 268 行 **GBK** / `QuestScripts.cpp` 278 行 **GBK**)
+# 新落点:
+#   modules/mod-zh-misc/
+#   ├── src/Quest/QuestMod.h           # 业务层接口(表模板 / 单例 / 只读出口 / 线程模型)
+#   ├── src/Quest/QuestMod.cpp         # 业务层实现(装载 / 传送 / 随机奖励 / 随机任务)
+#   ├── src/Quest/QuestScripts.h       # 内容层: 两个 AI 类 + 两个 CreatureScript 包装
+#   ├── src/Quest/QuestScripts.cpp     # 内容层实现(翡翠四龙 / 净化灰烬使者 20 步演出)
+#   ├── src/Quest/QuestHooks.cpp       # 钩子层: WorldScript + PlayerScript + MainFunc 三键
+#   ├── src/ScriptLoader.cpp           # 挂 AddSC_zh_misc_quest()
+#   └── sql/base/mod_zh_misc_world.sql # 追加 `_任务`(12 列) + `_任务_随机配置`(2 列)
+#
+# --------------------------------------------------------------------------------------------------
+# 一、五个子功能的处置(用户拍板: 迁 ③④⑤⑥; ①② 定案不迁移)
+# --------------------------------------------------------------------------------------------------
+# 旧 `QuestMod` 一共管 5 件事, 按"新核心能不能表达"分成两组:
+#
+#   | # | 子功能 | 旧核心实现方式 | 新落点 | 状态 |
+#   |---|--------|----------------|--------|------|
+#   | ① | 接任务前需求门槛 | **改核心** `Player.cpp:16335 Player::CanAddQuest` 顶部插 `sReq->Check` | —— | ⛔ [不可表达] |
+#   | ② | 任务详情附加描述 | **改核心** `GossipDef.cpp:376` 里 `data << questDetails + GetExtraDes(...)` | —— | ⛔ [不可表达] |
+#   | ③ | 任务传送 | 改核心 `MainFunc.cpp:519` + `:327` | `sMF->RegisterHandler` / `RegisterSender` | ✅ 已落地 |
+#   | ④ | 交任务随机奖励 | 改核心 `QuestHandler.cpp:298`(紧跟 `RewardQuest`) | `PlayerScript::OnPlayerCompleteQuest` | ✅ 已落地 |
+#   | ⑤ | 随机任务(单抽) | 改核心 `MainFunc.cpp:560` | `sMF->RegisterHandler(MF_RANDOM_QUEST)` | ✅ 已落地 |
+#   | ⑥ | 随机任务(连抽 5) | 旧 `AddAllRandomQuest()` 内部循环 | 同 ⑤ 的 handler 内 | ✅ 已落地 |
+#
+#   ★ ① ② 为什么"不可表达"(逐条留证 —— 这是**否决理由**, 不是"没空做"):
+#     * `Player::CanAddQuest`(新核心 `PlayerQuest.cpp:266`)**函数体内一处 `sScriptMgr->` 都没有**;
+#       `Player::CanTakeQuest`(`:250`)同理。`Player::AddQuestAndCheckCompletion`(`:426-463`)里
+#       唯一相关的 `sScriptMgr->OnQuestAccept(...)` 的**返回值被丢弃** ⇒ **无法拒绝接任务**。
+#     * `PlayerMenu::SendQuestGiverQuestDetails`(`GossipDef.cpp:388`)同理 —— 附近只有
+#       `OnPlayerShouldBeRewardedWithMoneyInsteadOfExp` / `OnPlayerQuestComputeXP` 两个**无关**钩子。
+#     * ⇒ 新核心的 quest 钩子面里**没有任何一个**能改写"任务详情文本"或"拒绝接任务"。
+#       `PlayerScript::OnPlayerBeforeQuestComplete` 方向**反了**(那是"交"不是"接")。
+#       硬做只能改 `src/` = 违反红线 1。
+#     * **运营替代方案**(可执行): ①"接任务需要满足 X"用**条件表**表达 ——
+#       `conditions`(`CONDITION_SOURCE_TYPE_QUEST_ACCEPT` = 19)+ `quest_template` 的
+#       `RequiredRaces` / `RequiredClasses` / `RequiredSkill` / 前置任务链;
+#       ②"任务详情附加描述"直接写进 `quest_template` 的 `Details` 列(静态文案)。
+#       若确实需要"表驱动 + 动态描述", 按下面的**复位判据**重开。
+#
+#   ★ 复位判据(同时满足两条才重做, 且按**当时的接口**重新设计):
+#     ① 运营明确要求"配表控制接任务门槛 / 动态拼任务详情"(**产品决策**, 不是迁移决策);
+#     ② 且已确认 `conditions` + `quest_template` 的静态列**不足以**表达(须给出**具体**表达不了的点)。
+#     ⇒ 那时**优先**给 `mod-zh-framework` 加一个中立接缝(而不是改核心)。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、可达性核实 —— 判据 11 的**第六次正面印证**
+# --------------------------------------------------------------------------------------------------
+#   * `ScriptLoader.cpp:109` 声明 + `:848` 调用 `AddSC_Quest_Scripts()` ✅
+#   * 函数体(旧 `QuestScripts.cpp:274-278`)是 `new NPC_Quest(); new npc_remulus();`
+#     —— **真注册**(不是空壳; 对照序位 68 GateWay 的"函数体只有一行注释")。
+#   * `DataLoader.cpp:218 sQuestMod->Load()` ✅ **真装载**。
+#   * 旧 `DataLoader.cpp:281-283`(`DataLoaderWorldScript::OnAfterConfigLoad` → `LoadAll()`)
+#     ⇒ 旧核心**本来就**支持手工 `.reload config` 重载本表(不是新加的)。
+#   * ⚠️ `FunctionCollection.cpp:140/163/590` 三处 `sQuestMod->…` **全在注释里**(`//` 开头)
+#     ⇒ **不构成**侵入面(别把它们算进去)。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、六个侵入面 → 新落点(逐条)
+# --------------------------------------------------------------------------------------------------
+#   | 旧出处 | 新落点 | 状态 |
+#   |---|---|---|
+#   | `DataLoader.cpp:218 sQuestMod->Load()` | `WorldScript::OnLoadCustomDatabaseTable` | 已迁移 |
+#   | `DataLoader.cpp:281-283 LoadAll()` | `WorldScript::OnAfterConfigLoad`(仅 `reload`) | 已迁移 |
+#   | `QuestHandler.cpp:298 RandomReward` | `PlayerScript::OnPlayerCompleteQuest` | 已迁移(★ 触发面变宽) |
+#   | `MainFunc.cpp:519-521 case MF_QUEST_TELE` | `sMF->RegisterHandler(MF_QUEST_TELE)` | 已迁移 |
+#   | `MainFunc.cpp:327-330 case SENDER_QUEST_TELE` | `sMF->RegisterSender(7000)` | 已迁移 |
+#   | `MainFunc.cpp:560-563 case MF_RANDOM_QUEST` | `sMF->RegisterHandler(MF_RANDOM_QUEST)` | 已迁移 |
+#   | `Player.cpp:16335 Player::CanAddQuest` 门槛 | —— 无等价钩子 —— | ⛔ 不迁移(①) |
+#   | `GossipDef.cpp:376 SendQuestGiverQuestDetails` | —— 无等价钩子 —— | ⛔ 不迁移(②) |
+#
+#   ★ `OnPlayerCompleteQuest` 的触发面**比旧核心宽**(**有意接受**):
+#     旧调用点在 `HandleQuestgiverChooseRewardOpcode` 里(只有"客户端点交任务"一条路);
+#     新钩子挂在 `Player::RewardQuest` 的**最后一条语句**(核心 `PlayerQuest.cpp:903`)
+#     ⇒ 自动完成的任务(`IsAutoComplete()`)、GM 的 `.quest complete` 也会触发。
+#     语义上"交任务时发随机奖励"本就该覆盖这些路径, 且**不会漏发** ⇒ 判定为改进。
+#     ⚠️ 附带效应: `AddRandomQuest()` 内调 `AddQuestAndCheckCompletion()`, 若抽到的随机任务
+#        本身是自动完成的, 会在同一调用栈里再触发一次 `RandomReward` —— 与旧核心同款
+#        (旧核心同样会进 `RewardQuest`), **不会死循环**(第二次只掷骰发奖, 不再抽任务)。
+#
+#   ★ 两个 `MF_*` 键在本序位之前是**死的**: `MainFunc.h:44` 的 `MF_QUEST_TELE` 与 `:56` 的
+#     `MF_RANDOM_QUEST` 枚举值**已存在**、旧核心也有 case, 但**全仓零 handler 注册**
+#     ⇒ 判据 12 第四种形态("消费者在, 订阅方不在")。本序位是**首次**注册它们。
+#   ★ `sender 7000`: 旧 `FunctionCollection.h:5 #define SENDER_QUEST_TELE 7000`, **值不可改**。
+#     全仓 sender 键占用 1 / 4001 / 7777 / 7991-7992 / 8000-8001 / 8888 / 9001 / 9008-9009 /
+#     9980-9982 / 9991 / 106000+ ⇒ **7000 空闲, 无撞键**。
+#   ⚠️ 已注册的 sender 在 framework 里是**清菜单之前**分发的(`MainFunc.cpp:426-430`)
+#     ⇒ 处理器**必须自己补**一次 `sMF->ClearMenu(pl)`(与序位 39/40/41/42 同款)。
+#   ⚠️ `MF_QUEST_TELE` 的 handler **不**补 `ClearMenu`: framework 在分发到 handler 之前已经做过
+#     `ClearMenu` + `AddGossip(curMenu)`(`MainFunc.cpp:432` / `:477`), 而 `AddTeleGossip` 自己会
+#     下发 `SendGossipMenu` ⇒ 再补一次会把刚建的子菜单清掉。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、迁移映射里的**陷阱**(会静默改变行为)
+# --------------------------------------------------------------------------------------------------
+#   ★★ `MotionMaster::MovePoint` 第 5 参换了语义!
+#      旧 `MotionMaster.h:174`  `MovePoint(uint32 id, float x, float y, float z, bool generatePath = true, ...)`
+#      新 `MotionMaster.h:242`  `MovePoint(uint32 id, float x, float y, float z, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, ...)`
+#      旧代码写的是 `MovePoint(0, x, y, z, false)`(= `generatePath = false`)。
+#      `enum ForcedMovement { FORCED_MOVEMENT_NONE = 0, ... }` 是**非 scoped 枚举**
+#      ⇒ 照抄 `false` **能编译通过**, 但被解释成 `FORCED_MOVEMENT_NONE`, 而 `generatePath`
+#      落回默认 `true` = **静默语义漂移**。
+#      正确写法: `MovePoint(0, x, y, z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, /*generatePath=*/false)`。
+#   * `enum class DeathState`(`Unit.h:202`)**改名 + scoped**: 旧 `JUST_DIED` → 新 `DeathState::JustDied`。
+#   * `_events.ScheduleEvent(id, 2000)` → `ScheduleEvent(id, 2000ms)`: 新第二参是 `Milliseconds`,
+#     从整数的转换构造是 **explicit** ⇒ 旧"传裸整数毫秒"不再隐式成立(与序位 42/47 同款)。
+#   * 旧 `MonsterSay` / `MonsterYell` 在新核心已改名 `Unit::Say` / `Unit::Yell`
+#     (`Unit.h:1944-1945`), 第三参 `NULL` 可省(默认 `target = nullptr`)。
+#   * 旧 `sWorld->SendGlobalText(t, NULL)` **不存在** ⇒ `ChatHandler(nullptr).SendWorldText(t)`。
+#     ⚠️⚠️ 必须走**模板重载**(`Chat.h:100` 的 `SendWorldText(char const* fmt, Args&&...)`,
+#     内部 `DoForAllValidSessions` 遍历所有会话)。**不能**落到 `Chat.h:88` 的
+#     `SendWorldText(std::string_view)` —— 那个只对 `m_session` 发, 而这里 `m_session == nullptr`
+#     ⇒ **空指针解引用**。传 `char const*` 时模板是精确匹配, 会正确选中; 本模块用一个
+#     `SendGlobalText(char const*)` 小包装把它固定下来(形参类型本身就是防线)。
+#   * 旧 `player->ADD_GOSSIP_ITEM` / `SEND_GOSSIP_MENU` / `CLOSE_GOSSIP_MENU` 三个宏**已被上游删除**
+#     ⇒ `AddGossipItemFor` / `SendGossipMenuFor` / `CloseGossipMenuFor`(`ScriptedGossip.h`)。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、已修复的旧核心缺陷(业务层 a-f / 内容层 a-e)
+# --------------------------------------------------------------------------------------------------
+#   【业务层 QuestMod.cpp】
+#   (a) 两个容器是**文件级全局变量**且**完全无锁**(旧 `QuestMod.cpp:10-11`)。
+#       三个入口跨线程: `Load()` 世界线程 / `RandomReward()` 地图线程 / MainFunc 处理器会话线程
+#       ⇒ 真实数据竞争。改为类内成员 + `std::mutex`, 约定"**锁内只读写容器, 锁外一切核心调用/发奖/发包**"。
+#   (b) `QuestRandomMap.empty()` 时只 `sLog->outString` **写日志**就 return false
+#       ⇒ 玩家点"随机任务"毫无反馈。改为同时给玩家一条提示。
+#   (c) 加权抽取的比较器返回类型写错: `[](const std::pair<int,float>&x, ...) -> int { return x.second < y.second; }`
+#       —— `int` 返回值把 `bool` 截断成 0/1, **恰好**仍满足 `std::sort` 的严格弱序(运气好),
+#       但属"能跑但错"的写法。改为 `-> bool`。
+#   (d) `uint32 count = 1;` 一个变量兼三种语义(初值 1 / 未领计数 / 已领计数), 后续
+#       `if (count > MAX)` 与提示里的 `count` 全靠读者脑补。拆成 `inProgressCount` + `ordinal`。
+#   (e) `QuestModMap.insert(...)` 对**重复 `任务ID`** 静默保留先出现的行 ⇒ 运维修正一行配置后
+#       新值被静默忽略。改为 `loadedMod[questId] = temp`(后行覆盖), 并给两张表**补主键**
+#       (见 (7) 数据库侧)。
+#   (f) `if (player->CanAddQuest(quest, true)) player->AddQuestAndCheckCompletion(quest, NULL);`
+#       **不看返回值**, 无论成败都往下发"领取成功"的提示并 `return true` ⇒ 任务日志已满时
+#       玩家收到假提示, 且 `AddAllRandomQuest()` 会白转 5 圈。改为失败即 `return false`。
+#
+#   【内容层 QuestScripts.cpp】
+#   (a) 文件级全局 `bool PureSwordStartFlag`(旧 `:88`)**无锁 + 跨玩家/跨副本串台** ——
+#       任一玩家点击会让**所有** remulus 实例同时开演。改为 AI 实例成员 `_startRequested`
+#       (AI 与生物同生命周期, 天然隔离, 同线程 ⇒ 不需要锁)。
+#   (b) 演出**跑起来之后**可被重复触发: 旧占用判据只有那个瞬时标志位(下一个 AI tick 就清零)
+#       ⇒ 演出中再点一次会在 `_events` 里多排一个 `EVENT_CALL_Y`, 于是**第二只伊兰尼库斯 +
+#       第二组四骑士**一起刷出来, 台词互相打架。新增 `IsBusy()`(`_startRequested || !_events.Empty()`)。
+#   (c) `OnGossipHello` **不清菜单**: 核心 `NPCHandler.cpp:189` 是
+#       `if (!sScriptMgr->OnGossipHello(...))`, 脚本返回 `true` 时核心**不会**调
+#       `PrepareGossipMenu`(那里才有 `ClearMenus()`) ⇒ 反复开关对话会**累积**"让我们开始"条目。
+#       两处 `OnGossipHello` 首行补 `ClearGossipMenuFor(player)`。
+#   (d) `if (y = me->FindNearestCreature(...))` 赋值当条件(**11 处**)⇒ 改 `if (Creature* y = ...)`。
+#   (e) 裸指针成员 `Creature *k, *n, *s, *r, *y;`(旧 `:114`)**跨 tick 持有**生物指针,
+#       违反 `AGENTS.md`("don't store a raw Creature* past the current tick")。
+#       旧代码其实每次用前都重新 `FindNearestCreature` 覆盖(成员纯属冗余) ⇒ **删掉 5 个成员**。
+#
+#   ⚠️ 两个 AI 的"空 `UpdateAI`"**必须保留**(不是漏迁):
+#      `ScriptedAI::UpdateAI` 基类是 `UpdateVictim()` + `DoMeleeAttackIfReady()`,
+#      旧核心把它整个覆写成空(翡翠四龙)或"只跑 EventMap"(雷姆洛斯)
+#      ⇒ 这两个 NPC **不会还手**。删掉覆写 = 生物退回核心默认 AI = **开始近战** = 行为漂移。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、内容层的两个脚本(用户拍板"随序位 72 一起落地")
+# --------------------------------------------------------------------------------------------------
+#   * `NPC_Quest`(翡翠四龙): `OnQuestAccept` + `OnQuestReward` 是**同一份 switch**
+#     (`case 100001:` → `player->SetPhaseMask(1, true); player->RemoveAura(35838);`),
+#     返回值**故意相反**(accept 返 `false` / reward 返 `true`) —— 逐字保留重复, 不做"提公共函数"的
+#     重构(两份 switch 只有 4 行, 提函数反而增加跳转; 且返回值不同, 合并容易写错)。
+#     旧核心那条**空的** `case`(旧 `:29` 直接跟一个 `break;`)是写残的死代码(没有标签), 不迁移。
+#   * `npc_remulus`(净化灰烬使者): 20 步 `EventMap` 演出, **总时长约 61 秒**, 时间轴见
+#     `QuestScripts.h` 的类注释。逐字保留的可疑点(不修, 只登记):
+#       1. `EVENT_CLEAN_SWORD` 两次 `SummonCreature(960019, ...)` 坐标**完全相同**;
+#       2. 每步台词都重新 `FindNearestCreature(960016, 200.0f)` ⇒ 目标被拉走/击杀时该步**静默跳过**;
+#       3. `EVENT_KILL_4_DK` 只对 960021 额外施放 `74768` / `67043`, 另三个只 `setDeathState`;
+#       4. 光环 `63771` 在 `EVENT_Y_SAY1` 施加、`EVENT_DONE` 摘除;
+#       5. `EVENT_DONE` 之后 `_events` 变空 ⇒ **可以**再次触发整套演出(与旧核心一致)。
+#   * 两个枚举死值已删除: `EVENT_HOLD_SWORD = 7`、`EVENT_R_SAY3 = 16`(旧核心声明后**从未被引用**)。
+#     其余枚举值**逐字保留**(便于与线上排查脚本/日志对号入座)。
+#   * `EVENT_CLEAN_SOWRD` → `EVENT_CLEAN_SWORD`(旧核心拼写笔误, 纯改名)。
+#   * 生物/法术 ID 已命名化(`NPC_ERANIKUS` / `NPC_TRIGGER_CLEANSE` / `NPC_DK_*` /
+#     `SPELL_REMULUS_AURA` / `SPELL_CLEANSE_HIT` / `SPELL_DK_EXTRA_1/2` / `REMULUS_SEARCH_RANGE`),
+#     消除 20 个 case 里散落的裸数字。
+#   ★★ **不要用 `RegisterCreatureAI(类名)` 注册这两个脚本**:
+#      `CreatureScript.h:71` `#define RegisterCreatureAI(ai_name) new GenericCreatureScript<ai_name>(#ai_name)`
+#      —— 它把**类名字符串化**当脚本名, 而 AI 类名(`NPC_QuestAI`)与线上脚本名(`NPC_Quest`)
+#      **差一个后缀** ⇒ `creature_template.ScriptName` 绑定会**静默失效**(生物拿默认 AI, 钩子
+#      一个都不触发, **编译期无任何提示**)。本模块一律用**显式** `CreatureScript("脚本名")`
+#      + `GetAI()` 覆写(与 `mod-zh-instance/.../GurubashiChestHooks.cpp:211` 同款)。
+#   ⚠️ `CreatureScript` / `GameObjectScript` 的构造函数是**单参数**(`CreatureScript.h:27`),
+#      **没有** `enabledHooks` ⇒ 这两个类不列钩子集合(它们不走 `CALL_ENABLED_HOOKS`,
+#      因此 `verify_module.py` 第 [4] 项也不检查它们)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、数据库侧
+# --------------------------------------------------------------------------------------------------
+#   * 两张表沿用**线上中文表名 + 中文列名**, **零迁移**、不改名、不 DROP:
+#       `_任务`(12 列) / `_任务_随机配置`(2 列)
+#     (英文表 `_quest_mod` / `_quest_random` 不迁移 —— 线上跑在中文分支下, 与序位 37/60/61/67/69
+#      同一判据; 中英对照登记 = `mod-zh-base/CONVENTIONS.md` §4.5 的 `_任务` / `_任务_随机配置`
+#      两行, **保留不动**)。
+#   * `QuestMod.cpp` 的 `SELECT` **刻意省略** `接受任务需求模板ID` / `是否消耗需求` 两列(无消费者)
+#     ⇒ 剩余 10 列是建表列序的**有序子序列**, `verify_module.py` 第 [6] 项**明确允许**。
+#   * ★★ **补了两个主键**(旧核心这两张表线上没有主键, 旧核心自己也没建 DDL):
+#       自然键都是 `任务ID`(一个任务一份配置), 而旧核心用 `unordered_map::insert`
+#       (重复键**静默保留先出现的行**) ⇒ 补主键后重复行在导入阶段就报错, 与
+#       `loadedMod[questId] = temp` 的"后行覆盖"语义一致。
+#       ⚠️ 与序位 60/61/67/69 的"**刻意不设主键**"**不矛盾**: 那几张表本来就没有自然键
+#       (`__全服提示` 允许同键多行、`__抢答` 一行一题), 这里 `任务ID` 是**真**自然键。
+#   * `apps/import_module_sql.sh` **无需改动** —— `mod_zh_misc_world.sql` 已在清单里(序位 67 建模块时补),
+#     本序位只是往同一个文件**追加建表**, 两边仍是 **25 == 25**。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、运营待确认项(证据强度**弱** —— 该问就问)
+# --------------------------------------------------------------------------------------------------
+#   * 两个内容脚本的绑定值 `creature_template.ScriptName`:
+#       `"NPC_Quest"` / `"npc_remulus"`
+#     在本仓 SQL 里**零命中**(旧核心 `data/sql` 是上游 AC base 快照, **不带** `creature_template`
+#     数据; 全仓 `data/sql` + `xiaohuaiazcore/data` 搜自定义脚本名也全零命中)。
+#     ⇒ 按"`script_name` 绑定'搜不到'的**证据强度校准三步**"(见技能): ① 旧核心 `data/sql` 是 base
+#     快照 ✓; ② 该 base 不带 `creature_template` 数据 ✓; ③ 自定义脚本名全零命中 ✓
+#     ⇒ 三步全成立 ⇒ **证据强度弱** ⇒ **该问就问**, 不据此判定"未启用"。
+#   * 需运营确认: 线上 `creature_template` 里是否有生物把 `ScriptName` 设成上面两个值?
+#     若**有** ⇒ 本序位落地后立即可用(无需额外动作);
+#     若**没有** ⇒ 说明这两个脚本在线上**从未挂载**(旧核心同样不生效) ⇒ 不是迁移问题, 是历史遗留。
+#     若线上用的是**别的名字** ⇒ 改的应是 `creature_template.ScriptName`(**数据**), 不是这里的脚本名。
+#   * 两张表的内容(哪些任务给传送点 / 给随机奖励 / 随机任务池权重)是**运维手工配置**;
+#     `CREATE TABLE IF NOT EXISTS` 对线上是空操作 ⇒ **不会覆盖线上数据**, 也**不会**替运营补数据。
+#   * `_任务.任务传送坐标ID` 指向 framework 的 `_模板_坐标` —— 运营要在**那里**先配好坐标行。
+#   * `_任务.随机奖励模板IDn` 指向 framework 的 `_模板_奖励` —— 同理, 先配好奖励行。
+#     (`Reward.h:72` 对 `rewId == 0` 直接 return ⇒ 未配的行天然安全。)
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-misc` **7 项全通过**
+#     (源文件 13 个; include 87 条缺失 0; ScriptLoader 声明 3 / 定义 3 / 调用 3 差集 0;
+#      钩子面 6 个显式类 0 缺失; 声明↔定义 0 缺口; SQL 4 张表 0 问题; 自定义类型 20 个 0 缺失)。
+#   * 红线核实: `find modules -type f -mmin -N` 非空(自验命令有效);
+#     `find src data/sql -type f -mmin -N` **为空**(未动核心与既有 SQL)。
+#   * `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   75 `FakePlayers`(列表假人)。
+#   ✅ 上一轮的勘察指引(针对序位 74)已于 2026-09-21 兑现 —— 原文只写了"74 `Boss`(3 个自定义
+#      Boss)"一句、无额外注意事项; 本轮核实为 **3 个文件 / 5 个脚本**, 定案**不迁移**(见上面
+#      的序位 74 节"可恢复说明书")。
+#   ✅ 再上一轮(序位 73)的指引原文**保留作历史**:
+#      「73 `CharNameMod`(改名)。⚠️ `MIGRATION_FINAL.md` §7.1 注明"**先解 PvP 环**", 且它消费
+#        B7 序位 61 `Faction` 的 `__自定义阵营.名字后缀` 列 —— 而该列在 B7 序位 61 已登记为
+#        "**照读不生效**" ⇒ 动手前先核: `CharNameMod` 到底靠什么改名? 若是"名字前缀/后缀显示"
+#        那一套, 与 Faction 同判据(**不可表达**); 若只是"改角色名", 新核心有
+#        `Player::SetAtLoginFlag(AT_LOGIN_RENAME)` 可表达。」
+#      ⇒ **核实结果 = 前者**(名字前缀/后缀显示) ⇒ 定案**不迁移**, 见下面的序位 73 节。
+#
+# --------------------------------------------------------------------------------------------------
+# 十一、迁移期编译修复(2026-09-21 晚 —— 用户 MSVC 实测报错后补修, 属**迁移引入**, 不是旧核心缺陷)
+# --------------------------------------------------------------------------------------------------
+#   用户贴出 25 条 MSVC 报错(C2504 / C3668 ×6 / C2614 ×2 / C2039 ×6 / C2737 ×3, 两组重复 = 两个 TU)。
+#   **只有两个根因**, 全部落在序位 72 的两个文件上:
+#
+#   [1] `QuestScripts.h` 的 `CreatureScript` 未定义基类(C2504 + C3668×6 + C2614×2, 一组 9 条 ×2 TU)
+#       根因: **新核心把 `CreatureScript` 从 `Creature.h` 搬到了
+#             `src/server/game/Scripting/ScriptDefines/CreatureScript.h`**, 而本头只 include 了
+#             `EventMap.h` / `ScriptedCreature.h` / `Define.h`; `ScriptedCreature.h:21-26` 只带
+#             `Creature.h`/`CreatureAI.h`/`EventMap.h`/`InstanceScript.h`/`TaskScheduler.h`,
+#             **不带** `CreatureScript`。旧核心 `CreatureScript` 就在 `Creature.h` 里 ⇒ 照抄旧代码
+#             不会写这行。`QuestScripts.cpp` / `QuestHooks.cpp` 里的 `#include "ScriptMgr.h"`
+#             都在**本头之后** ⇒ 救不了。
+#       修复: 本头自带 `#include "ScriptMgr.h"`(→ `AllScriptsObjects.h:40` → `ScriptDefines/CreatureScript.h`)。
+#       影响: 零行为变化, 纯编译期。⚠️ 判据 = "**凡在 .h 里 `: public XxxScript`, 头就必须自带
+#             `ScriptMgr.h`**"(`CreatureAI`/`ScriptedAI` 则 `ScriptedCreature.h` 就够)。
+#             全仓扫描: 只有本文件命中(`grep -rnE 'public\s+[A-Za-z_]*(Script|ScriptObject)\b' --include=*.h modules/`)。
+#
+#   [2] `QuestMod.cpp:208-230` 的 `Field::GetUInt32()` / `GetFloat()` 已不存在(C2039 ×6 + C2737 ×3)
+#       根因: 新核心 `Field`(`src/server/database/Database/Field.h`)**只剩模板 `Get<T>()`**,
+#             旧取值器(`GetUInt32`/`GetInt32`/`GetUInt8`/`GetFloat`/`GetBool`/`GetString`/`GetCString`)
+#             **全部删除**。旧核心这些都在 ⇒ 照抄必炸。(C2737 是 `uint32 const x = <报错表达式>;`
+#             的连带反应, 修好 C2039 自动消失。)
+#       修复: 逐列改写 —— `fields[0].Get<uint32>()` ×4 / `fields[2+i].Get<uint32>()` /
+#             `fields[6+i].Get<uint32>()` / `fields[1].Get<float>()`(第 2 张表的 `接到几率` 建的是
+#             `FLOAT` ⇒ `Get<float>()` 与列型对齐)。
+#       影响: 零行为变化。`Get<T>()` 走 `GetData<T>()`, 列型必须与取法对齐(列型本身已按旧核心
+#             `GetXxx()` 的取法建过表, 见第七节)。
+#       全仓扫描: `grep -rnE '\.Get(UInt32|Int32|UInt64|Int64|UInt16|Int16|UInt8|Int8|Float|Double|Bool|String|CString)\(' --include=*.cpp --include=*.h modules/`
+#             ⇒ 除本文件外**全是注释里的旧写法**, 无第三处。
+#
+#   ⚠️ 这两条**免编译自检抓不到**(`verify_module.py` 只校验 include 能否解析, 不校验符号是否可见),
+#      已把指纹 + 判据补进技能 `references/cpp-compile-traps.md`(§一.2b 与 §四)。
+#   ⚠️ 本机**仍无法真编译验证**(`deps/boost` 是 FetchContent 空壳, 第一个核心头就 fatal error)
+#      ⇒ 仍属"未编译验证"欠账, 由用户手工编译确认。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 73 CharNameMod(名字前缀/后缀) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、它到底是什么(先纠正 §7.1 的标签)
+# --------------------------------------------------------------------------------------------------
+#   `MIGRATION_FINAL.md` §7.1 把序位 73 标成"**改名**", 读旧实现后确认**不精确**:
+#   它是"**给角色名挂前缀/后缀并让客户端显示出来**", 不是改角色名。旧核心 5 个侵入面:
+#
+#   | 旧核心 | 行 | 作用 |
+#   |---|---|---|
+#   | `CharNameMod::UpdatePrefix(player, text)` | `CharNameMod.cpp:11-28` | 写 `player->namePrefix` → 广播名字 → 落库 `characters.namePrefix` |
+#   | `CharNameMod::UpdateSuffix(player, text)` | `:30-47` | 同上, 后缀 |
+#   | `CharNameMod::GetPureName(name)`         | `:49-63` | 把名字里挂的前/后缀**剥掉**(纯函数) |
+#   | `CharNameModPlayerScript::OnLogin`       | `:65-95` | 登录时从 `characters` 读两列 → 挂上 → 广播 |
+#   | GM `.set prefix` / `.set suffix`         | `CustomCommand.cpp:163/164` + `:1331/:1360` | 只做上面两件事 + 发一句提示 |
+#
+#   `UpdatePrefix`/`UpdateSuffix` 的实际效果 = `sWorld->UpdateNamePrefixSuffix(player, prefix, suffix)`
+#   (`World.cpp:3573-3602`), 它做两件事:
+#     (i) **伪造 `SMSG_NAME_QUERY_RESPONSE` 并广播给全部 session** ⇒ 客户端渲染出来的角色名
+#         (姓名板 / 鼠标提示 / 聊天头)变成 `前缀 + 名字 + 后缀`;
+#     (ii) 对**同区域**的玩家再发一条 addon 下行包 `GC_S_NAME_UPDATE`(空载荷) ⇒ 客户端 UI 刷新。
+#   ⚠️ 所以它是"**服务端主动伪造名字查询回包**"这套黑魔法, 不是"改个字段客户端自己会显示"。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、为什么**不可表达**(零核心改动下没有任何替代路径)
+# --------------------------------------------------------------------------------------------------
+#   逐条核对新核心(`src/` + `modules/` 全仓):
+#
+#   | 旧核心依赖 | 旧位置 | 新核心 |
+#   |---|---|---|
+#   | `Player::namePrefix` / `nameSuffix` 两个字段 | 旧 `Player.h:1459-1460` | **零命中**(全仓) |
+#   | `World::UpdateNamePrefixSuffix()` | 旧 `World.cpp:3573` | **零命中** |
+#   | `CHAR_UPD_NAME_PREFIX` / `CHAR_UPD_NAME_SUFFIX` | 旧 `CharacterDatabase.cpp:593-594` | **零命中** |
+#   | `characters.namePrefix` / `nameSuffix` 两列 | 线上库(见 §五) | `data/sql/base/db_characters/characters.sql` **无这两列** |
+#   | `SMSG_NAME_QUERY_RESPONSE` 的发送时机 | 旧 `World.cpp:3582-3601` | `CMSG_NAME_QUERY` 的处理链上**没有任何脚本钩子** |
+#   | 自注册 opcode handler | —— | 全仓**没有** `SetOpcodeHandler` 之类的注册口 |
+#
+#   ⇒ 三条候选替代路径全部堵死:
+#     (a) **伪造名字查询回包** —— 要拦 `CMSG_NAME_QUERY`, 而 `src/server/game/Scripting/ScriptDefines/`
+#         里搜 `NameQuery` **零命中**; 新核心也没有"模块注册 opcode"的口子 ⇒ 连钩子都没有。
+#     (b) **改客户端渲染的名字** —— 唯一入口就是 (a) 的那个包; 没有别的。
+#     (c) **退化成"只装饰模块自己拼的文本"** —— 见 §三, 那是**发明机制**且**会引入新缺陷**。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、★ 顺带证伪一处**假命题**: `mod-zh-base` 的 `RegisterNameDecorator` 不是替代方案
+# --------------------------------------------------------------------------------------------------
+#   `mod-zh-base/features.txt` 的"已知差异 ④"原文写着:
+#     「新架构改为 `RegisterNameDecorator` 回调, 由 chars 域注册(B4 序位 32 Skill 的
+#       `ST_SEP_PREFIX_SUFFIX` 相关逻辑) ⇒ 未注册时前后缀为空。」
+#   核实结论: **两处都错**(已在那边就地更正, 保留原文 + `⚠️ 更正(2026-09-21)` 块):
+#     ① "由 chars 域注册" —— **从未发生**: `RegisterNameDecorator` 在**全 `modules/` 零调用点**
+#        (`CommonFunc.cpp:851` 定义 / `:451-453` 消费, 无注册方); `ST_SEP_PREFIX_SUFFIX` 在
+#        `modules/` 只有两处**文本提及**(base features.txt + `Switch/Switch.h:45` 的枚举值),
+#        **零代码消费者**; chars 序位 32 `Skill` 里根本没有它。
+#     ② "它是替代方案" —— **不成立**: 该回调**只**作用于 `CommonFunc::GetNameLink()`
+#        (`CommonFunc.cpp:446-461`)拼出的 `"|Hplayer:" + name + "|h[" + name + "]|h"`,
+#        **改不了客户端渲染的角色名**; 而且注册它会把 `|Hplayer:` 的**载荷**也污染成带前后缀的
+#        名字 —— 客户端点这个链接去私聊时发的就是装饰后的名字, 而新核心的
+#        `ChatHandler::HandleMessagechatOpcode` **没有钩子**可做旧核心
+#        `sCharNameMod->GetPureName(to)`(旧 `ChatHandler.cpp:286`)那一步剥离
+#        ⇒ **会引入"名字链接点不动"的新缺陷**。
+#   ⇒ 结论: 该接缝**保持零注册方是正确的**。这也再次印证"**文档也要被核对**" ——
+#     判据写在文档里、代码里却没有, 后人会照着它做错决定。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、[可表达但不做] 与 [不可表达] 分开写
+# --------------------------------------------------------------------------------------------------
+#   **[不可表达]**(5 项):
+#     ① `UpdatePrefix` / ② `UpdateSuffix` —— 字段 + 方法 + 两列 + 伪造包, 四缺四。
+#     ③ `CharNameModPlayerScript::OnLogin` 的装载与挂载 —— 依赖 ①② 与那两列。
+#     ④ GM `.set prefix` / `.set suffix` —— 命令体除了调 ①② 与发提示之外**什么都不做**。
+#     ⑤ addon 下行包 `GC_S_NAME_UPDATE` —— 唯一发送方就是 `UpdateNamePrefixSuffix`
+#        ⇒ 见 `mod-zh-framework/features.txt` 待办 ⑥, **本序位一并关闭**(没有发送方就没有要补发的包)。
+#
+#   **[可表达但不做]**(1 项, 给理由):
+#     `GetPureName(name)` —— 纯字符串处理, 照抄即可编译。**不做**的理由:
+#       · 它的作用是"剥掉名字里挂的前/后缀"; 而前后缀**永远不会被挂上**(①② 不可表达)
+#         ⇒ **它恒等于入参** ⇒ 迁过来就是一段"永远不改变输入的代码"。
+#       · 它的 3 个消费点: 旧 `ChatHandler.cpp:286`(私聊收件人)与 `GroupHandler.cpp:69`
+#         (组队成员名)**都在核心文件里**(零核心改动 ⇒ 改不了, 也不需要改 —— 名字本来就没被装饰);
+#         第 3 个在旧 `Armory.cpp:394/417/440`, 而 Armory 那个序位已**定案不迁移**。
+#       · ⇒ **等价结论: 不剥离 = 旧行为**。这不是"损失", 是"少一段无用的代码"。
+#         (顺带把 `mod-zh-economy/features.txt` 里"Armory 多一条未就位的前置"那条**收口**:
+#          该前置不是"未就位", 而是"不需要"。)
+#
+# --------------------------------------------------------------------------------------------------
+# 五、数据侧: 两列**只存在于线上库**, 且本序位不需要任何 SQL
+# --------------------------------------------------------------------------------------------------
+#   `characters.namePrefix` / `nameSuffix` 两列:
+#     · 旧核心仓库的 `data/sql`(含 `base/db_characters/characters.sql`)**搜 `namePrefix` 零命中**
+#       ⇒ 这两列是**运维手工 `ALTER TABLE` 加的**, 从未 dump 回仓库;
+#     · 新核心的 `characters.sql` 也没有它们;
+#     · 本序位**不建表、不写迁移块、不改名、不删列** —— 列位保留, 线上数据原样留着
+#       (若将来真要做, 那是"改核心"的活, 不属于本次迁移)。
+#   `__自定义阵营.名字后缀` / `__自定义等级.玩家名字前缀` 两列:**照读不显示**(消费者永不存在),
+#     已在各自的 SQL 与源码注释里就地标注为"终态"。
+#   `Switch.h` 的 `ST_SEP_PREFIX_SUFFIX = 30`: **悬空枚举值** —— 它随 `mod-zh-base` 的 Switch
+#     枚举整体搬入(`Switch/Switch.h:45`), 但全 `modules/` **零消费者**。按"旧核心的死代码一律
+#     原样保留"的惯例**保留不删**(删了要动 base 的枚举, 收益为零), 仅在 base 那边标注。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、§7.1 那句"先解 PvP 环"的核实结果
+# --------------------------------------------------------------------------------------------------
+#   原文(`MIGRATION_FINAL.md:392`): `| B8 | mod-zh-misc | 73 | CharNameMod | 改名(先解 PvP 环) |`
+#   核实:
+#     · "先解 PvP 环"指的是 —— `UpdatePrefix`/`UpdateSuffix` 里有一句
+#       `PLAYER_DUEL_TEAM == player->GetGUIDLow() ? "FFA PvP 标记" : ""`(`CharNameMod.cpp:13/32`),
+#       而 `PLAYER_DUEL_TEAM` 由 PvP 域写入(旧 `PvP.cpp:160/185/188`) ⇒ 两者确实耦合。
+#     · 但该前提**早已满足**: B7 序位 64 `PvP` 已于 **2026-09-21 落地**(见 §11.22-§11.25)。
+#     · 且**与本结论无关**: 整条链不可表达, 前提满足与否都不改变定案。
+#   ⚠️ 附带发现(**不影响定案, 仅登记**): 那个 FFA 标记的判据是
+#     `PLAYER_DUEL_TEAM == player->GetGUIDLow()`, 而核心决斗开始时把双方写成 **1 / 2**
+#     (`Player.cpp:21682-21683`) ⇒ **guid 低位恰好是 1 或 2 的玩家在决斗中会被误判成
+#     "FFA PvP"**(旧核心缺陷)。本序位不迁移该功能, 故不修、也不在模块里复刻。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、跨序位回填(本序位**关闭**了 7 处"等序位 73"的标记)
+# --------------------------------------------------------------------------------------------------
+#   1. `mod-zh-chars/src/Rank/Rank.{h,cpp}` ×5 处 —— `UpdatePrefix` 待办 → **终态**
+#      (`Rank.h:38-42/96-98/114`、`Rank.cpp:211-214/332-333`)。
+#   2. `mod-zh-pvp/src/Faction/Faction.{h,cpp}` ×3 处 + `FactionHooks.cpp:26` —— `UpdateSuffix` 待办 → **终态**。
+#   3. `mod-zh-pvp/src/PvP/PvP.{h,cpp}` ×3 处 —— [已知差异 1] 与 (b)/(c) 两段接缝 → **终结**。
+#   4. `mod-zh-framework/features.txt` 待办 ⑥ 的 `GC_S_NAME_UPDATE` → **已关闭**。
+#   5. `mod-zh-economy/features.txt` 判据 11 的实例 + Armory 的"未就位前置" → **收口**。
+#   6. `mod-zh-base/features.txt` 已知差异 ④ → **就地更正**(假命题, 见 §三)。
+#   7. 两处 SQL `COMMENT`(`mod_zh_pvp_world.sql:86/96`、`mod_zh_chars_world.sql:415`)→ 措辞改"终态"。
+#   ⚠️ 回填只改**注释 / 文本**, 无任何行为变化; 但**被触及的模块都要重跑 `verify_module.py`**。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ 本模块源文件数、表数**均不变**(仍是 6/13、4 张表)。
+#   * `python3 apps/verify_module.py modules/mod-zh-misc` —— 7 项全通过(与序位 72 同)。
+#   * 被回填触及的 5 个模块(mod-zh-base / framework / chars / pvp / economy)逐一重跑,
+#     **既有欠账数量零新增**(见 MIGRATION_PROGRESS.md §11.32 的校验表)。
+#   * 红线核实: `find modules -type f -mmin -N` 非空(自验命令有效);
+#     `find src data/sql -type f -mmin -N` **为空**(未动核心与既有 SQL)。
+#   * `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、本序位确立/强化的判据
+# --------------------------------------------------------------------------------------------------
+#   ① ★ **"迁移文档里的前置条件也要核实"**(序位 72 首次确立, 本序位第二次印证):
+#      §7.1 的"先解 PvP 环"是**真前提但已满足**; 而 §7.1 的"改名"标签**不精确**。
+#      ⇒ 每一条"需先解 X / 它是 Y"都回代码里验一遍。
+#   ② ★ **"文档写了 ≠ 代码在"的反向也要查**: base 的"已知差异 ④"声称"已改为
+#      `RegisterNameDecorator` 回调、由 chars 注册" —— **回调在、注册方不在**。
+#      ⇒ 看到"已改为 X 机制"要 grep **注册方**, 不只看接口定义在不在。
+#   ③ ★ **"可表达但不做"必须与"不可表达"分开写**(本序位 5 + 1), 否则后人以为"当时没看见那半边"。
+#   ④ ★ **判"未迁移的前置"前先判它会不会永远不迁**: 前置被定案不迁移后, 它从"未就位"变成
+#      "不需要"(如 `GetPureName` 恒等), **不能拿它当"接线也跑不起来"的理由**。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 74 Boss(3 个文件 / 5 个脚本) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+#
+# ★ 用户拍板原话: "不迁移 但是说明一下情况 这个模块的作用 方便后续测试时考虑"
+#   ⇒ 本节的写作目标**不是"论证为什么不迁"**(结论已定), 而是**一份可恢复说明书**:
+#     后人(或测试同学)读完第四·五节就知道 —— 这 5 个 Boss 各是什么 / 在线上大概干什么用 /
+#     缺什么才能跑起来 / 想恢复有哪三条路。结论与 `MIGRATION_PROGRESS.md` §11.33 一致。
+#
+# ★ 本序位是**第五种形态**(前四种见序位 68/70/71/73), 也是**第一次纯靠取舍定案**的序位:
+#   | 序位 | 形态 | 定案依据 |
+#   |---|---|---|
+#   | 68 GateWay     | 装载活着、消费者全死 | 可达性(断链) |
+#   | 70 NPC         | 双断链 + 半成品 | 可达性(断链) |
+#   | 71 Trigger     | 完整可用、能力被内核覆盖 | 判据 1(内核已内置) |
+#   | 73 CharNameMod | 完整可用、但不可表达 | 不可表达 |
+#   | **74 Boss**    | **完整可用、上游不覆盖(去场景化改造)** | **用户取舍** |
+#   ⇒ 判据 1 在本序位**不完全适用**(理由见五), 所以**不能套前面四个的结论**, 必须交用户拍板。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、§7.1 的"3 个自定义 Boss" = 3 个**文件** / 5 个**脚本** / 1597 行
+# --------------------------------------------------------------------------------------------------
+#   文件(全部在 `xiaohuaiazcore/src/server/scripts/Custom/Boss/`)  行数   脚本名
+#   ----------------------------------------------------------------------------------------------
+#   `boss_bartimus.cpp`                                            292    boss_bartimus
+#   `boss_collection.cpp`                                          578    boss_1 / boss_2 / boss_3
+#   `boss_darksaw.cpp`                                             727    boss_darksaw
+#   ----------------------------------------------------------------------------------------------
+#   ⇒ **§7.1 的"3"是文件数, 不是 Boss 数**(同序位 72 的"文档里的数字也要核实")。
+#
+#   身份判定用了"**ID 集合指纹法**"(可复用, 见六.①): 提取文件里全部 4–7 位数字常量,
+#   与新核心每个上游脚本求交集大小, 取 top1:
+#   | 脚本 | 上游身份 | 交集 | 改造定性 |
+#   |---|---|---|---|
+#   | `boss_bartimus` | `boss_herald_volazj`(先驱沃拉兹) | 9  | **魔改**(换技能+加中文台词) |
+#   | `boss_1`        | `boss_prince_taldaram`(塔达拉姆王子) | 15 | **去门禁** |
+#   | `boss_2`        | `boss_elder_nadox`(长者纳多克斯) | 12 | **去蛋化** |
+#   | `boss_3`        | 无 —— **原创** | —  | emudevs 社区火焰 Boss |
+#   | `boss_darksaw`  | 无 —— **原创** | —  | Molten WoW 社区脚本 |
+#
+# --------------------------------------------------------------------------------------------------
+# 二、可达性 —— 判据 11 **第七次正面印证**(三个注册函数全部真注册)
+# --------------------------------------------------------------------------------------------------
+#   入口                                            状态
+#   ----------------------------------------------------------------------------------------------
+#   ① `AddSC_boss_darksaw()`          声明 `ScriptLoader.cpp:100` / 调用 `:839`
+#                                      ✅ **活** —— 函数体 `new boss_darksaw();`
+#   ② `AddSC_BossScript_Collection()` 声明 `:101` / 调用 `:840`
+#                                      ✅ **活** —— 函数体 `new boss_3; new boss_1; new boss_2;`
+#   ③ `AddSC_boss_bartimus()`         声明 `:102` / 调用 `:841`
+#                                      ✅ **活** —— 函数体 `new boss_bartimus();`
+#   ④ `creature_template.ScriptName` 绑定
+#                                      ⚠️ **仓库内零命中**(见三) —— **不能**据此判定"从未启用"
+#
+#   ⇒ 与序位 70 `NPC` 的"双断链"**正相反**: 本序位**源码侧全通**。
+#   ⇒ 判据 11 的双向用法: 序位 70 是"被调用 ≠ 有注册"(**反面**), 本序位是"被调用 **且**
+#     有注册"(**正面**)。只看 `ScriptLoader.cpp` 有没有调用行**不够**, 必须读函数体。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、数据侧 —— 证据强度"**弱**"(判据 15 修正版, **不能据此定案**)
+# --------------------------------------------------------------------------------------------------
+#   ① 5 个脚本名(`boss_bartimus` / `boss_1` / `boss_2` / `boss_3` / `boss_darksaw`)在
+#      旧核心 `data/` 下**全部零命中** ⇒ `creature_template.ScriptName` 无仓库内绑定。
+#   ② `boss_darksaw` 的 SQL README **用占位符**, 作者原话:
+#        "1 replace the '99xxx' with your own creatures GUID"
+#      ⇒ 连作者都要求使用者**自己替换** GUID ⇒ 该脚本的 SQL **从未落过库**。
+#   ③ `boss_darksaw` 的对白 = **整段抄自巫妖王**的 `creature_text`(22 条, `SAY_LK_INTRO_1`
+#      到 `SAY_LK_OUTRO_8`) ⇒ 即便要迁, 对白也必须**重写**。
+#   ④ `boss_3` 依赖 2 个 GameObject 模板: `191160`(Burning Tree) / `190570`(Burning Blaze,
+#      作者注 "Deals Damage if near") + DisplayID `24905` ⇒ 同样无仓库内 DDL。
+#
+#   ⚠️ **按判据 15 修正版**(序位 71 立的): "无 DDL / 无绑定"只说明**证据强度弱**,
+#      **不能**推出"从未启用"(同族先例: `_自定义AI_*` 三张表也没有 DDL, 线上却有数据)。
+#      ⇒ 本序位的定案**不是**建立在"数据侧零线索"上(那是序位 68/70 的判据), 而是见四·五。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、★ 逐个 Boss 档案 —— **后续测试/恢复时的说明书**
+# --------------------------------------------------------------------------------------------------
+#
+#   ── (1) `boss_bartimus` ──────────────────────────────────────────────────────────────────────
+#   上游身份: `boss_herald_volazj`(先驱沃拉兹, Ahn'kahet 副本 2 号)
+#   **一字未改地保留了 Volazj 的招牌机制**(疯狂/镜像分身):
+#     * `SPELL_INSANITY`(57496) —— 血量跌破 33% 时触发
+#     * `insanityHandled` 0..4 + `SPELL_INSANITY_TARGET`(57508) ⇒ **最多 5 个玩家**进分身阶段
+#     * `SPELL_CLONE_PLAYER`(57507) —— 每个玩家复制出一个 `NPC_TWISTED_VISAGE`(30625)
+#     * `SPELL_INSANITY_PHASING_1..5`(57508–57512) —— 5 段相位掩码, 一人一层
+#   改造内容(相对上游):
+#     * **换掉全部技能**: 上游 `MIND_FLAY`(57941) / `SHADOW_BOLT_VOLLEY`(57942) /
+#       `SHIVER`(57949) ⇒ 换成 `STEALTH`(30991) / `SLICEANDDICE`(6434) / `SLASH`(71623) /
+#       `FRENZY`(58841) —— 从"暗牧"改成"**潜行 + 切割 + 猛击**"的近战风格
+#     * **加了两句中文台词**(fork 的本地化增量, 上游没有):
+#         `MonsterYell("理智..理智？混乱！疯狂！")` / `MonsterYell("啊..啊.. 我的头..")`
+#     * **删掉**上游成就触发(`ACHIEV_QUICK_DEMISE_START_EVENT` 20382)+ 全部 14 个对白常量
+#     * **去掉 InstanceScript**: 构造里 `instance = creature->GetInstanceScript();` 之后
+#       **再无一处使用** ⇒ **死变量**(fork 从上游复制时没删干净)
+#   定时机制: **裸 `uint32` 计时器**(`Slash_Timer` / `Sliceanddice_Timer` / `Frenzy_Timer`),
+#             **不用 EventMap** ⇒ 若迁移, 建议改用 EventMap(与其它 Boss 统一)
+#   数据侧缺: 生物 entry(未知) / 对白(被删, 需重写)
+#
+#   ── (2) `boss_1`(在 `boss_collection.cpp` 里) ────────────────────────────────────────────────
+#   上游身份: `boss_prince_taldaram`(塔达拉姆王子, 同一副本 1 号)
+#   机制: `SPELL_VANISH`(55964) 隐身 → 随机选目标 → `SPELL_EMBRACE_OF_THE_VAMPYR`(55959)吸血,
+#         累计伤害超过 `DATA_EMBRACE_DMG`(20000/40000) 才解除;
+#         `SPELL_BLOODTHIRST`(55968) + 3 种火焰球(30106 / 31686 / 31687)
+#   改造内容: **去门禁** —— 上游开战前要求 `instance->GetPersistentData(DATA_TELDRAM_SPHERE1/2)`
+#             两球都 `DONE`(即"必须先激活两个球"), 本副本**整段删掉**;
+#             上游 `instance->HandleGameObject(DATA_PRINCE_TALDARAM_PLATFORM)` 也删掉。
+#             `vanishTarget` 从上游的 `Unit*` 改成 **`uint64`(存 GUID)**, `DoCast` 改成
+#             `CastSpell` + 手写 `me->UpdatePosition(...)`。
+#   ★ 残留: `void DoAction(int32 param) { }` —— **空实现**(上游有实体)
+#            ⇒ 若迁, 注意 `DoAction` 的调用方(火焰球)是否还在。
+#   数据侧缺: 生物 entry(未知) / 对白(上游 `SAY_VANISH` 等未复制过来)
+#
+#   ── (3) `boss_2`(在 `boss_collection.cpp` 里) ────────────────────────────────────────────────
+#   上游身份: `boss_elder_nadox`(长者纳多克斯, 同一副本 3 号)
+#   机制: `SPELL_BROOD_PLAGUE`(56130 / 59467 H) 疾病 + 血量/离家检查 + `SPELL_ENRAGE`(26662)
+#   改造内容: **去蛋化** —— 上游靠 **蛋**(`NPC_AHNKAHAR_GUARDIAN_EGG` 30173)施法召唤小怪
+#             (`egg->CastSpell(egg, SPELL_SUMMON_SWARMERS, true, nullptr, nullptr, me->GetGUID())`),
+#             即"召唤位置由蛋的坐标决定"; 本副本**把两个召唤法术整段注释掉**, 作者原话:
+#               `//SPELL_SUMMON_SWARMERS = 56119, //2x 30178 -- 2x every 10secs,`
+#               `  spell works fine but i need specific coords`
+#             改用 `SummonHelpers(true)` 直接 `SummonCreature`。
+#   ★ 这就是"**去场景依赖**"的典型: 世界地图上没有那些蛋, 所以只能直召。
+#   数据侧缺: 生物 entry(未知) / 召唤物坐标 / 对白(旧核心只留 7 个 sound id 14033–14039)
+#
+#   ── (4) `boss_3`(在 `boss_collection.cpp` 里) ────────────────────────────────────────────────
+#   ★ **原创**(文件头自述 `http://emudevs.com` —— 老牌 emu 社区)。
+#   机制: 纯法系 Boss —— `FIREBALL`(70282) / `FIRE_SPIT`(66796) / `BLAST_NOVA`(74392) /
+#         `MONEN`(60745), 全部 EventMap 驱动, **代码本身是完整的**。
+#         `SpawnFire()` 在自己脚下召唤 `191160`(燃烧之树)+ 两个 `190570`(燃烧烈焰, y±10),
+#         30 秒后 `ClearFire()` 清掉 ⇒ **"火焰地板"机制**。
+#   中文台词: `MonsterYell("灰烬...毁灭...")` —— fork 加的本地化。
+#   ★ 这是 5 个里**质量最高的一个**(无死变量, 无上游依赖, 逻辑自洽)。
+#   数据侧缺: 生物 entry / DisplayID 24905 / 2 个 GO 模板(191160 / 190570)
+#
+#   ── (5) `boss_darksaw` ──────────────────────────────────────────────────────────────────────
+#   ★ **原创**, 文件头自述 `Creator: Zeau (Molten WoW - Deathwing)` / `SD%Complete: 90`
+#     / `My First Boss!` / `Made because: Eductional purposes.`
+#   机制: **双阶段**大 Boss(727 行, 三个文件里最大):
+#     阶段 1: `SHADOW_SPIKE`(46589) / `SOULSTORM`(68872) / `FEAR`(68950) / `FRENZY`(8269)
+#             / `CHAIN_LIGHTNING`(33665)
+#     阶段 2: `BLISTERING_COLD`(71049) / `DRAIN_MANA`(5138) / `FROZEN_ORB` / `SINBEAM`(40827)
+#             / `FROST_BEACON`(70126)
+#     全局:   `WHITEOUT`(72034) / `BERSERK`(45078) / `BLISTER`
+#   ★★ **对白全部是巫妖王的**(22 条 `creature_text`, `SAY_LK_INTRO_1` → `SAY_LK_OUTRO_8`)
+#      + 一个"灵魂风暴"读条。**这是"借用"而非原创内容**。
+#   ★★ **三个死变量**(只写不读或只声明):
+#        `_playerscheating`(只在 Reset/EnterCombat 里写, **无读点**)
+#        `_lasthp`(只声明, **无读写**)
+#        `_totaldmgtaken`(只在 `DamageTaken` 里累加, **无读点**)
+#      另有作者自己标注**未完成**的两个机制:
+#        `_berserking` —— `// The scripting for this is not compltete yet so I recommend nog`
+#                         `// using the according phase yet`(24% 血量狂暴, 半成品)
+#        `_reflectdmg` —— `// Same --^`(伤害反射, 半成品)
+#   ⇒ 与文件头 `SD%Complete: 90` 自述一致: **它是半成品**。
+#   数据侧缺: 生物 entry(未知) / 全部对白(抄的 LK, 需重写) / 音效 id 17349–17373
+#
+# --------------------------------------------------------------------------------------------------
+# 五、三条恢复路径(★ "方便后续测试时考虑"的核心)
+# --------------------------------------------------------------------------------------------------
+#
+#   ★★ **路径 (a) 用上游原版 Boss** —— 最省事, 但**只能用在副本里**:
+#      新核心**本来就有** `boss_herald_volazj` / `boss_prince_taldaram` / `boss_elder_nadox`
+#      ⇒ 想要这三个 Boss, **数据侧把 `creature_template.ScriptName` 设成上游脚本名即可**,
+#      **不需要写一行代码**。
+#      ⚠️ **但有一个致命前提**: 上游这三个脚本都**依赖 `InstanceScript`**:
+#         `boss_prince_taldaram.cpp:92`  `instance(pCreature->GetInstanceScript())`
+#         `boss_prince_taldaram.cpp:118` `instance->GetBossState(DATA_PRINCE_TALDARAM)`
+#         `boss_elder_nadox` 同样用 `instance`; `boss_herald_volazj` 用 `BossAI`
+#      ⇒ **挂在世界地图(非副本)的生物上会 `nullptr` 解引用崩溃**。
+#      ⇒ 这条路径**只适用于"放在副本里"**; 想放在世界地图当自定义 Boss, 走 (b)。
+#
+#   ★★ **路径 (b) 用新核心写法重做"去场景化版"** —— 推荐给"世界地图自定义 Boss"场景:
+#      本序位 3 个上游改造版的**全部增量 = 把 `instance` 依赖剥掉**。这层增量**用新核心写法
+#      重做一遍比搬 1597 行旧代码干净得多**:
+#        * 世界地图 Boss 直接继承 `ScriptedAI` 即可(**不需要** `BossAI`);
+#        * 召唤用 `me->SummonCreature(...)` / `me->SummonGameObject(...)`;
+#        * 对白用 `Talk(SAY_*)` + `creature_text` 表(**而不是**硬编码 `MonsterYell`)。
+#
+#   ★★ **路径 (c) 搬旧代码** —— **不推荐**, 仅列出改造面供估算:
+#     若坚持搬, 改造面如下(数据来源 = 本轮的 API 用量统计):
+#     | 文件 | 旧 API | 处数 | 新核心对应 |
+#     |---|---|---|---|
+#     | `boss_collection.cpp` | `events.GetEvent()`          | 2  | `events.ExecuteEvent()` |
+#     |                       | `events.RepeatEvent(ms)`     | 7  | `events.Repeat(ms)` |
+#     |                       | `events.PopEvent()`          | 5  | 无(一次性事件用 `ScheduleEvent`) |
+#     |                       | `MonsterYell` / `MonsterSay` | 1  | `Talk()` / `Unit::Say()` |
+#     |                       | `me->UpdatePosition(...)`    | 1  | `me->NearTeleportTo()` |
+#     | `boss_darksaw.cpp`    | `events.ScheduleEvent(id,ms)`| 36 | `ScheduleEvent(id, ms)` ⚠️ 第 2 参是 |
+#     |                       |                              |    | `Milliseconds` ⇒ 整数要写 `2000ms` |
+#     |                       | `SelectTarget(SELECT_TARGET_*)`| 8| `SelectTarget(SelectTargetMethod::*)` |
+#     |                       | `MonsterYell` / `MonsterSay` | 20 | `Talk()`(需建 `creature_text`) |
+#     | `boss_bartimus.cpp`   | `MonsterYell`                | 4  | `Talk()`(需建表, 中文可入表) |
+#     |                       | `SetFlag(UNIT_FIELD_FLAGS,…)`| —  | `me->SetUnitFlag(UNIT_FLAG_*)` |
+#     |                       | `SetControlled(true, …)`     | —  | 新核心同名, 但要核签名 |
+#     全仓共性: `TEMPSUMMON_CORPSE_DESPAWN` / `SetPhaseMask` 等也要逐个核对(见 skill)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、本序位确立/强化的判据
+# --------------------------------------------------------------------------------------------------
+#   ① ★ **"ID 集合指纹法"给来历不明的脚本定身份**(本轮首次用, 高效):
+#      提取目标文件全部 4–7 位数字常量 → 与候选上游文件求交集大小 → top1 即身份。
+#      本轮 5 个脚本**一次跑出全部身份**(Volazj / Taldaram / Nadox / 原创×2)。
+#   ② ★ **"被调用" 与 "有注册" 两个方向都要查**(判据 11 双向用法, 第七次印证):
+#      序位 70 是"被调用但函数体注释掉"(反面), 本序位是"被调用且函数体真 `new`"(正面)。
+#      只看 `ScriptLoader.cpp` 的调用行会漏判 —— **必须读函数体**。
+#   ③ ★ **"上游副本"要先判"是退化还是改造"**(本轮新判据):
+#      同样是从上游复制, 结果可以相反:
+#        * **退化型**(只删东西) ⇒ 迁移 = 负价值(上游原版更完整) ⇒ 别迁;
+#        * **改造型**(为脱离原场景而改, 如本序位剥 `instance`) ⇒ **有真实增量** ⇒ 不能拿
+#          "上游已有"当不迁的理由(这正是判据 1 在本序位**不完全适用**的原因)。
+#      判法: 逐项 diff 常量集合 + 看被删的是"内容"还是"场景依赖"。
+#   ④ ★ **"文档里的数字也要核实"**(序位 72 首次, 本序位第二次): §7.1 写"3 个自定义 Boss",
+#      实际是 **3 个文件 / 5 个脚本**。
+#   ⑤ ★ **半成品的判据不止"注释掉"** —— 也可以是**死变量**: `boss_darksaw` 有 3 个
+#      (`_playerscheating` / `_lasthp` / `_totaldmgtaken`)+ 作者自述 2 处未完成;
+#      `boss_bartimus` 有 1 个(`instance`)。**死变量数 ≈ 复制改造的粗糙度**。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、校验结果
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * `verify_module.py modules/mod-zh-misc` 预期 7 项全通过(未新增文件, 与序位 73 同基线)。
+#   * **红线**: `find src data/sql -type f -mmin -N` 必须为空(本序位不碰核心)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   76 `Faker`(机器人系统)。
+#   ✅ 上一轮的勘察指引(针对序位 75)已于 2026-09-21 兑现 —— 原文**保留作历史**:
+#      「75 `FakePlayers`(列表假人)。⚠️ 动手前先核: §7.1 把它标成"列表假人" —— 但"假人"有三种
+#        完全不同的实现(① 真造 Player 对象 ② 只往列表里塞假条目 ③ 复用 `mod-playerbots`)
+#        ⇒ 先读旧实现定它是哪种, 再判新核心可表达性(判据 12 第五种形态"消费者存在但订阅方不存在"
+#        的高发区)。」
+#      ⇒ **核实结果 = 第二种**(内存结构体 + `online` 标记, **不造 Player 对象**);
+#        且它的效果**分两半**(`/who` 列表那半靠**核心改动** ⇒ 不可表达) ⇒ 定案**不迁移**,
+#        见下面的序位 75 节。
+#   ⚠️ **76 必须从零勘察**: 本序位已**证伪 `MIGRATION_FINAL.md` §6.2 方案 1 的前提**
+#      ("若在线列表假人够用 ⇒ Faker 整体不迁") ⇒ **不能再沿用该理由**。要点见序位 75 节"七"。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 序位 75 FakePlayers(列表假人) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+# ★ 本节同样写成**可恢复说明书**(延续序位 74 的写法): 后人读完第三·四·八节就知道
+#   这功能是什么 / 缺什么 / 想恢复有哪几条路。结论与 `MIGRATION_PROGRESS.md` §11.34 一致。
+#
+# ★ 本序位是**第六种形态**, 且是**第一次出现"半个功能"**:
+#   | 序位 | 形态 | 定案依据 |
+#   |---|---|---|
+#   | 68 GateWay     | 装载活着、消费者全死 | 可达性(断链) |
+#   | 70 NPC         | 双断链 + 半成品 | 可达性(断链) |
+#   | 71 Trigger     | 完整可用、能力被内核覆盖 | 判据 1(内核已内置) |
+#   | 73 CharNameMod | 完整可用、但不可表达 | 不可表达 |
+#   | 74 Boss        | 完整可用、上游不覆盖(去场景化改造) | 用户取舍 |
+#   | **75 FakePlayers** | **半个功能: 一半靠核心改动、一半可迁** | **"矛盾判据"** |
+#
+# --------------------------------------------------------------------------------------------------
+# 一、它到底是什么(先纠正 §7.1 / §6.2 的标签)
+# --------------------------------------------------------------------------------------------------
+#   `MIGRATION_FINAL.md` §7.1 标"**列表假人**"、`CUSTOM_FEATURES.md:328` 标"**虚假在线玩家列表**"。
+#   读实现后确认: **一半对、一半不对** —— 它的效果**分两半**, 且两半的落点完全不同:
+#
+#   | 效果 | 落点 | 可表达性 |
+#   |---|---|---|
+#   | **A. `/who` 列表里塞假人 + 伪造匹配总数** | **核心文件** `MiscHandler.cpp:432-455` | ❌ **不可表达** |
+#   | **B. 伪造"上线/下线"全服公告** | 模块自己 `sWorld->SendGlobalText` | ✅ **可表达** |
+#
+#   形态: `FakePlayersVec`(文件级全局 `std::vector<FakePlayersTemplate>`), 每项有 `online` 标记;
+#   **不造 `Player` 对象**、**不改 `sWorld->GetPlayerCount()`**(已核: 旧 `World.h:660`
+#   `GetPlayerCount()` 是**原版实现** `return m_PlayerCount;`, 未被改过)
+#   ⇒ 所以它**不是**"真的假玩家在线"。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、效果 A(`/who` 列表) —— 为什么**不可表达**
+# --------------------------------------------------------------------------------------------------
+#   旧核心在**核心文件**里直接读模块的**导出全局符号**:
+#     `src/server/game/Handlers/MiscHandler.cpp:432-447`(在 `HandleWhoOpcode` 里):
+#         for (itr = FakePlayersVec.begin(); itr != FakePlayersVec.end(); ++itr)
+#         { if (!itr->online) continue; data << itr->pname << ...; ++displaycount; ++matchcount; }
+#     并在 `:449-455` 用 `ST_WHO` 的两个 flag **伪造匹配总数**:
+#         uint32 num = atoi(sSwitch->GetFlagByIndex(ST_WHO, 1).c_str());
+#         float muilt = atof(sSwitch->GetFlagByIndex(ST_WHO, 2).c_str());
+#         if (matchcount > num && num > 0) matchcount *= muilt;
+#         data.put(0, displaycount); data.put(4, matchcount);
+#
+#   ⚠️ **新核心侧三条路全堵**:
+#     ① `HandleWhoOpcode`(新 `MiscHandler.cpp:220`)是**干净原版** —— 无 `FakePlayers` 引用、
+#        无数量伪装;
+#     ② `ScriptDefines/` 里**没有任何 `/who` 钩子**(搜 `OnWho|WhoList` **零命中**);
+#     ③ 全仓**无 opcode 注册口**(与序位 73 同款结论)。
+#
+#   ★ **唯一的 hack 路径**(登记但**不采用**): `ServerScript::CanPacketSend(WorldSession*,
+#     WorldPacket const&)`(`ServerScript.h:64`)是**布尔否决型钩子** —— 可以拦下 `SMSG_WHO`
+#     再自己重发一个含假人的包(思路同技能里 `OnPlayerCanRepopAtGraveyard` 那套"拦之前先做完")。
+#     **但代价 = 重写整个核心 `/who` 逻辑**(名字/公会/区域匹配 + `CONFIG_MAX_WHO_LIST_RETURN`
+#     限制; `matchcount` / `displaycount` / `s_show` 全是核心函数的**局部变量**, 模块看不到)
+#     且随核心升级漂移 ⇒ **代价远超收益**。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、效果 B(全服公告) —— 为什么**可表达**(依赖链完整)
+# --------------------------------------------------------------------------------------------------
+#   驱动机制 = **借 `game_event` 当调度器**(与序位 69 QuickResponse **同款**):
+#     旧 `Event.h:5-7`:  EVENT_ID_FAKE_PLAYER_UPDATE_ZONE_ID   = **71**
+#                        EVENT_ID_FAKE_PLAYER_LOGIN_OR_LOGOUT  = **72**
+#                        EVENT_ID_FAKE_PLAYER_LEVEL_UP         = **73**
+#     旧 `Event.cpp:1065/1071/1077`(`Event::Start` 里三处转发):
+#       71 → `sFakePlayers->UpdateZone()` / 72 → `LoginOrLogout()` / 73 → `LevelUp()`
+#
+#   ★★ **接缝已就位**(B5 序位 47a 预留, 且**四个 id 全部**覆盖):
+#     `mod-zh-instance/src/CustomEvent/CustomEvent.cpp:1051-1053`
+#         if (eventId == EVENT_ID_QUICK_RESPONSE || eventId == EVENT_ID_FAKE_PLAYER_UPDATE_ZONE_ID ||
+#             eventId == EVENT_ID_FAKE_PLAYER_LOGIN_OR_LOGOUT || eventId == EVENT_ID_FAKE_PLAYER_LEVEL_UP)
+#             return;      // 分发权交给各自模块的 GameEventScript
+#     (`CustomEvent.h:53-56` 四个常量**都保留了**; `Stop()` 只对 70 return —— 与旧核心一致,
+#      旧 `Event::Stop` 里本来也只有抢答, 没有假人)
+#
+#   ★★ **依赖链完整**(这是"可表达"的**决定性证据**) —— B0 迁移时**就为假人预留了整条链**:
+#     * `sCF->GetPlayerTotalName(...)` —— `mod-zh-base/src/CommonFunc/CommonFunc.cpp:560`,
+#       9 个形参里**保留 `fakeplayer`** 并**完整透传**: `GetClass` / `GetRace` / `GetHRTitle` /
+#       `GetNameLink` / VIP 五处全部接 `fakeplayer` + 假数据; 阵营还特判
+#       `fakeplayer ? Player::TeamIdForRace(fake_race) == TEAM_ALLIANCE : ...`
+#       (因为假人没有 `Player*`, 只能按种族推阵营)
+#     * `ST_FAKE_PLAYERS = 24` / `ST_LOG_IN = 25` / `ST_LOG_OUT = 26` ——
+#       `mod-zh-base/src/Switch/Switch.h:39-41` **已保留**
+#     * `sString->Format` / `GetText` / `CORE_STR_TYPES` —— 序位 67 ServerAnnounce 已落地同款用法
+#   ⇒ 若只迁效果 B, **几乎无技术障碍**(估 ~220 行)。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、★ 为什么最终仍**定案不迁移** —— "矛盾判据"(本轮新判据)
+# --------------------------------------------------------------------------------------------------
+#   **不是"不可表达"**(效果 B 可表达), 而是:
+#     **只迁 B ⇒ 公告说"XX 上线了", 玩家 `/who` 却查不到 XX ⇒ 自相矛盾, 比不迁更糟。**
+#   ★ 与序位 73 的 `GetPureName` 恰成对照:
+#     | | 序位 73 `GetPureName` | 序位 75 效果 B |
+#     |---|---|---|
+#     | 迁过来会怎样 | **恒等**(无害) | **与核心行为矛盾**(有害) |
+#     | 处置 | [可表达但不做] | **不迁** |
+#   ⇒ **"迁了会不会比不迁更糟"是独立于"可不可表达"的第二道闸**。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、可达性 —— 判据 11 **第八次正面印证**
+# --------------------------------------------------------------------------------------------------
+#   入口                                        状态
+#   ----------------------------------------------------------------------------------------------
+#   ① `AddSC_FakePlayerScript()`              ✅ **活** —— `ScriptLoader.cpp:150` 声明 +
+#                                               `:889` 调用; 函数体真 `new FakePlayerScript();`
+#   ② `FakePlayerScript::OnAfterConfigLoad`   ✅ **活** —— `Load()` + 随机上线 `START_PLAYERS` 个
+#   ③ `Event::Start` 三处转发                  ✅ **活** —— 旧 `Event.cpp:1065/1071/1077`
+#   ④ `/who` 列表读取                          ✅ **活** —— 但落点在**核心文件**(见二)
+#   ⇒ 源码侧**全通**(与序位 74 同款), 所以**不能**用"不可达"当不迁的理由 —— 理由在四。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、旧核心缺陷(6 处, 留证不修)
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **`LevelUp()` 写错表**(`FakePlayers.cpp:69`):
+#        `WorldDatabase.PExecute("UPDATE _fake_players SET lvl = lvl + 1 WHERE ID = %u", itr->ID);`
+#      读的是 `_假人_列表假人` / `_faker_list`, 写的却是 `_fake_players` ——
+#      而 `_fake_players` 在 `CONVENTIONS.md` **零登记**(只有 `:308` 的 `_faker_list`)
+#      ⇒ **等级升级永不落库**(`PExecute` 对不存在的表静默失败) ⇒ "假人升级"只活到重启。
+#   ② ★★ **`isSameTeamId(player, name)` 逻辑错误**(`:170-179`):
+#      `name` 形参**完全未使用**; 循环里**第一个条目就 `return true`**
+#      (应在遍历中找到名字匹配的那一项再判阵营) ⇒ **恒返回"同阵营"**(只要向量非空)。
+#      ★ 而且它是**死方法**(全仓零调用)。
+#   ③ **`Logout(name)` 用 `strcmp` 比较 `std::string`**(`:157-168`) —— 应用 `==`;
+#      且同样是**死方法**(全仓零调用)。
+#   ④ ★ **文件级全局 + 完全无锁**: `FakePlayersVec` / `MAX_PLAYERS` / `START_PLAYERS`
+#      都是文件级全局(`FakePlayers.cpp:10/12/19`), 被 `Event::Start`(事件线程)与
+#      `OnAfterConfigLoad`(reload 线程)同时访问 ⇒ **数据竞争**(同序位 69 的问题)。
+#   ⑤ **`START_PLAYERS` off-by-one**(`:204`) —— `if (count <= START_PLAYERS)` 应为 `<`
+#      ⇒ 开局多上线 1 个假人。
+#   ⑥ **`Load()` 无字段范围校验** —— `lvl` / `class_` / `race` 直接入向量, 未校验合法性
+#      (脏数据会让 `GetPlayerTotalName` 拼出越界图标)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、★★ 连锁影响: `MIGRATION_FINAL.md` §6.2 的**方案 1 前提被证伪** ⇒ 序位 76 要重新评估
+# --------------------------------------------------------------------------------------------------
+#   §6.2(原文):
+#     > **放弃线路机器人登录**(**若"在线列表假人"够用**): FakePlayers 仍是**纯模块**, Faker 整体不迁。
+#   **两处都不成立**:
+#     ① "FakePlayers 仍是**纯模块**" —— **错**: 它有一处**核心改动面**
+#        (`MiscHandler.cpp` 读 `FakePlayersVec`), 见二;
+#     ② "**在线列表假人**够用" —— **错**: 该效果**不可表达** ⇒ 够用不了。
+#   ⇒ **方案 1 的前提崩塌** ⇒ **序位 76 `Faker` 的处置必须重新评估**:
+#     不能再拿"反正有在线列表假人"当"Faker 整体不迁"的理由;
+#     §6.2 的方案 3(**改用 `mod-playerbots` 式纯模块假人**)可能反而是唯一可行路 —— 留待 76 勘察。
+#   ★ 这是判据"**文档也要被核对**"的**升级版**: 不只核对**标签**(序位 73/74),
+#     还要核对**决策前提**, 并**追溯该前提的下游依赖**。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、三条恢复路径(若将来要恢复)
+# --------------------------------------------------------------------------------------------------
+#   (a) **只恢复全服公告**(代价最小, 但有四的矛盾):
+#       在 `mod-zh-misc` 新建 `FakePlayers/`, 自带 `WorldScript`(`OnAfterConfigLoad` 装载 +
+#       随机上线)+ `GameEventScript`(过滤 **71/72/73** → `UpdateZone` / `LoginOrLogout` / `LevelUp`);
+#       世界库建 `_假人_列表假人`(9 列: 名字/公会名称/等级/职业/种族/性别/ID/军衔等级/会员等级);
+#       显示名走 base 接缝 `sCF->GetPlayerTotalName(NULL, flag, /*fakeplayer=*/true, ...)`。
+#       ⚠️ 必须先解决"公告与 `/who` 对不上"的矛盾(四)。
+#   (b) **恢复完整效果**(含 `/who` 列表): 需重写核心 `/who` 逻辑(见二末) ⇒ **超出零核心改动**。
+#   (c) **改用 `mod-playerbots`**: 造**真 `Player` 对象** ⇒ `/who` 自然有、在线人数也自然有,
+#       彻底绕开"半个功能"问题。★ 这可能是**运营真正想要的**那条路(留待序位 76 一并评估)。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、本序位确立/强化的判据
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **搜模块的"消费者"要搜导出符号, 不能只搜单例调用**(本轮最有价值的一条):
+#      若只 `grep "sFakePlayers->"`, 结论会是"只有 `Event.cpp` 一个调用点" ⇒ **完全漏掉
+#      核心文件里的读取**。真正的消费者是通过**裸全局变量** `FakePlayersVec`(`extern`)访问的。
+#      ⇒ 迁移任何模块前, 把它的**导出符号**(`extern` 全局 / 类名 / 宏)在 `src/` 里**全搜一遍**。
+#   ② ★★ **"半个功能"要分别判可表达性, 再用"矛盾判据"定案**(本轮新判据):
+#      一个功能的效果若落在**两个不同层**(核心 / 模块), 必须**分开写**可表达性
+#      (同序位 73 的"可表达但不做" vs "不可表达"); 且定案还要加**第二道闸**:
+#      **"只迁可表达的那半, 会不会与不可表达的那半矛盾?"** —— 会 ⇒ 不迁。
+#   ③ ★★ **决策前提也要被证伪, 并追溯下游**(序位 73/74"文档也要被核对"的升级版):
+#      `MIGRATION_FINAL.md` 的"可选方案"里常带**前提**(如"若 X 够用 ⇒ Y 不迁")。
+#      前提被证伪时, **必须追溯该前提支撑的下游决策**并一并重新评估(本序位 ⇒ 序位 76)。
+#   ④ ★ **"不改 `GetPlayerCount()`" ≠ "不影响在线表现"** —— 判"假人"类功能时,
+#      要分清"影响**统计**(人数)"与"影响**列表**(`/who`)"是**两条独立的路**;
+#      本序位只走了后者, 且后者在核心文件里。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、校验结果 + 下一个序位
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * `verify_module.py modules/mod-zh-misc` 预期 7 项全通过(未新增文件, 与序位 73/74 同基线)。
+#   * **红线**: `find src data/sql -type f -mmin -N` 必须为空。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+#   76 `Faker`(机器人系统)。⚠️ **本序位已证伪 §6.2 方案 1 的前提**(见七) ⇒ 76 必须**从零勘察**:
+#   先读旧 `Custom/Faker/`(它 `new WorldSession(account,...)` **伪造会话** +
+#   `HandleFakerLoginFromDB` 是**核心内方法**), 再对照 §6.2 的三个方案重新定案。
+#   另注: 旧核心**已经有核心级假人** `FrozenBot`(`src/server/game/World/FrozenBot.{h,cpp}`,
+#   `sFbot`, 配置 `Frozen.BotSys` / `Frozen.BotupCount`) —— 它是**真造 `Player` 对象**的。
+#   ⚠️ **已核: 新核心 `src/` 里 `FrozenBot` / `sFbot` 零命中** ⇒ 那是**旧核心自己加到核心里的**
+#   (核心改动面), 不能作为"内核已内置"的依据 ⇒ 76 勘察时改核 `mod-playerbots` 是否可得。
+# ==================================================================================================
+#
+# ★ 序位 77 DBCCreate(DBC 创建工具) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+# ★ 本节写成**可恢复说明书**(延续序位 74/75 的写法): 后人读完第一·二·七节就知道这工具是什么、
+#   为什么线上不需要它、将来若真要恢复有哪几条路。结论与 `MIGRATION_PROGRESS.md` §11.35 一致。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、★ 先纠正 §6.4: 它不是"运行期注入", 是**离线重打包工具**
+# --------------------------------------------------------------------------------------------------
+#   `MIGRATION_FINAL.md` §6.4 原文:
+#     > **现状**: 运行期向 `SpellMgr`/`ObjectMgr` 装载流程注入自定义 DBC 数据
+#     > (`_dbc_spell` 等 7 表 + `item_template`)。
+#     > **问题**: 官方无"装载期批量改 SpellEntry/ItemTemplate"公共 hook; 多数数据在 `SpellMgr`
+#     > 私有容器里。
+#
+#   **读实现后确认: "现状"整段是错的** —— 没有任何运行期注入。真实机制是**两条命令**(都是
+#   **控制台专用**), 方向恰好相反:
+#
+#     `.sql  <名>`  = **导出**:  `TRUNCATE _dbc_<名>` + 遍历**已装载进内存**的 DBC store
+#                     (`sSpellItemEnchantmentStore` / `sCharStartOutfitStore` / `sItemDisplayInfoStore`
+#                      / `sSpellIconStore` / `sItemExtendedCostStore` / `sSpellStore` …)
+#                     → 逐行 `INSERT INTO _dbc_<名>`。**产物是 SQL 表**(供人工编辑)。
+#     `.dbc  <名>`  = **打包**:  `SELECT … FROM _dbc_<名>`(Item 例外, 读 `item_template`)
+#                     → `OutDBC()` 写一个 **`.dbc` 二进制**(WDBC 头 + 记录区 + 字符串块)
+#                     → `CopyFile()` 拷到 `sSwitch(ST_DBC_PATH, 1)`(服务端) / `(…, 2)`(客户端)
+#                     → `remove()` 删临时文件。**产物是文件**(服务端重启才生效)。
+#
+#   ⇒ 所以它的定位 = **改数据 → 重打包 → 重启生效** 的**开发期工作流**, 与 `SpellMgr` 的装载
+#     流程**没有任何交互**(`_dbc_*` 表在 `src/` 里**没有任何运行期读者**, 已逐个核过:
+#     只有 `WorldDatabase.cpp` 的预编译语句 + `DBCCreate.cpp` 自己)。
+#   旧核心自己的文档也这么写: `CUSTOM_FEATURES.md:375` "**51. DBCCreate（DBC创建工具）**"。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、★ 它真正在干什么(最有价值的一条): **防客户端扒自定义法术数据**
+# --------------------------------------------------------------------------------------------------
+#   `.dbc spell` **写两遍**(`GenerateSpellDBC()`, `:832-876`):
+#     ① `OutDBC(file, dbcData, fmt, /*type=*/1)`  → **只写服务端**, 全量数据;
+#     ② 然后遍历 `dbcData`, 对 **ID > 90000**(= 自定义法术) 的行, 把第 **117/118/119/230/231/232**
+#        列清零, 再 `OutDBC(file, dbcData, fmt, /*type=*/2)` → **只写客户端**。
+#   ⇒ 服务端拿着真实数据, 客户端拿到的自定义法术**关键列全 0** ⇒ **客户端扒不到自定义法术数值**。
+#     日志原文就是"服务端与客户端路径相同，将无法使用**客户端DBC加密功能**…"。
+#   ★ 这是整个序位里**唯一有产品价值的机制**, 恢复时务必保留这个语义(见七)。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、8 个命令的可达性(判据 11 在本序位**不适用** —— 它不是 Script, 没有 `AddSC_*`)
+# --------------------------------------------------------------------------------------------------
+#   命令表(`CustomCommand.cpp:183-204`): `.dbc <x>` 与 `.sql <x>` 两组, 顶层 `SEC_GAMEMASTER`、
+#   子命令 `SEC_CONSOLE`(控制台专用) ⇒ **零 RBAC 数据**。
+#
+#     `.sql item`?            不存在(item 只有 DBC 方向)
+#     `.sql itemdisplayinfo`     ✅ 活   `GenerateItemDisplayInfoSql()`  `:329`
+#     `.sql itemextendedcost`    ✅ 活   `GenerateItemExtendCostSql()`   `:372`
+#     `.sql spell`               ✅ 活   `GenerateSpellSql()`            `:393`(约 200 行)
+#     `.sql spellitemenchantment`✅ 活   `GenerateSpellItemEnchantmentSql()` `:279`
+#     `.sql spellicon`           ✅ 活   `GenerateSpellIconSql()`        `:351`
+#     `.sql charstartoutfit`     ✅ 活   `GenerateCharStartOutfitSql()`  `:304`
+#     `.sql talent`              ❌ **死** —— `GenerateTalentSql()`(`:254-277`) **整个函数体是注释**
+#     `.dbc item`                ✅ 活   `GenerateItemDBC()`             `:590`(读 `item_template`)
+#     `.dbc itemdisplayinfo`     ✅ 活   `GenerateItemDisplayInfoDBC()`  `:650`
+#     `.dbc itemextendedcost`    ✅ 活   `GenerateItemExtendCostDBC()`   `:677`
+#     `.dbc spell`               ✅ 活   `GenerateSpellDBC()`            `:706`(含二的双写)
+#     `.dbc spellitemenchantment`✅ 活   `GenerateSpellItemEnchantmentDBC()` `:946`
+#     `.dbc spellicon`           ✅ 活   `GenerateSpellIconDBC()`        `:1064`
+#     `.dbc charstartoutfit`     ❌ **未完成** —— `:881` 函数第 3 行就
+#                                      `outString("_dbc_charstartoutfit未完成开发"); return;`
+#     `.dbc talent`              ❌ **活但必崩** —— 它读 `_dbc_talent`(`:1020`), 而该表**无人填充**
+#                                      (`.sql talent` 是死的) ⇒ `dbcData` 为空 ⇒ `OutDBC()`
+#                                      第 57 行 `dbcData.at(0)` 抛 `std::out_of_range` ⇒ **崩服务端**
+#
+# --------------------------------------------------------------------------------------------------
+# 四、为什么**不能照搬**(4 条硬约束)
+# --------------------------------------------------------------------------------------------------
+#   ① ★ **Windows 专有** —— `DBCCreate.cpp:1-8`:
+#        `#pragma execution_character_set("utf-8")`(MSVC 专用 pragma)
+#        `#include <Windows.h>` / `#include "shellapi.h"`
+#        `CopyFile(a, b, FALSE)`(`:163/164/169/173`, Win32 API) / `__int64`(`:114`)
+#      新核心是跨平台构建 ⇒ 这四项都要改(`std::filesystem::copy_file` / `std::int64_t` / 删 pragma)。
+#   ② ★ **依赖 fork 加进核心的预编译语句** —— `WORLD_INS_SPELL_ICON_DBC`
+#        (`xiaohuaiazcore/src/common/Database/Implementation/WorldDatabase.h:105` +
+#         `.cpp:135`) 是**核心文件**里的改动; 新核心**没有**它。
+#        ⚠️ 另两个 `WORLD_INS_SPELL_DBC` / `WORLD_SEL_SPELL_DBC`(`.cpp:86-134`) **已整段 `/* */` 注释**。
+#   ③ **数据侧零 DDL** —— 7 张 `_dbc_*` 表在**新核心 `data/sql` 与旧核心 `data/` 双向零命中**
+#        (判据 15) ⇒ 线上手建。★ 但要**诚实**说: 与序位 70 的 `_npc` **不同**, 这里的**列名可以从
+#        `INSERT` 语句完整推出**(如 `_dbc_spellitemenchantment` 19 列全在 `:291-294` 列出),
+#        所以"建表"不是不可能的 —— **这条只是减分项, 不是定案依据**。
+#   ④ **新核心无等价能力** —— `src/tools/` 只有 `map_extractor` / `vmap4_extractor` /
+#        `vmap4_assembler` / `mmaps_generator` / `dbimport`, **没有任何 DBC 工具**;
+#        全部 `modules/` 也**零** `ofstream`/`fwrite`/`std::filesystem` ⇒ 无先例可借。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、★★ 定案依据 —— **不是"不可表达", 是"它是工具、且不迁移不影响线上运行"**
+# --------------------------------------------------------------------------------------------------
+#   **技术上它可表达**(所以不能写"不可表达"):
+#     写文件 → `std::ofstream` / `std::filesystem::copy_file`(跨平台);
+#     读 `_dbc_*` → `WorldDatabase.PQuery()` **内联 SQL**(绕开核心预编译语句);
+#     路径 → base `Switch` 的 **`ST_DBC_PATH = 51` 已保留**(`mod-zh-base/src/Switch/Switch.h:69`);
+#     命令 → `CommandScript` + `SEC_CONSOLE`(零 RBAC 数据)。
+#
+#   ⇒ 定案靠**两条独立论证**, 缺一不可:
+#     ① **它是"开发期工具", 不是"玩法"** —— 迁移对象是 `Custom/` 的玩法; 玩家永远接触不到它。
+#        DBC 编辑/打包在业界本就是**外部工具**的活(`MyDBCEditor` / `WDBX Editor` / `DBCUtil`),
+#        不该由服务端承担(与序位 71 拒做"第三套表驱动 AI"同款理由: 降低可维护性)。
+#     ② ★★ **"不迁移不影响线上运行"**(比"不可表达"更硬的论证) ——
+#        `Spell.dbc` / `Item.dbc` 是**已经生成好的文件**, 服务端启动时照常读;
+#        `.dbc` 命令只是"改完 `_dbc_*` 之后就地重建"的**便利**, 不是运行期依赖。
+#        丢掉它 ⇒ **线上玩家零感知**, 运营侧的损失仅"少了一条重建路径"(有替代, 见七)。
+#   ★ 与序位 74(用户取舍)的区别: 74 的产物**玩家能感知**(Boss), 本序位的产物**玩家不可感知**
+#     ⇒ 取舍压力小得多, 所以推荐"不迁移"。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、旧核心缺陷(11 处, 留证不修)
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **`.dbc talent` 必崩** —— `_dbc_talent` 无人填充(见三) ⇒ `dbcData` 空 ⇒
+#        `OutDBC()` `:57` `dbcData.at(0)` 抛 `std::out_of_range`。**`OutDBC` 全文无空检查**。
+#   ② ★★ **`.dbc charstartoutfit` 是空壳** —— `:881-882` 立刻 `return`, 后面 60 行全是**死代码**。
+#   ③ ★ **`GenerateTalentSql()` 整个函数体被注释**(`:254-277`) ⇒ `_dbc_talent` **永远不被填充**,
+#        而 `GenerateTalentDBC()` 读它 ⇒ ① 的根因。**"导出侧死 ⇒ 打包侧崩"的连环**。
+#   ④ **`Encrypt()` 是死代码** —— `OutDBC()` 末尾 `:230` 的调用被注释 ⇒ 整个加密函数(约 70 行)不跑。
+#   ⑤ **`__int64` 写 4 字节** —— `:114` `__int64 value = atoll(...)` 却
+#        `f.write((char*)&value, sizeof(uint32))`(8 字节变量只写低 4 字节; 小端下"碰巧对")。
+#   ⑥ ★ **字符串块逐字节写** —— `:200-201` `for (…; i < stringBytes.size(); i++)
+#        f.write((char*)&stringBytes[0 + i], sizeof(char));` ⇒ Spell.dbc 的字符串块几十万字节,
+#        应改 `f.write(stringBytes.data(), stringBytes.size())`(性能差若干数量级)。
+#   ⑦ **`CopyFile` 返回值不检查** —— `:163/164/169/173` ⇒ 路径不存在时**静默失败**,
+#        日志还照打"服务端路径[%s]"。
+#   ⑧ **`GetFieldType(std::string fmt, uint32 index)`** —— ① **按值传 `std::string`** 且
+#        **每条记录 × 每列都调一次**; ② 用 `fmt.at(index)`, 格式串比列数短时**抛异常**。
+#   ⑨ **`OutDBC` 的 `dbcData.at(0)` 无空检查**(同 ①, 但独立登记: 任何调用方传空向量都崩)。
+#   ⑩ **`strcmp(serverPath.c_str(), clientPath.c_str()) == 0` 判"路径相同"** —— 只做字符串比较,
+#        不做路径规范化(`D:\dbc\` vs `D:\dbc` 判为不同 ⇒ 走加密分支但实际是同一目录)。
+#   ⑪ **临时文件写在 CWD** —— `ofstream f(file)`(`:108`) 用相对路径 ⇒ 依赖服务端启动目录,
+#        且 `remove(file)`(`:228`) 删的也是 CWD 里的同名文件。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、三条恢复路径(含**现代替代**)
+# --------------------------------------------------------------------------------------------------
+#   (a) ★★ **推荐: 改用离线脚本, 不进服务端** —— 保留"防扒"语义, 但把工具从服务端搬出去:
+#       用 Python/独立小工具读世界库 `_dbc_spell`(或直接读服务端 `Spell.dbc` 二进制)
+#       → 对 ID > 90000 的行清零第 117/118/119/230/231/232 列
+#       → 输出客户端用的 `Spell.dbc`。**零核心改动、跨平台、不占服务端进程**。
+#       这条同时解决了四·①②③ 全部约束。
+#   (b) **改用外部 DBC 编辑器**(`WDBX Editor` / `MyDBCEditor` / `DBCUtil`)——
+#       人工在 SQL 里改 `_dbc_*`, 导出 CSV, 用编辑器重新打包。**代价 = 多几步手工**, 但零代码。
+#   (c) **真要搬进模块** —— 工作量与注意点:
+#       `mod-zh-misc/src/DBCCreate/`: 自带 `CommandScript`(`.dbc`/`.sql` 两组, `SEC_CONSOLE`)
+#       + `std::filesystem::copy_file` 替代 `CopyFile` + `WorldDatabase.PQuery` 内联 SQL 替代
+#       预编译语句 + 路径走 base `ST_DBC_PATH`(已保留);
+#       世界库建 7 张 `_dbc_*`(列名可从 `INSERT` 推出, 但**列类型需推断**);
+#       ⚠️ **必须顺手修掉六的 ①②③** —— 否则迁过来就带着"必崩的 talent + 空壳的 charstartoutfit"。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、本序位确立/强化的判据(3 条)
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **§6 "必须改核心清单"里的"现状"字段本身也是待验命题**:
+#      §6.4 把"离线重打包工具"写成"运行期向 `SpellMgr`/`ObjectMgr` 注入" ⇒ **整段事实错误**。
+#      ⇒ 这是"文档也要被核对"的**第四次升级**: ① 防"文档说做了、代码没做"(第 1 条);
+#      ⑧ 防"代码做了、文档说没做"(第 8 条); ⑨ 防"文档里的推理链是错的"(第 9 条);
+#      **⑩ 防"文档对功能本身的描述是错的"** —— 连"它是什么"都要回读代码确认。
+#      ⚠️ **危害最大**: §6 的四条是**要用户拍板的决策点**, 描述错了 ⇒ 用户会基于错误前提做决定。
+#   ② ★★ **"开发期工具"是独立的定案类别** —— 迁移对象是"玩法"; 工具类功能的判据**不是**
+#      "可不可表达", 而是"**它该不该由服务端承担**"。
+#      ★★ 配套的**最强论证 = "不迁移不影响线上运行"**: 判"要不要迁一个工具"时, 先问
+#      "**它的产物是文件还是运行期依赖?**" —— 产物是文件(已生成) ⇒ 线上零感知 ⇒ 取舍压力极小。
+#   ③ ★ **"可恢复说明书"对工具类要写"现代替代"** —— 不只是"旧代码怎么搬"(序位 74 的写法),
+#      还要给"**用外部工具 / 离线脚本怎么做**"(本节七 (a)(b))。因为工具类的恢复动机通常是
+#      "运营还需要这个能力", 而"能力"未必需要"同一份代码"。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验结果
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * `verify_module.py modules/mod-zh-misc` 预期 7 项全通过(未新增文件, 与序位 73-75 同基线)。
+#   * **红线**: `find src data/sql -type f -mmin -N` 必须为空(本序位不碰核心)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性待办)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   ⏸ **76 `Faker` 已按用户指示先跳过**(2026-09-21), 勘察要点仍留在上一节"十"。
+#   ⇒ 接续 **78 `Morph`(变形)** —— §7.1 标注"**默认不迁(已停用)**"。
+#     ⚠️ 动手前按序位 77 的新判据核实两件事:
+#       ① §7.1 的"**已停用**"是**结论**, 要回代码找**停用依据**(哪个守卫恒假 / 哪个调用点被注释),
+#          并逐**入口**看(构造函数 / `Reset()` 可能不看开关 ⇒ 见技能"先判这个组件到底跑不跑");
+#       ② 新核心**已有** `.morph` 类能力(`mod-ale` / GM 命令 / `SetDisplayId`), 走判据 1 逐条比对
+#          —— 注意**判据 1 只对"退化型"成立**, 若旧 `Morph` 有内核没有的增量(如自定义模型持久化、
+#          玩家间可见性同步), 就要按序位 74 的"改造型"处理。
+# ==================================================================================================
+#
+# ★ 序位 78 Morph(变形系统) —— 定案: 不迁移(2026-09-21, **经用户拍板**)
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+# ★ 本节写成**可恢复说明书**(延续序位 74/75/77 的写法): 后人读完第一·二·五·八节就知道这功能是什么、
+#   为什么线上从来没有它、将来若想要那 5 项增量该怎么重做。结论与 `MIGRATION_PROGRESS.md` §11.36 一致。
+#
+# ★ 本序位是**第七种形态**: 前六种(断链 / 内核覆盖 / 不可表达 / 用户取舍 / 半个功能 / 工具)
+#   都不完全适用 —— 它是**"出生即关闭"**(证据强度最强的一种"从未启用")。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、它到底是什么
+# --------------------------------------------------------------------------------------------------
+#   `Morph.h`(62 行) + `Morph.cpp`(375 行)。一个**玩家变形系统**, 由 5 块拼成:
+#     ① `_morph` 表(10 列: id/displayId/description/scale/duration/skin/face/hair/haircolor/facialhair)
+#        → `Load()` 读进文件级全局 `MorphMap`;
+#     ② **gossip 变形目录**: `AddGossip()` 把 `MorphMap` 每条变成一个 gossip 条目
+#        (`ADD_GOSSIP_ITEM(…, iter->second.description, SENDER_MORPH, iter->first + SENDER_MORPH)`);
+#     ③ **限时变形**: `Action()` 设 morphId+duration → `CastSpell(自己, MORPH_SPELLID)`(法术 **8**)
+#        → 由(被注释的)`spell_morph` **DUMMY aura** 的 duration 当计时器, 到期 `OnRemove` → `DeMor()`;
+#     ④ **外观改写**: `Mor()` 同时改 displayId + scale + **5 个人物外观字节**
+#        (`PLAYER_BYTES` 0-3 + `PLAYER_BYTES_2` 0) + **race/gender 字节**(`UNIT_FIELD_BYTES_0`);
+#     ⑤ **复原**: `Reset()` 用 `CharInfoMap`(按 guid 存原始外观)写回。
+#   ⇒ 设计上是一个**"花金币/积分换个模型、限时自动变回、还带理发店"**的玩法。
+#   ★ 但它**从未运行过** —— 见二/三。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、★★ 最强证据: commit diff 证明**"出生即关闭"**(本轮新判据)
+# --------------------------------------------------------------------------------------------------
+#   仓库里有一份 commit 转储 `xiaohuaiazcore/commit-24bdf9e`(3.4 MB, `git show` 格式):
+#     From 24bdf9e11725823d0281090e16132baf08143c55 … Date: Thu, 27 May 2021 11:20:14 +0900
+#     Subject: =?UTF-8?q?ghost=E4=BB=A3=E7=A0=81=E5=A2=9E=E5=8A=A0?=   (即"ghost代码增加")
+#   在该 diff 里:
+#     diff --git a/src/server/scripts/Custom/Morph/Morph.cpp b/…
+#     new file mode 100644          ← ★ 新建文件
+#     --- /dev/null
+#     +//class spell_morph : public SpellScriptLoader     ← ★ 加入的内容**已经是注释态**
+#   且**没有任何"启用态被删除"的痕迹**:
+#     grep -c "^-class spell_morph"  = 0
+#     grep -c "^-void AddSC_Morph"   = 0
+#     grep -c "^-#define sMorph"     = 0
+#   ⇒ **Morph 从被创建的那一刻(2021-05-27)起就是关闭态, 从未在任何版本里启用过。**
+#   ★ 这比序位 70 的"双断链"更强: 70 是"**曾经写了一半**"(Load 函数体是注释 + 无生物挂载),
+#     78 是"**出生即关闭**" —— 连"曾经想启用"的中间态都不存在。
+#   ⚠️ 诚实边界: 这只是**一个** commit 的 diff, 理论上不能排除"后续某 commit 启用过又被关掉"。
+#     但**当前工作树**全注释 + 该 diff 显示出生即注释 ⇒ 两条合起来足以定案。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、逐入口可达性 —— **6 个入口 5 个注释**, 唯一活的那个**函数体被掏空**
+# --------------------------------------------------------------------------------------------------
+#   入口                                            状态
+#   ----------------------------------------------------------------------------------------------
+#   ① `AddSC_Morph()`                              ❌ **整个函数体被注释**(`Morph.cpp:371-375`)
+#   ② `sMorph` 宏                                  ❌ **`Morph.h:61` 被注释**, 且**全仓无其它定义**
+#                                                     ⇒ 即使取消任何一处注释也**编不过**(见七⑫)
+#   ③ `DataLoader` 装载                            ❌ `DataLoader.cpp:252  //sMorph->Load();`
+#   ④ gossip 分派                                  ❌ `FunctionCollection.cpp:684
+#                                                     //if (sender == SENDER_MORPH)`
+#   ⑤ `spell_morph` AuraScript                     ❌ **整段注释**(`Morph.cpp:312-358`)
+#   ⑥ `.morph <id>` 命令                           ⚠️ **注册着**(`CustomCommand.cpp:168`,
+#                                                     `SEC_GAMEMASTER`), 但**命令体被掏空**:
+#                                                       `target->RemoveAura(MORPH_SPELLID);`
+#                                                       `//sMorph->SetMorphId(target, morphId);`
+#                                                       `//sMorph->SetMorphDuration(…);`
+#                                                       `target->CastSpell(target, MORPH_SPELLID);`
+#   ⇒ **唯一可达入口是 ⑥**, 而它今天的作用 = "**给目标上/下法术 8**", **与 `<id>` 无关、与变形无关**
+#     (`int32 morphId = atoi(args)` 赋值后**从未使用** —— 见七⑨)。
+#   ★ 教训: **"入口活着" ≠ "功能活着"** —— 这是序位 68"断在消费者的调用者"的**变体**:
+#     **断在入口自己的函数体里**(注册在, 体被掏空)。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、数据源: `_morph` 表**双向零 DDL** + `Load()` **无调用点**
+# --------------------------------------------------------------------------------------------------
+#   * `_morph` 在**新核心 `data/sql` 与旧核心 `data/` 双向零命中**(判据 15) ⇒ 线上手建;
+#     `CONVENTIONS.md:428` 把它登记在"只有英文名、本仓尚未起中文名"的清单里。
+#   * 即使线上表里有数据, `Load()` 也**没有任何调用点**(入口③被注释) ⇒ `MorphMap` **永远为空**
+#     ⇒ 即使 ④ 的 gossip 分派被恢复, `AddGossip()` 也只会发出**空菜单**。
+#   * `CharInfoMap` 同理: 唯一填充点 `UpdateCharInfoMap()` 的唯一调用点在
+#     **被注释的** `MorPlayerScript::OnLogin`(`Morph.cpp:367  //sMorph->UpdateCharInfoMap(player);`)
+#     ⇒ `CharInfoMap` **永远为空** ⇒ `Reset()` 的 `if (iter != CharInfoMap.end())` **永不成立**
+#     ⇒ **"复原"功能从设计上就从未可能工作**(见七⑦)。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、判据 1: 新核心**已覆盖核心效果**, 但旧 Morph 有 **5 项内核没有的增量**
+# --------------------------------------------------------------------------------------------------
+#   ★ **内核自带完整 morph 命令组**(`src/server/scripts/Commands/cs_modify.cpp:71-76`):
+#       `.morph target <displayId>` → `SetDisplayId(displayId)`            (`:832-847`)
+#       `.morph reset`             → `Unit::DeMorph()`                     (`:850-864`)
+#       `.morph mount <displayId>` → 改 `UNIT_FIELD_MOUNTDISPLAYID`        (`:866-879`)
+#     其中 `Unit::DeMorph()`(`Unit.cpp:4539`)= `SetDisplayId(GetNativeDisplayId())` —— 一行。
+#     另有 `.modify scale`(`:488`)/ `.modify gender`(`:921`)/ `.modify customize` 覆盖 scale 与外观。
+#   ⇒ **核心效果(换模型 + 复原)完整覆盖**。
+#
+#   ★ 但旧 Morph 有 **5 项内核没有的增量**(所以**不能**简单说"纯退化型"):
+#     ① **DB 驱动的变形目录 + gossip 选择**(`_morph` 表 → 每个 morph 一个 gossip 条目);
+#     ② **限时自动复原**(借 DUMMY aura 的 duration 当计时器; `OnRemove` 里 `GetDuration() < 1`
+#        ⇒ `DeMor()`, 否则把剩余时长写回 `SetMorphDuration`);
+#     ③ **同时改 5 个人物外观字节**(skin/face/hair/haircolor/facialhair) —— 相当于"变形顺带理发";
+#     ④ **scale 一起改**;
+#     ⑤ **按 guid 的内存态持久化**(`CharInfoMap` 存原始外观, 供 `Reset()` 写回)。
+#   ★ 这 5 项**全部可表达**(不是"不可表达"): 新核心有 `SetByteValue(PLAYER_BYTES, …)` /
+#     `SetUInt32Value(UNIT_FIELD_BYTES_0, …)` / `SetNativeDisplayId` / `SetObjectScale` /
+#     `RegisterSpellScript`(`ScriptDefines/SpellScriptLoader.h:88`, 现代 AuraScript 注册方式) /
+#     gossip 走 `ScriptedGossip` 或 framework MainFunc; 且 **`SENDER_MORPH = 9003`
+#     在新框架键空间空闲**(已核 `MainFunc.cpp` / `CommonFunc.h` 无 9002-9004)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、★ 定案依据 = **"复刻关闭态"**(技能里的既有判据)
+# --------------------------------------------------------------------------------------------------
+#   > 旧核心**从未启用**的功能 ⇒ **逐字复刻关闭态才是正确做法**
+#   > ("顺手打开"是**运营决策**, 不是迁移)。
+#
+#   ★ 本序位比序位 70/71 更干净: **没有任何"迁过来就能用"的东西** ——
+#     6 个入口 5 个注释, 唯一活的那个(`.morph`)语义已失效; `MorphMap`/`CharInfoMap` 永远为空。
+#   ⇒ 若运营想要那 5 项增量, 那是**新功能开发**(见八), **不是迁移**。
+#   ★ 与序位 74(用户取舍)的区别: 74 是"**完整可用**、上游不覆盖" ⇒ 取舍压力大;
+#     本序位是"**从未启用**" ⇒ 取舍压力小得多(线上玩家从来没有过这个功能, 不迁 = 维持现状)。
+#
+# --------------------------------------------------------------------------------------------------
+# 七、旧核心缺陷(14 处, 留证不修)
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **`UpdateCharInfoMap()` 的唯一调用点在注释里**(`Morph.cpp:367`) ⇒ `CharInfoMap` 永远为空
+#        ⇒ `Reset()` 永不生效 ⇒ **"复原"从未可能工作**。
+#   ② ★★ **`Mor()` 的 `switch (displayId)` 只映射 22 个"玩家模型" displayId**(`:156-240`) ——
+#        未命中时 `race = 0; gender = 0;` ⇒ 把玩家 **race 字节写成 0(无效种族)**。
+#        而"变形成生物模型"正是 morph 系统的**主要用法** ⇒ 该分支**必然命中**。
+#   ③ ★ **`Mor()` 直接改 `UNIT_FIELD_BYTES_0` 的 race 字节**(`:242-246`) ⇒ 玩家 race 被改成**假种族**,
+#        与核心 race 状态不一致(按 race 判定的技能/坐骑/装备/任务会错乱)。`Reset()` 同理写回(`:279-283`)。
+#   ④ ★ **`Mor()` 的提前 return 造成状态不一致**(`:144-145`):
+#        `if (displayId == player->GetDisplayId()) return;` ⇒ **scale 与 5 个外观字节都不生效**,
+#        但调用方 `Action()` 已经把 `SetMorphId`/`SetMorphDuration` 写进去了 ⇒ 记着"已变形"却没变。
+#   ⑤ ★ **`MorphTemplate::scale` 是 `float` 但 `Load()` 用 `GetUInt32()` 读**(`Morph.h:7` vs `:25`)
+#        ⇒ **float 截断**(1.5 → 1, 0.8 → 0)。
+#   ⑥ **`Load()` 里 5 个 `uint8` 字段用 `GetUInt32()` 赋值**(`:27-31`) ⇒ >255 的数据静默截断。
+#   ⑦ **`MorphMap.insert()` 而非 `operator[]`**(`:32`) ⇒ **重复 id 静默保留旧行**(同序位 72 的缺陷)。
+#   ⑧ **`CharInfoMap` / `MorphMap` 是文件级全局 + 完全无锁 + 按 guid 累积从不清理**
+#        ⇒ 内存泄漏 + 跨线程竞争(因功能是死的, 无实际影响)。
+#   ⑨ ★ **`.morph <id>` 完全忽略 `<id>`**(`CustomCommand.cpp:1775-1780`):
+#        `int32 morphId = atoi(args);` 赋值后**从未使用**, 两行 `sMorph->` 调用被注释
+#        ⇒ `.morph 1` 与 `.morph 99999` **行为完全相同**。
+#   ⑩ **`AddGossip()` 用 `iter->first + SENDER_MORPH` 当 action id**(`:295`) ⇒ action 与 morphId
+#        强耦合, morphId 很大时**越界风险**; 且 `Action()` 里 `action - SENDER_MORPH` 反向还原。
+#   ⑪ **`#pragma execution_character_set("utf-8")`**(`:1`) ⇒ MSVC 专有 pragma(跨平台需删)。
+#   ⑫ ★ **`sMorph` 宏被注释且全仓无其它定义**(`Morph.h:61`) ⇒ **取消任何一处注释都编不过**
+#        ⇒ "复活"不是"去掉几个 `//`"那么简单(这也是一条**独立的死亡证据**)。
+#   ⑬ ★ **`MORPH_SPELLID = 8` 是存量法术 ID, 且 `spell_dbc` 里无 id=8 覆盖**
+#        (新核心 4775 行 / 旧核心 4619 行, `(8,` 元组 **双向 0 命中**) ⇒ 该法术的 AuraType
+#        是否为 `SPELL_AURA_DUMMY` **无法从仓库确认**(`data/dbc` 不在仓库)
+#        ⇒ 即使取消注释 AuraScript, 注册条件 `EFFECT_0, SPELL_AURA_DUMMY` 也**可能永不命中**
+#        ⇒ **又一条潜在断链**(证据强度弱, 需线上 DBC 才能定)。
+#   ⑭ **`spell_morph` 在 `spell_script_names` 里也无绑定**(全仓只出现在注释里)
+#        ⇒ 即使脚本注册了, 数据侧也没把法术 8 挂上去。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、若将来想要那 5 项增量 —— **这是新功能开发, 不是迁移**
+# --------------------------------------------------------------------------------------------------
+#   旧代码 **100% 是注释**, **没有一行可搬** ⇒ 只能按新核心写法重做(估 150-250 行):
+#     * 变形目录: 世界库建 `_变形_目录`(中文表名+中文列名) —— ⚠️ 与 `_morph` 同族的
+#       `CONVENTIONS.md:428` 登记要一并更新;
+#     * 选择入口: 二选一 —— **gossip**(`ScriptedGossip.h` 的 `AddGossipItemFor`/
+#       `SendGossipMenuFor`)或 **framework MainFunc 接缝**(`sMF->RegisterHandler`/
+#       `RegisterSender`; ★ **`SENDER_MORPH = 9003` 在新键空间空闲**, 可直接沿用);
+#     * 限时复原: `AuraScript` + `RegisterSpellScript`(`SpellScriptLoader.h:88`),
+#       或干脆用 `EventMap` 定时(更简单, 不必碰法术);
+#     * 外观改写: `SetByteValue(PLAYER_BYTES, …)` / `SetUInt32Value(UNIT_FIELD_BYTES_0, …)` /
+#       `SetObjectScale` / `SetDisplayId` / `SetNativeDisplayId` —— **全部已核存在**;
+#     * 复原: ⚠️ **不要**照抄旧 `CharInfoMap`(按 guid 累积、无登出清理、无锁);
+#       应按序位 48 的判据选**模块自管表 + 缓存层**, 并补 `OnPlayerLogout` 清理。
+#   ⚠️ **同时必须避开七的 ②③④** —— 这三条是"改外观"这类功能最容易踩的坑:
+#     **别把 race 字节写坏**(改用 `SetDisplayId` 就够, 不要动 `UNIT_FIELD_BYTES_0`)、
+#     **别在提前 return 前写状态**。
+#
+# --------------------------------------------------------------------------------------------------
+# 九、本序位确立/强化的判据(4 条)
+# --------------------------------------------------------------------------------------------------
+#   ① ★★ **用仓库里的 commit diff 核实"是否从未启用"** —— 若仓库里有 `commit-<sha>` 之类的
+#      `git show` 转储, 且目标文件在该 diff 里是 **`new file mode` + `--- /dev/null`**,
+#      而加入的内容**已经是注释态**(`+//…`), 且**没有对应的 `-…` 删除行**
+#      ⇒ **"出生即关闭"**, 比"双断链"更强的证据。
+#      判法: `grep -c "^-class X"` / `grep -c "^-void AddSC_X"` / `grep -c "^-#define sX"` **全 0**。
+#   ② ★★ **"入口活着" ≠ "功能活着"** —— 逐入口清单里**唯一没被注释的那个**也要打开**函数体**看:
+#      本序位 `.morph <id>` 注册在、但**体被掏空**(参数被忽略)。这是序位 68"断在消费者的调用者"
+#      的**变体**: **断在入口自己的函数体里**。
+#   ③ ★ **"取消注释也编不过"是独立的死亡证据** —— 判"注释态代码能否复活"时, 要查它依赖的
+#      **宏 / 符号**是否还在(本序位 `sMorph` 宏被注释且全仓无其它定义 ⇒ 去掉 `//` 也编不过)。
+#   ④ ★ **"存量 ID 当触发器"会带来可验证性缺口** —— 用**存量**法术/物品 ID 当触发器时,
+#      要核 `spell_dbc`/`item_template` 里有没有**覆盖**; 若没有, 该 ID 的真实属性
+#      (如 AuraType 是否 `SPELL_AURA_DUMMY`)**无法从仓库确认**(`data/dbc` 不在仓库)
+#      ⇒ 结论要标"证据强度弱", 别写成"一定不触发"。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、校验结果 + 下一个序位
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * `verify_module.py modules/mod-zh-misc` 预期 7 项全通过(未新增文件, 与序位 73-77 同基线)。
+#   * **红线**: `find src data/sql -type f -mmin -N` 必须为空(本序位不碰核心)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性待办)。
+#
+#   79 `Fix`(修补集) —— §7.1 标注"**逐条核对新版核心内置后删除**"。
+#   ★ 这是 B8 的**最后一个序位**, 且形态与前面都不同: 它不是"一个功能", 而是一个**补丁集合**。
+#   ⚠️ 动手前必做:
+#     ① 先 `ls` 出 `Custom/Fix/` 到底有几个文件、各改了什么(可能是若干核心文件的小修);
+#     ② 对**每一条**修补, 判"新核心是否已内置"(这是判据 1 的**批量应用** —— 但要**逐条**判,
+#        不能因为"大部分已内置"就整目录定案);
+#     ③ ★ 按序位 77 的新判据: §7.1 的"**逐条核对**"这四个字**本身就是一个待验命题** ——
+#        它假设了"每条都能被核对", 若存在**无法核对**的条目(缺上下文/缺数据), 要单独标出来;
+#     ④ 若某条修补**新核心没有内置**, 则它属于"旧核心缺陷的修复" ⇒ 按红线 4, **要么在模块里补,
+#        要么写清"该缺陷在新核心是否仍然存在"** —— 不能默默丢掉。
+#   ✅ 上述勘察指引已于 2026-09-21 兑现(勘察结果见下面的序位 79 节); 原文**保留作历史**。
+# ==================================================================================================
+
+# ★ 序位 79 `Fix`(核心修补目录) —— **已勘察, 用户指示先跳过**(2026-09-21) ⇒ 处置待定
+# ==================================================================================================
+#
+# 零源码、零 SQL。本模块**不新增任何文件**, 进度仍是 6/13。
+# ★ 本节写成**勘察记录 + 可恢复说明书**(延续序位 74/75/77/78 的写法): 后人读完第一·二·三节就
+#   知道这个目录是什么、它想修什么、以及"若真要处置"该往哪个方向走。
+# ⏸ **未定案** —— 与序位 76 `Faker` 同款处置(用户指示跳过)。**不要**把它当成"已定案不迁移"。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、先纠正 §7.1 的规模假设: `Custom/Fix/` **只有 1 个文件**
+# --------------------------------------------------------------------------------------------------
+#   §7.1 把它描述成"**修补集**"("逐条核对新版核心内置后删除"), 暗示是**若干条**核心小修。
+#   实测 `xiaohuaiazcore/src/server/scripts/Custom/Fix/` 下**只有一层子目录 + 一个文件**:
+#
+#     Custom/Fix/Quest/QuelDelar.cpp      1027 行 (GBK), 4 个脚本
+#
+#   ⇒ §7.1 的"**逐条核对**"**这四个字是假命题**(正是它自己警告的那类待验命题):
+#     这里**没有"若干条"**, 只有**一个功能** —— 所以"逐条核对"退化成"**这一个功能怎么处置**"。
+#   ★ 教训: **目录名/文档描述给出的"规模假设"也要核** —— 若按"修补集"的思路去准备,
+#     会白准备一套"批量核对"的方法论(判据 1 的批量应用), 而实际只需处理一个文件。
+#
+# --------------------------------------------------------------------------------------------------
+# 二、★★ 目录名 `Fix` 的由来: fork 把**上游的脚本注释掉后自己重写**
+# --------------------------------------------------------------------------------------------------
+#   旧核心 `src/server/scripts/EasternKingdoms/zone_isle_of_queldanas.cpp`:
+#
+#     :452-478   /* class spell_bh_cleanse_quel_delar : public SpellScriptLoader { … } */  ← 整段注释
+#     :689       //new spell_bh_cleanse_quel_delar();                                       ← 注册也注释
+#     :688       new npc_bh_thalorien_dawnseeker();        ← 这个是**活的**
+#     :690       new npc_grand_magister_rommath();         ← 这个是**活的**
+#
+#   而 fork 在 `Custom/Fix/Quest/QuelDelar.cpp` 里**写了自己的 `spell_bh_cleanse_quel_delar`**
+#   (同名!)并在 `AddSC_queldelar()` 里 `new` 出来 ⇒ **顶替了上游那个被注释的位置**。
+#   ⇒ **`Fix` 这个名字的含义 = "修上游的 Quel'Delar 事件"**(作者认为上游版有问题, 所以注释掉重写)。
+#   ★ 这是一个**新形态的信号**: **目录名本身就是线索** —— `Fix` / `Patch` / `Workaround` 之类
+#     命名通常意味着"作者认为上游有 bug" ⇒ 勘察时要**先找"上游对应物是否被注释掉"**。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、它想修的两个事件(fork 版 vs 上游版, 逐项对照)
+# --------------------------------------------------------------------------------------------------
+#   事件 A —— **寻晨者事件**(萨洛瑞安·寻晨者, Thalorien Dawnseeker)
+#     上游版: `npc_bh_thalorien_dawnseeker`(在 `zone_isle_of_queldanas.cpp`)
+#     fork 版: `npc_thalorien`(在 `Custom/Fix/Quest/QuelDelar.cpp`)
+#     ⇒ ★★ **同一个事件**: NPC 集合与坐标**几乎逐一对应**
+#        - 寻晨者战斗点: 上游 `MovePoint(0, 11779.30f, -7065.43f, 24.92f)`
+#                        fork `MovePoint(0, 11777.6f, -7063.79f, 24.7945f)`
+#        - BOSS: 上游 `NPC_MORLEN_COLDGRIP` @ `11766.70, -7050.57` / fork `37542` @ `11759.3, -7052.25`
+#        - 小怪: 上游 `NPC_SCOURGE_ZOMBIE` / `NPC_GHOUL_INVADER` / `NPC_CRYPT_RAIDER`
+#                fork `37538` / `37539` / `37541`   ← **同一批 entry**
+#        - 技能: 上游 67541/67542/57846 / fork 同款(见文件头 SQL 注释里的 SAI)
+#        - 击杀信用: 上游 `NPC_THALORIEN_KILL_CREDIT = 37601` / fork `KilledMonsterCredit(37601, 0)`
+#     ⇒ **实现方式不同**:
+#        | | 上游版(新核心) | fork 版 |
+#        |---|---|---|
+#        | 调度 | `EventMap` + `events.ScheduleEvent(…, 5s)` | 手写 `_Timer` / `_Phase` 状态机 |
+#        | 对白 | `Talk(SAY_INTRO_0 + n)`(走 `creature_text`) | `MonsterSay("…")` **硬编码中文** |
+#        | 移动 | `MoveCharge` / `MovePoint` + `waypoint` | `MovePoint` **硬编码坐标** |
+#        | 卫兵 | `SunwellDefenderPos[]` 数组 | `ThalorienNPCPos[16]` 数组 |
+#        | 触发 | `SetData(1,1)`(由 37552 的 SAI 发) | gossip"检查遗骸" → `BeginScene()` |
+#     ⇒ 结论: fork 版是**同事件的"手写重写"**, 不是新功能。
+#
+#   事件 B —— **净化奎尔德拉**(Purification of Quel'Delar, 太阳之井)
+#     上游版: `spell_bh_cleanse_quel_delar` + `npc_grand_magister_rommath`
+#     fork 版: `spell_bh_cleanse_quel_delar`(同名, **实现不同**) + `npc_queldelar_sunwell_plateau`
+#     ⇒ ★★ **同一个事件, entry 集合完全一致**:
+#        上游 `GO_QUEL_DELAR = 201794` / fork `GO_QUEL_DANAR = 201794`
+#        上游 `NPC_SUNWELL_HONOR_GUARD = 37781` / fork `NPC_QUEL_GUARD = 37781`
+#        上游 `NPC_ROMMATH = 37763` / `NPC_THERON = 37764` / `NPC_AURIC = 37765` / `NPC_GALIROS = 38056`
+#        fork    `NPC_ROMMATH = 37763` / `NPC_THERON = 37764` / `NPC_AURIC = 37765` / `NPC_TRIGGER = 38056`
+#        (上游还有 `NPC_SUNWELL_VISUAL_BUNNY = 37000`; fork 用 `37746`"太阳之井施法假人")
+#     ⇒ **实现方式不同**: 上游靠 `npc_grand_magister_rommath` 一个 `NullCreatureAI` +
+#        `DoAction(-1)` + 13 个 `EventMap` 事件; fork 靠 `npc_queldelar_sunwell_plateau` 一个
+#        `ScriptedAI` + 手写 15 个 `_Phase` + **硬编码 50+ 个 NPC 召唤坐标**。
+#
+#   事件 C —— **fork 独有**: `npc_sunwell_warder`(太阳之井荣誉守卫)
+#     "带我去太阳之井" gossip ⇒ `TeleportTo(580, 1728.5, 709.219, 71.1905)` + `SetPhaseMask(2048)`。
+#     ★ 上游**没有**这个(上游靠任务链正常流程到太阳之井) ⇒ 这**是**一条真实增量。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、可达性: 判据 11 **第九次正面印证**, 但**接线只接了一半**
+# --------------------------------------------------------------------------------------------------
+#   ① `AddSC_queldelar()` —— **真注册**(`ScriptLoader.cpp:233` 声明 + `:971` 调用, 函数体 4 个 `new`)
+#      ⇒ 4 个脚本类**全部被构造**。★ 与序位 70"双断链"、序位 78"出生即关闭"都不同。
+#
+#   ② **新核心的上游链路是完整闭合的**(逐环已核):
+#        `37552`(寻晨者遗骸)的 **SAI**: gossip select(62) → `action 72` 关菜单 → `action 45`
+#          (**`SMART_ACTION_SET_DATA`**) `param1=1 param2=1`, **目标 = 附近 37205**
+#          (`data/sql/base/db_world/smart_scripts.sql:37722`)
+#        `37205` → `ScriptName='npc_bh_thalorien_dawnseeker'`(`creature_template.sql:28610`)
+#          → `SetData(1,1)` → `setActive(true)` + `SetVisible(true)` → 事件开跑 → 打完
+#          `KilledMonsterCredit(37601)`
+#        `37763` → `ScriptName='npc_grand_magister_rommath'`(`creature_template.sql:29064`)
+#        `spell_script_names` 绑 `70477` / `70548` → `spell_bh_cleanse_quel_delar`(`:2416` / `:2428`)
+#      ★ 旧核心的 `37552` SAI 与 `37205` 绑定**完全相同**(`smart_scripts.sql:29590-29592` /
+#        `creature_template.sql:28622`) ⇒ **上游版在旧核心也是接线的**。
+#
+#   ③ **fork 侧只接了一半**:
+#        脚本                                    脚本名已注册?  数据侧绑定?              结论
+#        ----------------------------------------------------------------------------------------------
+#        `spell_bh_cleanse_quel_delar`           ✅            ✅ 70477/70548           **唯一真接线**
+#        `npc_queldelar_sunwell_plateau`         ✅            ❌ **零绑定**             **断**
+#        `npc_thalorien`                         ✅            ❌ **零绑定**             **断**
+#        `npc_sunwell_warder`                    ✅            ❌ **零绑定**             **断**
+#
+#      ⇒ ★★ **"半接线"**: 唯一活着的那个 spell 脚本, 它的 `OnEffect` 是
+#        `caster->FindNearestCreature(NPC_TRIGGER=38056, 200.0f)` → `CAST_AI(fork 的 AI, …)`
+#        → `BeginScene()`。但 `38056`(司库嘉立洛斯)在新旧核心都是
+#        `AIName='NullCreatureAI'` + `ScriptName=''`(`creature_template.sql:29235` / `:29246`)
+#        ⇒ **`CAST_AI` 返回 nullptr ⇒ 静默什么都不发生**。
+#      ⇒ 与序位 78"入口活着 ≠ 功能活着"**同族但不同**: 那是**体被掏空**, 这是**下游目标没接线**
+#        —— 更隐蔽, 因为 spell 脚本本身**逻辑完整、也真的被调用了**。
+#
+#   ④ ⚠️ **`npc_thalorien` 是"结构性不可绑"**: 它想绑 `37552`(见文件头注释里的
+#      `UPDATE creature_template SET ScriptName="npc_thalorien" WHERE entry=@ENTRY;`,
+#      `@ENTRY := 37552`) —— 但**新旧核心的 `37552` 都是 `AIName='SmartAI'` + `ScriptName=''`**
+#      ⇒ 那条 UPDATE **从未被应用**(且它在 `.cpp` 的 `/* */` 注释块里)。
+#      而 `37205` **已被上游 `npc_bh_thalorien_dawnseeker` 占用**(一个 entry 只能有一个
+#      `ScriptName`)⇒ fork 的 `npc_thalorien` **永远绑不上任何生物**。
+#
+#   ⑤ ⚠️ **证据强度「弱」的诚实边界**(判据 15 修正版): 以上是**仓库内**的绑定情况。这类
+#      "文件头注释里贴 SQL"的 fork 惯例, 很可能**线上手工执行过**那些注释里的 UPDATE
+#      ⇒ 不能仅凭"仓库零绑定"就断言"线上从未生效"。**必要时该问就问**(见第八节)。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、判据 1: 新核心**已内置且更现代**
+# --------------------------------------------------------------------------------------------------
+#   两个事件在新核心**都有等价物**, 且都是**现代写法**(`EventMap` + `Talk()` + `MoveWaypoint` +
+#   `RegisterSpellScript` + `DoAction`/`SetData` 驱动), 而 fork 版是**手写 `_Timer`/`_Phase`
+#   状态机 + `MonsterSay` 硬编码中文 + 硬编码坐标**。
+#   ⇒ 若按判据 1(内核已内置)处置, 结论会是"**不迁移**"。
+#
+#   ★ 但 fork 版有**一条真实增量**: `npc_sunwell_warder`(第三节"事件 C") —— 上游没有的
+#     "传送去太阳之井" gossip。⚠️ 不过它的实现是 `SetGameMaster(true)` + `TeleportTo` +
+#     `SetGameMaster(false)` —— **借 GM 权限绕过传送限制**, 属"hack 式实现"(见七②)。
+#   ⇒ 按序位 74 的"退化型 / 改造型"分型: 本序位 **≈ 退化型 + 1 条小增量** ⇒ 不是纯粹的退化型。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、★ 若要处置, 三条路径(可恢复说明书)
+# --------------------------------------------------------------------------------------------------
+#   (a) **不迁移**(推荐倾向): 上游两事件已内置且更现代 ⇒ 玩家用官方任务链即可拿到奎尔德拉。
+#       代价: 失去 `npc_sunwell_warder` 那条"传送去太阳之井"的便利(可用 GM 命令替代)。
+#   (b) **只重做"传送 gossip"这一条增量**: 新核心写法, 约 30-50 行(gossip + `TeleportTo` +
+#       `SetPhaseMask`)—— 这是**新功能开发**, 不是搬运。⚠️ 别抄 `SetGameMaster` 那个 hack。
+#   (c) **搬旧代码**(不推荐): 1027 行里 3/4 是上游事件的重复实现; 且要改 4 个脚本名冲突
+#       (与上游 `spell_bh_cleanse_quel_delar` **同名**, 新旧核心都注册 ⇒ 会撞名)。
+#
+#   ⚠️ 三条路径**都需要运营先回答**: 线上到底有没有用过这个 `Fix` 版?
+#      (若没用过 ⇒ 直接走 (a); 若用过且玩家依赖那条传送 ⇒ 走 (b)。)
+#
+# --------------------------------------------------------------------------------------------------
+# 七、旧核心缺陷(留证不修)
+# --------------------------------------------------------------------------------------------------
+#   ① **脚本名与上游同名**(`spell_bh_cleanse_quel_delar`) —— 上游那个被注释掉了才没撞, 属
+#      "靠注释规避 ODR 冲突"(两个同名 `SpellScriptLoader` 类 + 同名 `SpellScript` 嵌套类
+#      若同时编译 = **ODR 违反**)。
+#   ② `npc_sunwell_warder::OnGossipSelect` 用 **`SetGameMaster(true)` → `TeleportTo` →
+#      `SetGameMaster(false)`** 绕过传送校验 —— hack 式实现; 且**中途若抛异常/GM 标志泄漏**
+#      会让玩家保持 GM 状态。
+#   ③ `npc_sunwell_warder::OnGossipSelect` 里 `player->SetPhaseMask(2048, true)` ——
+#      **硬编码相位掩码**, 与 SQL 里 `phaseMask='2048'` 靠"约定"对齐(无常量、无注释)。
+#   ④ `npc_queldelar_sunwell_plateauAI::MoveInLineOfSight` 里
+#      `oss << … << who->GetName() << "。"` —— **未判空** `who`(虽 `ScriptedAI` 保证非空,
+#      但同文件其它地方一律判空 ⇒ 风格不一致)。
+#   ⑤ `GuardAction(0)` 里 `guard->SetTarget(_player)` —— **裸 GUID 当 `SetTarget` 参数**;
+#      而 `GuardAction(1)` 里是 `guard->SetTarget(0)` ⇒ 类型/语义混用。
+#   ⑥ `SummonedMovementInform` 里 `Unit* target = ObjectAccessor::GetUnit(*me, summon->GetTarget());`
+#      → `summon->SetFacingToObject(target);` —— **未判空** `target`。
+#   ⑦ `npc_queldelar_sunwell_plateauAI` 的 `_guards` 在 `Reset()` 里被 `DespawnOrUnsummon(0)`
+#      遍历, 但 `_summonmap` **从不清理** ⇒ 长期运行会**缓慢泄漏**(每个实例一份)。
+#   ⑧ `MoveInLineOfSight` 里**一次硬召唤 50+ 个 NPC + 2 个传送门 GO** —— 无节流、无上限;
+#      且 `_Phase++` 后**不复查** `_Phase != 0` 的早退条件是否仍成立。
+#   ⑨ `spell_bh_cleanse_quel_delar::OnEffect` 里 `CAST_AI` 失败时**静默**(见四③)
+#      —— 旧核心缺陷, 但**不修**(因为整个序位挂起)。
+#   ⑩ `npc_thalorien::OnGossipHello` 里 `if (player->GetQuestStatus(24563) == QUEST_STATUS_INCOMPLETE
+#      || player->GetQuestStatus(24535) == …)` —— **裸任务 ID**(无常量、无注释)。
+#   ⑪ 文件头**大段 SQL 在 `/* */` 注释里**(约 500 行) —— "文件即说明书"的反面: 真正的接线 SQL
+#      **不可执行**, 靠人手工抄 ⇒ 极易漏(本序位正是"漏了"的实例, 见四③)。
+#   ⑫ `ThalorienNPCPos[16]` 与 `ThalorienNPCPos[12..15]` 的**复用**(既当"BOSS 位置"又当
+#      "小怪波次位置")靠**下标魔数**表达 —— 无命名。
+#
+# --------------------------------------------------------------------------------------------------
+# 八、运营待确认项(证据强度「弱」)
+# --------------------------------------------------------------------------------------------------
+#   1. **线上到底有没有用过这个 `Fix` 版?** —— 仓库内 3 个 creature 脚本**零绑定**,
+#      但文件头注释里贴了完整 SQL(很可能手工执行过)。**这是本序位唯一的决定性未知**。
+#   2. `spell_script_names` 里 `70477` / `70548` 绑的是 `spell_bh_cleanse_quel_delar` ——
+#      新旧核心都绑了。但**上游那个已被注释、fork 那个已注册** ⇒ 实际生效的是 **fork 版**。
+#      ⇒ 若线上确实在跑, 则"净化事件"的入口是 fork 版, 而它会**静默失败**(见四③)
+#      ⇒ 即"**线上玩家点了净化但什么都没发生**"。**这一条最值得问运营**。
+#   3. `38056` 的 `ScriptName` 线上是否被手工改成 `npc_queldelar_sunwell_plateau`?
+#
+# --------------------------------------------------------------------------------------------------
+# 九、校验
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**零源码、零 SQL** ⇒ `apps/import_module_sql.sh` 无需改动(两边仍是 25 == 25)。
+#   * `verify_module.py modules/mod-zh-misc` **7 项全通过**(未新增文件, 与序位 73–78 同基线)。
+#   * **红线**: `find src data/sql -type f -mmin -N` 为空(本序位不碰核心)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# --------------------------------------------------------------------------------------------------
+# 十、下一个序位
+# --------------------------------------------------------------------------------------------------
+#   ⏸ **79 已勘察、待定**; 76 `Faker` 亦**跳过待回头** ⇒ B8 的 13 个序位里, **仅剩这两个未处置**。
+#   下一步 = **回头补 76 `Faker`(机器人系统)** —— ⚠️ **必须从零勘察**(§6.2 方案 1 前提已被
+#   序位 75 证伪)。勘察要点见序位 75 节"七"与本文件序位 76 条目。
+#   ★ 另注(2026-09-24): **池内轨道**已启动 —— 序位 66 待分配池的 `World_chat.cpp` 里的
+#     `LoginAnnounce` 类已作为 **序位 80** 落地(见文末"★ 序位 80 登录广播")。
+#     池内剩余 9 个文件 + `World_Chat` 类仍待办。
+# ==================================================================================================
+
+
+# ==================================================================================================
+# ★ 序位 80 登录广播(LoginAnnounce) 落地留痕(2026-09-24)
+# ==================================================================================================
+#
+# 来源与定性
+# --------------------------------------------------------------------------------------------------
+#   * 本序位**不是** §7.1 的 67–79 之一, 而是"序位 66 `Other(拆分)`"待分配池里
+#     `World_chat.cpp`(158 活行)**的一部分** —— 该文件里有两个类:
+#       `World_Chat`(世界频道, 按门派分频道)   ← **仍待办**
+#       `LoginAnnounce`(登录广播)              ← **本序位**
+#     用户指示: "**只做登录广播**"(不做登出、不做首登)。
+#   * 编号依据: §7.1 的 B8 独立目录功能占 67–79; 池内文件"落地时登记序位" ⇒ 取**下一个空号 80**
+#     (已核: 全仓 `序位 80` / `|80|` 零命中)。`World_Chat` 落地时另取 81。
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   源文件: `xiaohuaiazcore/src/server/scripts/Custom/Other/World_chat.cpp`(**GBK 编码**, 199 行)
+#     :166-193  `class LoginAnnounce : PlayerScript` —— 三个 override:
+#         `OnLogin`(:167-174)      本序位迁移
+#         `OnFirstLogin`(:176-180) **不迁移**(死代码, 见 (4)a)
+#         `OnLogout`(:185-192)     **本次不做**(用户限定, 见 (4)b)
+#     :195-199  `AddSC_cs_world_chat()` = `new World_Chat(); new LoginAnnounce();`
+#
+#   侵入面: **零核心侵入** —— 全靠 `PlayerScript` 钩子 + 四个已存在的全局
+#     (`sWorld->SendGlobalText` / `sSwitch` / `sString` / `sCF`)。
+#   ⚠️ 但"零核心侵入"≠"新核心有等价物": `sWorld->SendGlobalText` 在新核心**已被上游删除**
+#      (全仓 `grep -rn SendGlobalText src/` 零命中) ⇒ 必须自己复刻一份。
+#
+# (2) 新核心落点
+# --------------------------------------------------------------------------------------------------
+#   旧核心出处                              新核心落点                                    状态
+#   ------------------------------------------------------------------------------------------------
+#   `PlayerScript::OnLogin`                 `PlayerScript::OnPlayerLogin`                 已迁移
+#     (`World_chat.cpp:167`)                  (核心调用点 `CharacterHandler.cpp:1121`;
+#                                             钩子枚举 `PLAYERHOOK_ON_LOGIN`;
+#                                             旧核心调用点 `CharacterHandler.cpp:1237`)
+#   `sWorld->SendGlobalText(text, NULL)`    本模块 `LoginAnnounce.cpp` 的                   已复刻
+#     (旧 `World.cpp:2580-2595`)              `BroadcastGlobalText()`(匿名命名空间内)
+#
+#   新落点: `src/Login/{LoginAnnounce.h, LoginAnnounce.cpp, LoginAnnounceHooks.cpp}`
+#     —— 沿用本模块"业务层 + 钩子层"的拆分惯例(与 67 / 69 / 72 一致)。
+#   注册: `src/ScriptLoader.cpp` 的 `AddSC_zh_misc_loginannounce()`(**不占任何注册表键**)。
+#
+# (3) 等价性核对(逐条)
+# --------------------------------------------------------------------------------------------------
+#   * **开关**: `sSwitch->GetOnOff/GetFlag(ST_LOG_IN)` ⇒ base 同名方法。两份 `Switch.cpp` 在
+#     `GetFlag` / `GetFlagByIndex` / `GetOnOff` / `GetValue` 上**逐字同构**(旧版只是把
+#     `sCF->SplitStr` 换成 base 内部的 `SplitStr` 自由函数)。`ST_LOG_IN = 25` 两侧同值同注释。
+#   * **文案**: `sString->GetText(CORE_STR_TYPES(STR_LOGIN))` ⇒ base `sString->GetText()`。
+#     `CORE_STR_TYPES` 枚举序与旧 `myString.h` **逐字相同** ⇒ `STR_LOGIN = 2`。
+#   * **显示名**: `sCF->GetPlayerTotalName(player, flag)` ⇒ base 同名方法。名类型表两侧一致
+#     (301/310/311 = VIP 文本/图标/图标+文本)。VIP 提供器由 mod-zh-chars 序位 41 注册
+#     (`VIP.cpp:652`) ⇒ 链路已就绪; 未注册时那三个名类型解析为空串(与旧"VIPVec 为空"等价)。
+#     ★ `flag` 是**竖线分隔的名类型串**(不是单个数字), 由 `GetPlayerTotalName` 逐个拼接。
+#   * **广播**: `sWorld->SendGlobalText(text, NULL)` ⇒ 本地复刻。旧实现 = `strdup` + 按 `\n`
+#     逐行 `LineFromMessage` + 每行一个 `CHAT_MSG_SYSTEM` 包 + `SendGlobalMessage(&data, NULL)`。
+#     新实现逐步照做, 只把 `strdup/free` 换成 `std::string`(RAII; `strtok` 需可写缓冲区)。
+#     `WorldSessionMgr::SendGlobalMessage`(`WorldSessionMgr.cpp:426-440`)与旧
+#     `World::SendGlobalMessage`(`World.cpp:2435-2449`)**逐字相同**。
+#     ★ 判据: **不用** base 现成的 `SendMsGToAll`(发 `AreaTriggerMessage`/`SMSG_NOTIFICATION`)
+#       或 `BroadcastScreenMessage`(发 `CHAT_MSG_RAID_BOSS_EMOTE` 屏幕中央大字)——
+#       呈现方式都不是"聊天框系统消息"。
+#     ★ 手法与序位 67 ServerAnnounce 复刻 `SendScreenMessage` 一致(单消费者本地复刻;
+#       第二个消费者出现再按 2026-09-20 的先例收敛到 base —— 候选 = 池内 `CampAttack`)。
+#
+# (4) 不迁移 / 本次不做的两项 —— 逐条留证
+# --------------------------------------------------------------------------------------------------
+#   a) `OnFirstLogin`(`World_chat.cpp:176-180`)**不迁移** —— 旧实现**是死代码**:
+#      函数体里对局部 `text` 有 3 次赋值(先 `Format(STR_LOGIN,…)`, 再按阵营
+#      `text = text + "\n" + Format(STR_LOGIN_A/H,…)`), 但**没有任何发送调用** ——
+#      既无 `SendGlobalText`, 也无 `SendNotification` / `SendAreaTriggerMessage` /
+#      `PSendSysMessage`。`text` 是局部变量, 函数返回即销毁 ⇒ **可观测行为 = 零**。
+#      ⇒ 按"**不发明旧核心没有的行为**"判据(先例: 序位 67 flag 3 生物刷新、序位 74 Boss)
+#        定案不迁移。迁它 = 把一段死代码变成新功能。
+#      ★ 复位判据: 形态应为**只发给本人**(`ChatHandler(player->GetSession()).SendSysMessage(text)`)
+#        而不是全服广播 —— 否则首登会与 `OnLogin` 的广播**重复成两条**刷屏。
+#        需运营先确认意图, 并补 `__提示文本` ID=3/4。
+#   b) `OnLogout`(`World_chat.cpp:185-192`)**本次不做** —— 用户明确限定"只做登录广播"。
+#      与 `OnLogin` 完全对称: `ST_LOG_OUT`(26) + `STR_LOGOUT`(ID=5) + 同一个
+#      `BroadcastGlobalText`。复位判据: `enabledHooks` 加 `PLAYERHOOK_ON_LOGOUT`
+#      + `LoginAnnounceHooks.cpp` 加一个 override + 补 `__提示文本` ID=5。
+#
+# (5) 缺陷
+# --------------------------------------------------------------------------------------------------
+#   **本次 0 条** —— `OnLogin` 只有 3 行, 逐条核对后无缺陷。
+#   ⚠️ 两条**不计入缺陷数**但登记:
+#     * `sString->Format` 返回 base 的**静态缓冲区**(`MyString.cpp:31 static char str[2048]`),
+#       **不是**序位 67 遇到的"返回局部数组地址"。本实现**立刻拷贝**成 `std::string`
+#       (同 `mod-zh-instance/Deadline.cpp:215`)。★ 本序位**比 Deadline 更要紧**: Deadline 跑在
+#       地图线程, 本钩子跑在**世界会话线程**且多玩家可同时登录。
+#     * 文案被当 **printf 格式串**(`vsnprintf`)—— 这是 `__提示文本` 的**既有契约**
+#       (`提示文本待导入.sql` 硬约束 2), 全项目 15+ 处都这么用 ⇒ **保持契约**, 不夹带改造。
+#
+# (6) 并发
+# --------------------------------------------------------------------------------------------------
+#   `PLAYERHOOK_ON_LOGIN` 跑在**世界会话线程**(不是地图线程), 多玩家可同时登录。
+#   本实现**零模块自管可变状态** —— 只读 base 两个容器(`SwitchVec` / `StringVec`)的内存快照
+#   + 发包 ⇒ 无数据竞争。(那两个容器由世界线程在启动 / `.reload config` 时整体换入, 只读。)
+#
+# (7) 数据库 / 运维前置 —— **缺任一项功能静默**
+# --------------------------------------------------------------------------------------------------
+#   本序位**零 SQL 建表**(不新增表, 不新增列) ⇒ `apps/import_module_sql.sh` **无需改动**
+#     (两边仍是 26 == 26)。
+#   但需要**两条运营数据**(都是世界库; 都是旧核心线上库本来就有的配置):
+#     A) `__通用配置` **ID = 25**(`ST_LOG_IN`)—— `参数` = `<名类型串>#<开关>`:
+#          例 `'311|60#1'` ⇒ `[VIP图标][VIP称号][名字]`; 写 `#0` 即关闭而**不用删行**。
+#          ⚠️ **没有这一行**时 `GetOnOff()` 返回 false ⇒ **默认不广播**。
+#     B) `__提示文本` **ID = 2**(`STR_LOGIN`)—— 1 个 `%s` 占位符。
+#          ⚠️ 缺失时 `GetText` 返回**空串且不记日志** ⇒ 玩家什么都看不到(不报错)。
+#   两条都已登记进仓库根 **`提示文本待导入.sql`**:
+#     * ID=2 放在**新增的 A' 段**(单独成段, 不动 A 段"38 行"的不变量);
+#     * ID=25 是**开关类**数据(归 base 建的 `__通用配置`), 见该文件 D 段末的说明与自查 SQL。
+#   ⚠️ 两张表都只在**世界服启动期**装载一次(`ModZhBaseLoader.cpp:20`)⇒ 改完**必须重启世界服**,
+#      `.reload config` **不管用**(它们不在 `DataLoader::LoadAll()` 里)。
+#
+# (8) 校验
+# --------------------------------------------------------------------------------------------------
+#   * `verify_module.py modules/mod-zh-misc` **7 项全通过**。
+#   * `apps/import_module_sql.sh` 挂载条数不变量未破(26 == 26; 本序位零 SQL 文件)。
+#   * `find src data/sql -type f -mmin -N` 为空(本序位不碰核心)。
+#   * **未编译验证 / 未开服冒烟**(全批次共性欠账)。
+#
+# (9) 测试要点
+# --------------------------------------------------------------------------------------------------
+#   见仓库根 `提示文本待导入.sql` 的自查 ④, 与 `FEATURE_MAP_AND_TEST_PLAN.md` §3.9 的
+#   "序位 80"条目。核心三步: ① 两行数据到位 ② **重启世界服** ③ 换号登录看聊天框系统消息。
+#
+# (10) 2026-09-24 补 —— "编译过了但游戏里没提示"的排障定案
+# --------------------------------------------------------------------------------------------------
+#   **背景**: 用户打包 `modules-0924-新增登录提示模块.zip`(14:34)编译通过、启动正常,
+#   但登录后聊天框**没有任何提示**。按要求**只在仓库内**逐字核对整条链路, 结论如下。
+#
+#   ★ 代码链路 **12 环全部核对通过**(逐环留证, 无一处需要改):
+#     ① 模块被纳入构建: `modules/CMakeLists.txt:266 ConfigureScriptLoader` 按目录名生成
+#        `Addmod_zh_miscScripts()`(把 `-` 换成 `_`)。
+#     ② `src/ScriptLoader.cpp:17/69` 声明 + 调用 `AddSC_zh_misc_loginannounce()`。
+#     ③ `LoginAnnounceHooks.cpp:39-41` 挂 `{PLAYERHOOK_ON_LOGIN}`;
+#        `PlayerScript.cpp:957-966` 证明**非空列表 = 只挂列出的钩子**。
+#     ④ 派发点 `PlayerScript.cpp:217 CALL_ENABLED_HOOKS(PlayerScript, PLAYERHOOK_ON_LOGIN, ...)`;
+#        `ScriptMgrMacros.h:72-74` 的 `EnabledHooks[hook]` 由 `AddScript` 按列表填充。
+#     ⑤ 核心触发点 `Handlers/CharacterHandler.cpp:1121 sScriptMgr->OnPlayerLogin(pCurrChar);`。
+#     ⑥ 开关枚举 `Switch.h:40 ST_LOG_IN = 25`;  ⑦ 文本枚举 `MyString.h:20 STR_LOGIN = 2`。
+#     ⑧ `Switch.cpp:39-139`(Load/GetOnOff/GetFlag)与旧核心同构。
+#     ⑨ `MyString.cpp:9-51`(Load/GetText/Format)同构。
+#     ⑩ `CommonFunc.cpp:560-654 GetPlayerTotalName` 名类型串逐项拼接正确。
+#     ⑪ 发包 `BroadcastGlobalText` ≡ 核心自带 `ChatHandler::SendGlobalSysMessage`
+#        (`Chat/Chat.cpp:196-204` 逐字同构)。
+#     ⑫ 投递 `WorldSessionMgr.cpp:426-440`(只对 `GetPlayer() && IsInWorld()` 发)。
+#
+#   ★ 定案: **失败点不在代码, 而在两条运营数据没到位** ——
+#     A) `__通用配置` ID=25: base 的建表文件 `mod_zh_base_world_switch.sql` **只建表不灌数据**
+#        (存量表, 内容由线上 dump 带入) ⇒ **全仓原本没有任何 ID=25 的 INSERT 脚本**
+#        (已核: 全仓仅 `vip_test_seed.sql:109` 有 ID=29 一处 `__通用配置` INSERT)。
+#        ⇒ 全新库/测试库上用户**没有现成 SQL 可执行** ⇒ 功能必然静默。
+#        ★ 已补: 在仓库根 `提示文本待导入.sql` 新增 **E 段**(`INSERT IGNORE ... (25, '311|60#1')`),
+#          并把该文件"段落一览"与自查 ② 同步更新。分段不变量仍成立(A=38 / A'=1 / B=11 / E=1)。
+#     B) `__提示文本` ID=2: 已在 A' 段, 但用户侧**未必导入过**这个手工文件。
+#     C) 两张表只在启动期装载一次 ⇒ 导完**必须重启世界服**。
+#
+#   ★ 顺带补的可观测性(新架构加的, 旧核心没有):
+#     `LoginAnnounce.cpp` 新增 `DiagnoseOnce()` —— 在**第一次**触发登录广播时打印一行
+#     `LOG_INFO("server.loading", ">> ... 序位 80 登录广播不生效。")`, 覆盖 A / B 两种情况。
+#     * 只打一次(原子标志), 成功路径**不打印** ⇒ 与既有 9 处模块诊断(`CharMod.cpp:146` 等)
+#       同一惯例(分类统一 `"server.loading"`, 文案统一 `>> \`X\` ... 不生效。`)。
+#     * **不在装载期打**: 本模块没有装载期, 数据由 base 在 `OnLoadCustomDatabaseTable` 装载,
+#       而**跨模块**同名钩子的先后顺序没有保证 ⇒ 装载期读到的可能是空容器, 会误报。
+#       登录钩子必然在装载之后 ⇒ 顺序无关。
+#     * 属"可观测性"而非"玩法行为": 不改发包内容 / 不改文案 / 不改开关语义。
+#     逐条理由见 `src/Login/LoginAnnounce.cpp` 文件头 **(8)**。
+#
+#   ★ 附: 本机 `build/` 目录(2026-08-06)的 CMake 配置里**只有 `mod-ale` / `mod-commonfunc`**,
+#     生成的 `ModulesLoader.cpp` 里 `Addmod_zh_*` **零命中** ⇒ 该目录**不是**本项目的构建目录
+#     (模块是 2026-09-15 之后建的)。用户实际流程 = 打包 `modules/` 上传到编译服务器。
+#     ⚠️ 谁要是在本机 `build/` 里直接 `make`, 必须先重跑 `cmake`, 否则新模块**不进构建**。
+#
+#   ★ 复查结果(本轮改动后): `verify_module.py modules/mod-zh-misc` **7 项全通过**;
+#     `import_module_sql.sh` 26 == 26;  `find src data/sql -type f -mmin -N` 为空。
+# ==================================================================================================
+
+# ★★ 2026-09-28 更正 —— 本文件上方三处结论已被 base 的热重载改动推翻
+# ==================================================================================================
+#   背景: 2026-09-28 批次给 `__通用配置`(Switch) 与 `__提示文本`(String) **补上了
+#   `.reload config`** 分支 —— `mod-zh-base/src/ModZhBaseLoader.cpp` 的
+#   `ZhBaseSwitch_WorldScript` / `ZhBaseString_WorldScript` 各 override 了
+#   `OnAfterConfigLoad(bool reload)`; 方案 = "原子换指针 + 旧表永不释放"双缓冲
+#   (见 `Switch.cpp` / `MyString.cpp`) ⇒ 地图线程读者零阻塞、零竞争。
+#
+#   ⇒ 本文件下列**旧结论作废**(原文保留以存历史, 但勿再据此行事):
+#     * `(6) 并发`(上方 :2776-2777) —— "只读 base 两个容器(`SwitchVec` / `StringVec`)的内存快照"。
+#       这两个名字**已不存在**: `SwitchVec` 收为 `Switch.cpp` 匿名命名空间的双缓冲;
+#       `StringVec` 改为 `MyString.h` 的 `std::atomic<TextTable*> _active` + 墓地。
+#       ⚠️ 本序位自身的结论**不变**(零自管可变状态 + 只做单次取值 ⇒ 安全), 且因双缓冲而**更强**。
+#     * `(7)`(上方 :2792-2793) —— "改完**必须重启世界服**, `.reload config` **不管用**
+#       (它们不在 `DataLoader::LoadAll()` 里)"。**已作废**: 这两张表现在**支持 `.reload config`**
+#       ⇒ 改配置后无需重启。(旧结论成立的原因是当时 base 未挂重载分支。)
+#     * `(9) 测试要点`(上方 :2805) 与 `(10) C)`(上方 :2837) —— 同一条"必须重启世界服"。
+#       ★ 现在**改配置**走 `.reload config` 即可生效。
+#       ⚠️ 但**首次建库导入**运营数据时, 重启一次更稳妥(等价且省心; 见下条)。
+#     * ⚠️ **不变的一条**: 缺表仍是致命的 —— 缺 `__通用配置` / `__提示文本` 会让 `Load()` 撞
+#       `[1146]`, 核心 `MySQLConnection` 直接 `LOG_FATAL + ABORT()` ⇒ **开不了服**。
+#       `.reload config` 只解决"表在、数据改了"这一种情形, 解决不了"表不存在"。
+#
+#   ⇒ 上述 3 处**只更正结论, 不改原文**(features.txt 为追加式留痕)。
+#     源码侧同步已就地改写: `LoginAnnounce.cpp` 文件头 (6)/(7) 两段。
+# ==================================================================================================

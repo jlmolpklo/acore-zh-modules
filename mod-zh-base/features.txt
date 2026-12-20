@@ -1,0 +1,547 @@
+# mod-zh-base 领域功能清单 (B0)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/inactive/dead-code)
+# 行顺序即推荐迁移顺序: 先 B0 后 B1, 批内按序位 (由简到繁, 依赖在前)。
+# active    -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# inactive  -> 未迁移, 目录暂不放入 src/;
+# dead-code -> 经用户确认全库无调用点, 不迁移。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数, 否则未定义符号导致链接失败
+#       (见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表/绝不 DROP)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#   无钩子枚举机制的基类(第二参数是脚本名): ItemScript / AllItemScript / AllCreatureScript /
+#   AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+#   ⇒ 本域 3 个 WorldScript 走"第二参数是脚本名"这条路(基类启用全部钩子);
+#     1 个 PlayerScript 显式列了 PLAYERHOOK_ON_BEFORE_SEND_CHAT_MESSAGE(见序位 4b)。
+#
+# ★ 占位符红线(全项目级, 2026-09-18 新增): 本仓**两套占位符体系并存** ——
+#   核心 ChatHandler 系(PSendSysMessage / SendNotification / SendAreaTriggerMessage …)走
+#   Acore::StringFormat ⇒ 用 `{}`;  而本模块自带的 CoreString::Format(const char*, ...)
+#   (MyString.h, vsnprintf 实现)走 `%`。写错**不会编译失败、也不报错**, 只是参数被丢弃、
+#   输出成字面量。本域已踩过一次(见"GM 命令"节的修复 (h))。审计脚本见 MIGRATION_PROGRESS §2.3.4。
+#
+# ★ B0 总纲: 本域是"地基", 不含任何业务玩法
+#   三类内容:
+#     ① 纯工具库  String(文本) / Switch(开关) / CommonFunc(基座 + 跨模块回调注册表)
+#     ② 数据加载  DataLoader(骨架 —— 旧 LoadAll 的 59 个 sXxx->Load() 已全部下放各模块)
+#     ③ GM 命令   ModZhBaseCommands(.text)
+#   ⇒ 后续每个批次都直接依赖这三类。**改这里的函数签名会影响全仓**, 动手前先全仓 grep。
+#   旧核心规模: String 234 / Switch 283 / CommonFunc 1686 / DataLoader 437 行(合计 2640);
+#   新模块:      String 244 / Switch 339 / CommonFunc 1399 / DataLoader 230 行(合计 2212)。
+#
+# ★ 本域统一的 hook 选择(与 B4 不同): 3 个 WorldScript 全挂 OnLoadCustomDatabaseTable
+#   (World.cpp:376, 启动期一次), 而旧核心挂 OnAfterConfigLoad(DataLoader.cpp:281,
+#   启动 + `.reload config` 都跑) ⇒ **`.reload config` 不再重载本域的表**(已知差异 ①)。
+#
+# ⚠️ 本文件 2026-09-18 由 9 行清单表补齐到与 B4 同详略度。内容以**源码为准**(逐函数核对过),
+#   不是抄 MIGRATION_PROGRESS.md; 两者如有出入, 以本文件 + 源码为准。
+
+# ---- 清单(机器可读, 勿改格式) -------------------------------------------------------------------
+String|-|B0|1|active
+Switch|String|B0|2|active
+CommonFunc|String,Switch|B0|3|active
+DataLoader|String,Switch,CommonFunc|B0|4|active (含子项 4b 聊天屏蔽词替换, 2026-09-18 补漏)
+Crypto(AES+RC4)|-|B0|5|dead-code (全库无调用点, 不迁)
+LoginCode|OpenSSL(自带)|B0|6|inactive
+AuthCheck|Crypto|B0|7|dead-code (空文件, 不迁)
+FunctionCollection|-|B0|8|dead-code (全部注释, 不迁)
+
+# ==================================================================================================
+# 序位 1 String —— 文本库   ✅ active
+#
+# 文件: src/String/MyString.{h,cpp}(182+62) / SQL: sql/base/mod_zh_base_world_string.sql(表 `__提示文本`)
+#
+# 旧核心侵入面 -> 落点:
+#   myString.cpp:7    双表名分支 `CONFIG_ZHCN_DB ? "SELECT ID,文本 FROM __提示文本"
+#                                          : "SELECT ID,TEXT FROM _string"`   (A) 固定取中文分支
+#   DataLoader.cpp:229  sString->Load()        (A) ZhBaseString_WorldScript::OnLoadCustomDatabaseTable
+#   DataLoader.cpp:214  //sFC->Load();         (旧核心自己已注释, 无对应)
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - `GetText()` 未命中返回 `""`(不是 nullptr); 线性查找、**同 ID 重复行取第一条**;
+#   - `Replace()` 的 `pos += b` 前进量是**替换串**长度(不是被替换串) —— 见序位 4b 的修复 (a);
+#   - `Format()` 走 `vsnprintf` ⇒ **`%` 占位符**(与核心 ChatHandler 系的 `{}` 不是一套, 见占位符红线);
+#   - `GetText()` 返回容器内 `std::string` 的 `c_str()`, `Load()` 里 `clear()` 后即失效 ——
+#     调用方都立即使用, 逐字保留。
+#
+# ---- 修复的旧核心缺陷(三段式: 旧行为 -> 修复 -> 影响面 + 回退) ----
+#   (a) 旧 `Format()` 把 `char str[2048]` 定义在**函数栈**上却返回其地址 ⇒ 悬垂指针(UB),
+#       调用方读到的可能是已被覆盖的栈内存(旧 myString.cpp:21-30)。
+#       修复: 改 `static char str[2048]`(MyString.cpp)。
+#       影响面: 纯增强。回退 = 去掉 `static`。
+#       ⚠️ 副作用: `static` 缓冲**非线程安全**(并发调用互相覆盖) —— 旧核心是"悬垂 + 非线程安全",
+#          现在是"稳定但非线程安全"。调用方均为世界/地图线程的文案拼接, 未见过并发;
+#          将来若发现串文案, 改 `thread_local` 即可。
+#
+# 数据表: 世界库 `__提示文本`(ID / 文本) —— 旧核心中文分支名 = 线上真实表名, 沿用、零迁移、不 DROP。
+#   英文侧 `_string` 不迁移(线上未使用)。
+#   ⚠️ `CORE_STR_TYPES` 枚举值必须与 `__提示文本`.`ID` 逐条对齐 —— 加新文案时两边一起改。
+#
+# ⚠️ 已知差异 ①: `Load()` 只挂 `OnLoadCustomDatabaseTable`(启动期一次) ⇒ **`.reload config` 不刷新**。
+#   旧核心挂 `OnAfterConfigLoad`(DataLoader.cpp:281), 该钩子启动 + `.reload config` 都跑。
+#   不复刻的原因: 恢复热重载要 `StringVec.clear()` + 重新 `push_back`, 而 `StringVec` 会被地图线程
+#   通过 `GetText()` 直接读 ⇒ 在线重载会产生**数据竞争**(旧核心本来就有这个 UB, 属"不修旧缺陷")。
+#   运维对策: 改文案后重启世界服; 或在需要实时值的调用方改走裸 SQL
+#   (与 MIGRATION_PROGRESS §5.5 的既有建议一致)。
+
+# ==================================================================================================
+# 序位 2 Switch —— 通用开关配置   ✅ active
+#
+# 文件: src/Switch/Switch.{h,cpp}(162+177) / SQL: sql/base/mod_zh_base_world_switch.sql(表 `__通用配置`)
+#
+# 旧核心侵入面 -> 落点:
+#   Switch.cpp:15  双表名分支 `CONFIG_ZHCN_DB ? "SELECT ID, 参数 FROM __通用配置"
+#                                          : "SELECT ID, param FROM _common_setting"`  (A) 固定取中文分支
+#   Switch.cpp:33-35  `sBattlegroundMgr->SetAnnounceData(bgquequeenable, bgquequeintervals)`
+#                  —— 旧核心的**自定义核心改动**(新核心没有 SetAnnounceData) ⇒ 无对应。
+#                  新核心已内置 `BattlegroundQueueAnnouncerUpdate`(官方队列公告) ⇒ 不再调用(见已知差异 ②)。
+#   Switch.cpp:56/71  `sCF->SplitStr(...)`  (A) 改为本文件匿名命名空间内的 `SplitStr`
+#                  —— 原因: CommonFunc 依赖 Switch, Switch 再依赖 CommonFunc 会**循环依赖**
+#                  (旧核心靠"同一编译单元"掩盖了这个问题)。
+#   Switch.cpp:71-77  用 `Tokenizer` 拆 `|`  (A) 新核心无 `Tokenizer` ⇒ 改 `SplitStr`
+#   DataLoader.cpp:209  sSwitch->Load()     (A) ZhBaseSwitch_WorldScript::OnLoadCustomDatabaseTable
+#
+# 保留的旧核心既有行为:
+#   - `GetFlag()` 只取 `#` **前**的第 0 段; `GetValue()` / `GetOnOff()` 取 `#` **后**的第 1 段;
+#   - `GetFlagByIndex()` 的越界判据是 `index > vec.size()`(**不是 `>=`**) ⇒
+#     `index == size()` 时仍取 `vec[index-1]`(即最后一个), `index > size()` 时返回 `vec[0]`。
+#     这是旧核心的 off-by-one, 但行为明确("取最后一个"), 且**全仓无任何调用点传 0**
+#     (`grep 'GetFlagByIndex\([^,]+, 0\)'` 命中 0) ⇒ 不存在 `vec[-1]` 越界读, 逐字保留;
+#   - `GetParam()` 未命中返回 `""`;
+#   - `Load()` 里 `PlayerTimeRewIntervals = atoi(GetFlagByIndex(ST_TIME_REW, 2)) * MINUTE * IN_MILLISECONDS`
+#     —— 第 2 段是"分钟";
+#   - 全局 `PlayerTimeRewType` / `PlayerTimeRewIntervals` / `AntiCheatType` 仍是**裸全局变量**
+#     (被其它模块直接 `extern` 读, 未收进类内) —— 属既有接口, 不重构。
+#
+# 数据表: 世界库 `__通用配置`(ID / 参数) —— 中文分支名 = 线上真实表名, 沿用、零迁移、不 DROP。
+#   英文侧 `_common_setting` 不迁移。
+#   ⚠️ `SwithTypes` 枚举值必须与 `__通用配置`.`ID` 逐条对齐。注意枚举里夹着
+#     `TOP_93..TOP_97` / `GVG_109..GVG_138` / `MY_DQ_*` 这些**按旧核心源码行号命名**的条目
+#     (值是 60-81 / 206-222) —— 不要重排、不要"整理"成连续值, 它们与线上库 ID 一一对应。
+#
+# ⚠️ 已知差异 ②: 旧核心 `Load()` 末尾会把 `ST_BG_QUEQUE_INTERVALS` 推给
+#   `sBattlegroundMgr->SetAnnounceData`(自定义核心改动)。新核心没有该接口 ⇒ 本模块**不再设置**,
+#   由新核心内置的队列公告机制接管。影响面: 战场队列提示间隔改由新核心配置项控制,
+#   `__通用配置` 里该 ID 的值在新架构下**不再生效**(表里留着不影响)。
+#
+# ⚠️ 已知差异 ①(同序位 1): `OnLoadCustomDatabaseTable` 不响应 `.reload config`
+#   ⇒ 改开关后需重启世界服。**这是本域影响面最大的一条** —— 运维习惯用 `.reload config` 刷开关。
+#   ⚠️ 且 `SwitchVec` 是裸全局 `std::vector`, 被多个模块在地图线程读 ⇒ 恢复热重载会引入数据竞争,
+#      因此**刻意不恢复**(见序位 1 的说明与 MIGRATION_PROGRESS §5.5 的"框架级配置缓存"条目)。
+#   ★ 2026-09-20 跨批清账: 本决策已被**推广成全项目的统一判据** —— 见 `MIGRATION_PROGRESS.md`
+#      §11.10(2): 给某模块补回 `.reload config` **当且仅当**"**有收益 且 不引入数据竞争**"。
+#      ⇒ **刻意不补**的: combat 21 ZoneAura / 25 CharMod / 26 CreatureMod 与 `mod-zh-items` 全域
+#        (容器被地图线程**无锁**读 ⇒ 补了是 UB) + combat 23 AntiFarm(数据源被刻意冻结 ⇒ 补了是空操作)。
+#      ⇒ **已补**的: economy 49–53 + combat 22 PetMod / 27 SpellMod + **chars 8 + instance 8**
+#        (`Load()` 自身加锁且**读者全在锁内**)。
+#      ⇒ 全域口径: 真正挂 `LOAD_CUSTOM` 的 32 个 WorldScript 中 **23 个已补 / 9 个刻意不补**,
+#        **未定案数 = 0**(见 §11.10(5) / §11.11)。
+#        ⚠️ `mod-zh-items` 的 5 个属"刻意不补", 但**与 base 这条决策同因** —— 该域 `src/` 内
+#          `mutex` 命中 **0** 处, 读者在物品创建/装备/用物品/拾取等**地图线程**热路径上。
+
+# ==================================================================================================
+# 序位 3 CommonFunc —— 基座(纯工具 + 跨模块回调注册表)   ✅ active
+#
+# 文件: src/CommonFunc/CommonFunc.{h,cpp}(245+1154) / 无自管表
+#
+# ★ 本序位不是"照搬", 而是**按零核心改动原则做的回调化重构**:
+#   旧核心的 CommonFunc 直接调用 `sHR->GetRate(...)` / `sVIP->GetLootRate(...)` /
+#   `player->SetCustomLootRate(...)` / `player->namePrefix` 等**其它领域模块**与
+#   **自定义 Player 字段**。新架构下这些依赖全部消失 ⇒ 改为**回调注册表**, 由各领域模块
+#   在自身 `Load()` 后注册(见 MIGRATION_FINAL §4 的"回调化"原则)。
+#
+# ---- 删除的旧函数(旧核心 1548 行 -> 新 1090 行, 净减 458 行) ----
+#   | 旧函数 | 去处 / 原因 |
+#   |--------|-------------|
+#   | `StartCamAttack()` + 全局 `CampAttackStartFlag` | 全库无调用点, 未迁 |
+#   | `GetExtraTalentPoints()` | 需 account 表列 ⇒ 属军衔域(序位 39) |
+#   | `GetTokenAmount` / `GetTotalTokenAmount` / `UpdateTokenAmount` | 积分 ⇒ 属经济域 |
+#   | `SetOnlineRewardedCount()` | 泡点 ⇒ 属 VIP(序位 41) |
+#   | `DoAciotnAfterAccept()`(拼写是旧核心的) | 旧**假面板**回执 ⇒ 各功能模块自管
+#       (B4 序位 37 已确立做法: 一次性令牌, 见 mod-zh-chars/features.txt 序位 37 修复 (d)) |
+#   | `UpdatePlayerNameWithHR` / `GetHrTitleId` / `updateHRTitle` / `getAccountHrTitleLevel` | 军衔域 |
+#   | `SetCommercePoints()` | 商业技能域 |
+#   | `GetQQMsgTime()` + `QQMsgThread()`(Winsock 线程) + `OnStartup()` + `AddSC_QQMsg()` | 未迁
+#       —— 旧实现是 **Windows 专用 socket 线程**向本地 QQ 机器人推消息, 平台不兼容且无调用价值 |
+#   | `OutString()` / `OutPos()` | 写 `data.txt` 的调试函数 ⇒ 用 `LOG_*` |
+#
+# ---- 新增(回调注册表) ----
+#   `RegisterLootRateProvider(LootRateProvider)`  —— 多播, 逐个相乘汇总(见 `GetLootRate()`)
+#   `RegisterRewardHandler(RewardHandler)`        —— 单播(后注册覆盖)
+#   `RegisterNameDecorator(NameDecorator)`        —— 单播, **当前零注册方**(见下面"⚠️ 更正 ④")
+#        ⚠️ 它**不能**替代旧核心的名字前后缀显示: 只影响 `sCF->GetNameLink()` 拼出的串,
+#           改不了客户端渲染的角色名(旧核心靠伪造 `SMSG_NAME_QUERY_RESPONSE` 全服广播)。
+#   `RegisterVipTitleProvider(VipTitleProvider)`  —— 单播, 参数顺序与旧 `VIP::GetVIPTitle` 一致
+#   `GetNameLink(Player*)` 单参重载              —— 供 `GetPlayerTotalName()` 内部复用
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (a) 职业颜色表写错枚举名 `CLASS_ROGE`(应为 `CLASS_ROGUE`) ⇒ 盗贼推荐名**没有颜色**;
+#       修复: 改对枚举名。影响面: 纯增强, 回退=改回(会重新丢色)。
+#   (b) `ResetInstance()` 里用了未定义标识符 `isR`(应为形参 `isRaid`) ⇒ **编译失败**;
+#       修复: 改 `isRaid`。回退=改回(会重新编译失败)。
+#   (c) `PrintStr()` 里用了不存在的枚举 `SERVER_MSG_TEXT` ⇒ **编译失败**;
+#       修复: 改 `SERVER_MSG_STRING`(枚举值 3, 与旧核心意图一致)。回退同上。
+#   (d) 种族文本表写错枚举名 `RACE_BLODELF`(应为 `RACE_BLOODELF`) ⇒ **编译失败**;
+#       修复: 改对枚举名。回退同上。
+#   (e) `GetNameLink()` 的**假人路径空指针**: `fakeplayer == true` 时仍先执行
+#       `m_nameDecorator(player)` / `player->GetName()`, 而假人传进来的 `player == nullptr`
+#       ⇒ **假人登录/登出公告崩溃**。修复: 假人分支先取 `fakename`、不再解引用 `player`。
+#       影响面: 纯增强。回退 = 恢复原判断顺序(会重新崩)。
+#   (f) `GetPlayerTotalName()` 的 flag `1`(阵营): 非假人取 `player->GetTeamId()`, 假人因
+#       `player == nullptr` 恒落"部落"。修复: 假人改走 `Player::TeamIdForRace(fake_race)`。
+#       影响面: 假人阵营显示修正。回退 = 改回硬编码部落。
+#   (g) `GetClass()` 职业色表里 4 个**7 位无效色值**(`|cffF58BDAA` 等)⇒ 游戏内职业名颜色错乱。
+#       修复: 对齐官方 `F58CBA` / `FFF569` / `0070DE` / `9482C9`。回退 = 改回旧值。
+#
+# ---- 编译期修复(头文件补漏 + 新核心 API 迁移) ----
+#   补 include: `DBCEnums.h`(Difficulty) / `QueryResult.h` ×3(`ResultSet`/`Field` 完整定义,
+#     `DatabaseEnv.h` 只给 `QueryResult` 前向声明) / `AchievementMgr.h`(`GetCompletedAchievements`)
+#     / `<ranges>`(两处 `std::views::values`)。
+#   API 迁移 5 类:
+#     `ItemRandomSuffixEntry::Name` 从裸数组改 `std::array` ⇒ 取下标方式改 `Name[GetSessionDbLocaleIndex()]`;
+#     `getLevel()` → `GetLevel()`(新核心 Unit 层只留后者);
+#     `MAIL_CHECK_MASK_HAS_ITEM` → `MAIL_CHECK_MASK_NONE`(新核心移除 HAS_ITEM 位);
+#     `WorldSession::SendDirectMessage` → `Player::SendDirectMessage`(新核心 WorldSession 只有 SendPacket);
+#     `HandleStatModifier` / `ApplyStatBuffMod` / `HandleBaseModValue(group,FLAT_MOD,..)` 改名(见 §5.5)。
+#
+# ⚠️ 已知差异 ③(掉落倍率): 旧 `SetLootRate()` 把"阵营 × 玩家 × 军衔 × VIP"四个倍率相乘后
+#   **写进自定义 Player 字段**(`player->SetCustomLootRate(totalRate)`), 由核心在掉落时读该字段。
+#   新核心无该字段 ⇒ 改为 `GetLootRate(player)` **即时汇总**:
+#     - 四个来源改为由各自模块 `RegisterLootRateProvider` 提供;
+#     - 旧核心的 `!HRUpVec.empty()` / `!VIPVec.empty()` 守卫语义等价于"未注册即 1.0"(不参与相乘);
+#     - `SetLootRate()` 保留为**空壳**(调用方仍可调用, 无副作用)。
+#   ⚠️ **调用方若原来读 `player->GetCustomLootRate()`, 必须改成 `sCF->GetLootRate(player)`。**
+#      全仓核对结论: 新核心 `src/` 里 `SetCustomLootRate` 命中 0, 模块侧由 B2-B4 各自适配。
+#
+# ⚠️ 已知差异 ④(名字前后缀): 旧核心直接读 `player->namePrefix` / `player->nameSuffix`
+#   (自定义 Player 字段)。新架构改为 `RegisterNameDecorator` 回调, 由 chars 域注册
+#   (B4 序位 32 Skill 的 `ST_SEP_PREFIX_SUFFIX` 相关逻辑) ⇒ **未注册时前后缀为空**。
+#
+#   ⚠️ **更正(2026-09-21, 序位 73 定案时核实): 上面这段有两处错, 已逐条证伪。**
+#     ① **"由 chars 域注册(B4 序位 32 Skill 的 `ST_SEP_PREFIX_SUFFIX` 相关逻辑)"—— 从未发生。**
+#        `RegisterNameDecorator` 在**全 `modules/` 零调用点**(`CommonFunc.cpp:851` 是定义、
+#        `:451-453` 是消费, 无注册方); `ST_SEP_PREFIX_SUFFIX` 在 `modules/` 只出现两次,
+#        都是**文本提及**(本文件 + `Switch/Switch.h:45` 的枚举值), **零代码消费者**;
+#        `mod-zh-chars` 序位 32 `Skill` 里根本没有它。
+#     ② **"新架构改为 `RegisterNameDecorator` 回调"—— 该回调不是等价替代, 用不了。**
+#        它**只**作用于 `CommonFunc::GetNameLink()`(`CommonFunc.cpp:446-461`)拼出的
+#        `"|Hplayer:" + name + "|h[" + name + "]|h"`。而旧核心的效果靠
+#        `World::UpdateNamePrefixSuffix()`(`World.cpp:3573-3602`)**伪造
+#        `SMSG_NAME_QUERY_RESPONSE` 全服广播** + 给同区域玩家发 `GC_S_NAME_UPDATE`
+#        ⇒ 改的是**客户端渲染出来的角色名**(姓名板 / 鼠标提示 / 聊天头)。
+#        注册该回调**改不了客户端显示**, 反而会把 `|Hplayer:` 的载荷也污染成带前后缀的名字
+#        —— 客户端点这个链接去私聊时发的是**装饰后的名字**, 而新核心的
+#        `ChatHandler::HandleMessagechatOpcode` **没有钩子**可做旧核心
+#        `sCharNameMod->GetPureName(to)` 那一步剥离 ⇒ **会引入"名字链接点不动"的新缺陷**。
+#     ③ ⇒ 结论: 该"接缝"**保持零注册方是正确的**, 不要为了"补上名字前后缀"去注册它。
+#        名字前后缀机制的持有者 = B8 序位 73 `CharNameMod`, 已于 2026-09-21 **定案不迁移**
+#        (不可表达); 详见 `MIGRATION_PROGRESS.md` §11.32。
+#        ⚠️ 本条属于"**文档也要被核对**"的实例: 判据写在文档里但**代码里没有**, 后人会照着做错决定。
+#
+# ---- ★ B5 期间追加的 5 个跨模块薄钩子(2026-09-18 ~ 2026-09-19) ----
+#   本文件原先把 B5 的这些改动只写在 `CommonFunc.h` 的注释里, 这里补一份索引。
+#   全部遵循同一模式: **base 只放接口(单播 `std::function`), 数据归属方注册, 消费方调用;
+#   未注册一律是合法的空操作**(模块可被 `-DDISABLED_AC_MODULES` 单独禁用)。
+#
+#   (1) `CreatureExtraModProvider`        —— B5 序位 43 注册, combat 序位 26 消费
+#       旧 `Creature.cpp:484/1690 sMapMod->SetMod(c)`(两级共用 `C_xxx` 字段)。
+#       `sCF->GetCreatureExtraModData(creature, out)`: 未注册返回 false 且 out 不变。
+#   (2) `AreaTriggerHandler`              —— B5 序位 46 注册, 序位 43 的触发器脚本消费
+#       旧 `MiscHandler.cpp:1028 if (!sChallengeMod->AddGossipOrTele(...)) sMapMod->PopOrTele(...)`。
+#       `sCF->RunAreaTriggerHandlers(player, triggerId)`: 多播 + 短路; 无处理器返回 false。
+#   (3) `MapEnterChecker`                 —— B5 序位 43 注册, chars 序位 40 Rank 消费
+#       旧 `Rank.cpp:120/242 sMapMod->OnEnterMap(player)`(升级后 / 登录后复检进图资格)。
+#       `sCF->RunMapEnterChecks(player)`: 未注册是空操作。
+#   (4) `MapChallengeLevelProvider`       —— B5 序位 46 注册, combat 26 / instance 43 / 44 消费
+#       旧 `Map::challengeLv`(`Map.h:288`)的**取值口**。
+#       `sCF->GetMapChallengeLevel(map)`: 未注册返回 0(= 迁移前三个模块硬编码 0 的行为)。
+#       ⚠️ 提供器只做一次哈希查找、不回调、不发包(会被别的模块在自己的配置锁外调到)。
+#   (5) `PlayerChallengeLevelSetter`      —— B5 序位 46 注册, framework 的 GM 命令 `_go` 消费
+#       (2026-09-19 补) 旧 `player->ChallengeLv` 的**写入口**
+#       (旧 `CustomCommand.cpp:292 player->ChallengeLv = atoi(s_challengelv);`)。
+#       `sCF->SetPlayerChallengeLevel(player, lv)`: 未注册是空操作。
+#
+#   ★ 经验: 一个"被跨模块读写的旧自定义字段"= **一条取值口 + 一条写入口**, 两者都要公告,
+#     且都要把"未注册"当成合法态(见 MIGRATION_PROGRESS §9.6 判据 7 及其补)。
+
+# ---- ★ B6 期间追加的中立接缝 / 公共工具(2026-09-20) ----
+#
+#   (6) 玩家**积分**读写口(调用侧)            —— economy 的 Token 注册, instance 的 ArenaDuel 消费
+#       `TokenValueGetter` / `TokenValueSetter`(`sCF->RegisterTokenProvider`)。
+#       `sCF->GetPlayerToken(player)`(未注册返回 0) /
+#       `sCF->UpdatePlayerToken(player, amount, add, action)`(未注册静默跳过)。
+#       ⚠️ 消费方必须先 `HasTokenProvider()` 再走"先扣后给"的赌博逻辑。
+#   (7) 物品"当售卖时"查询口                  —— items 的 ItemMod 注册, economy 的 SellReward 消费
+#       `ItemSaleInfoGetter`(`sCF->RegisterItemSaleInfoProvider`)。
+#       `sCF->GetItemSaleInfo(entry, rewId, rewChance, command)`: 未注册时三出参**保持调用方初值**
+#       ⇒ 调用方必须先把它们置 0/空串。
+#   (8) 物品图标查询口(**纯函数, 无注册回调**) —— chars 的 Talisman / economy 的 LuckDraw 共用
+#       `sCF->GetItemInventoryIcon(entry, fallback)`。
+#       旧核心三处(LuckDraw.cpp:73 / Player.cpp:2367 / Talisman.cpp:197)调的是同一个
+#       `Talisman::GetIcon` ⇒ 唯一实现放 base, `Talisman::GetIcon` 改为委托(兜底串不变)。
+#       ⚠️ **判据: 纯函数走 base 直调, 不要走注册表** —— 注册表的意义是"传模块状态"
+#          (如 `sRew->RegisterKillTalismanValueFn`); 纯查表走注册表反而引入
+#          "未注册 ⇒ 静默拿不到图标"的降级路径, 是净损失。
+#   (9) 物品"找回奖励 ID"查询口                —— economy 的 Recovery 注册, items 的 ItemMod 消费
+#       `RecoveryRewIdGetter`(`sCF->RegisterRecoveryRewIdProvider`)。
+#       `sCF->GetRecoveryRewId(entry, rewid)`: 命中返回 true 并写出 `rewid`; 未注册/未命中返回
+#       false 且 `rewid` **不变**。⚠️ 用 bool 而不是"返回 0 表示没有" —— `rewid == 0` 是**合法配置值**
+#       (该物品回收时不发奖励), 不能兼作哨兵。
+#       ⚠️ 与 (7) **反向**同款: (7) 是 items 注册、economy 消费; 本项是 economy 注册、items 消费。
+#       ⚠️ 调用时机**刻意在运行时**(物品域处理上行 `GC_C_ITEMENTRY` 时), 不在装载期:
+#          ① 装载期会引入"经济域必须先装载"的隐式顺序假设(同类脆弱性见 MIGRATION_PROGRESS §4.2
+#             "静默失效类" —— 本轮刚在 `AntiCheat::SetParams` 处修掉一次);
+#          ② 经济域的 `Recovery::Load()` 现已可被 `.reload config` 重跑, 现查能自动跟上,
+#             装载期快照则会留下陈旧值。
+#          逐条论证见 `mod-zh-economy/src/Recovery/Recovery.h` 的 [跨批发现] (1)。
+#       ⚠️ 本接缝**顺带修掉一处旧核心缺陷**: 旧 `ItemMod.cpp:2431/2448` 填的是 `iter->first`
+#          (物品 entry 自身, 自引用), 应为 `iter->second.rewid`。四条证据见同处 [跨批发现] (2)。
+#   (10) `sCF->BroadcastScreenMessage(text)`(**公共工具, 不是接缝**) ——
+#       旧 `sWorld->SendScreenMessage` 的等价实现(RAID_BOSS_EMOTE + SendGlobalMessage)。
+#       从 `mod-zh-economy` 的 `Lottery.cpp` 收敛上来: 原先它是**全局自由函数**, 而序位 51 的
+#       `LuckDraw.cpp` 也要一份 ⇒ 两个全局同名函数链进同一个 worldserver 会**重复定义**。
+#       ⚠️ **判据: 加"全局自由函数"前先 grep 全仓(含 `src/`)有没有同名定义**。
+#          同仓的 `Reincarnation::` / `Recruit::` / `CustomEvent::` 之所以没撞, 是因为它们
+#          写成了**成员函数**(不产生全局符号)。
+#       ⚠️ 2026-09-20: 本项编号由 **(9) 顺延为 (10)** —— 新的 (9) 是上面那条真正的接缝。
+#          原编号只出现在本清单里, 全仓无其它引用(已 grep 确认)。
+
+# ==================================================================================================
+# 序位 4 DataLoader —— 数据加载骨架   ✅ active
+#
+# 文件: src/DataLoader/DataLoader.{h,cpp}(71+159) / SQL: sql/base/mod_zh_base_world_dataloader.sql(6 表)
+#
+# ★ 骨架化的核心决策: 旧 `LoadAll()`(DataLoader.cpp:204-274) 里有 **59 个 `sXxx->Load()`**,
+#   是"所有自定义模块的中央加载点"。新架构下**每个模块自己挂 `OnLoadCustomDatabaseTable`**
+#   ⇒ 本模块只保留**自己消费**的 6 张表, 其余全部下放。这是 B0 最大的结构性改动。
+#
+# 旧核心侵入面 -> 落点:
+#   DataLoader.cpp:204  `LoadAll()` 的 59 个调用        ⇒ 全部下放各模块自管(本模块 0 个)
+#   DataLoader.cpp:281  `OnAfterConfigLoad(bool)`      (A) ZhBaseDataLoader_WorldScript::OnLoadCustomDatabaseTable
+#   DataLoader.cpp:284-285 `sFaker->Load()` / `sArenaDuel->Load()`  ⇒ 下放
+#   DataLoader.cpp:286  `sLog->outString("加载自定义数据库完成")`   ⇒ `LOG_INFO("module.zhbase", ...)`
+#   DataLoader.cpp:290-360 `DataReloaderCommand`(`.rl all` / `.rl item` / `.rl spell`) ⇒ **未迁**(见已知差异 ⑤)
+#   DataLoader.cpp:368  `SELECT onlineRewardedCount FROM characters` ⇒ 未迁(泡点, 属 VIP 域)
+#   DataLoader.cpp:191-200 `DirtyWordVector` 的加载     ⇒ 见序位 4b(2026-09-18 补齐)
+#
+# 保留的 6 张表(世界库) —— 全部是旧核心**双表名分支的中文侧** ⇒ 线上真实表名, 沿用、零迁移、不 DROP:
+#   | 表 | 列 | 内存容器 |
+#   |----|----|----------|
+#   | `_坐骑_使用区域` | 14 | `MountAllowedMap`(struct `MountAllowedTemplate`) |
+#   | `__连杀` | 6 | `KillerStreakMap`(struct `KillerStreakTemplate`) |
+#   | `_物品_购买幻化` | 2 | `BuyTransItemMap` |
+#   | `_属性调整_玩家掉率修改` | 2 | `PlayerDropRateMap` |
+#   | `_属性调整_地域可视距离` | 2 | `AreaVisibilityDistMap` |
+#   | `__聊天屏蔽词列表` | 1 | `DirtyWordVector`(见序位 4b) |
+#   英文侧 `_mount_*` / `_killerstreak` / `_itemmod_buy_trans` / `_rate_charaters` /
+#   `_area_visibility` / `_dirtyword` 全部不迁移(线上未使用)。
+#
+# 保留的旧核心既有行为:
+#   - 5 个容器是**裸全局变量**(不是类成员) —— 其它模块直接 `extern` 读, 属既有接口, 不重构;
+#   - `Load()` 每个段落先 `.clear()` 再灌 ⇒ 重复调用是幂等的;
+#   - `AddLootPl()` 的 `find` 两分支**都会**写 `PlayerDropRateMap`, 差别只在 SQL 是
+#     `UPDATE` 还是 `INSERT`(旧核心如此, 逐字保留);
+#   - 5 张表的 `Load()` 都**不校验行数/不报错**, 查不到就静默留空(旧核心如此)。
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (a) 见序位 4b —— `CoreString::Replace` 前进量是替换串长度, 空词/`*` 会导致**死循环挂线程**。
+#   (b) 迁移时**漏迁第 6 张表**(`__聊天屏蔽词列表` / `DirtyWordVector`) ⇒ 聊天屏蔽词功能在新架构下
+#       **完全缺失**。2026-09-18 补齐(见序位 4b)。这是"功能整块丢失"类, 不是"行为差异"。
+#
+# ⚠️ 已知差异 ⑤: 旧核心的 `.rl all` / `.rl item` / `.rl spell` GM 命令未迁移。
+#   原因: (1) 新架构下"重载所有自定义表"已无单一入口(59 个 Load 分散在各模块);
+#         (2) `.reload config` 本身也不再触发本域加载(见已知差异 ①) ⇒ 重载能力**整体不存在**。
+#   运维对策: 改配置后重启世界服。**若需恢复热重载能力, 应作为独立工具项立项**
+#   (要同时解决"裸全局容器的并发读"问题), 不适合塞进迁移批次。
+
+# ==================================================================================================
+# 序位 4b 聊天屏蔽词替换 —— ✅ active  (2026-09-18 补齐)
+#
+# 文件: src/DataLoader/DataLoader.{h,cpp} 的 `DirtyWordVector` + `SanitizeChatMessage()`
+#       + src/ModZhBaseLoader.cpp 的 `ZhBaseChatFilter_PlayerScript`
+#
+# ★ 为什么单独成节: 它是旧核心**唯一一处"写在核心文件里的自定义逻辑"** ——
+#   消费点在 `src/server/game/Handlers/ChatHandler.cpp:305-306`(核心文件), 不在 Custom/ 下:
+#       for (auto itr = DirtyWordVector.begin(); itr != DirtyWordVector.end(); itr++)
+#           sString->Replace(msg, *itr, "***");
+#   零核心改动 ⇒ 必须找一个钩子接住。
+#
+# 旧侵入点 -> 新落点:
+#   ChatHandler.cpp:305-306(核心文件)  (A) `PlayerScript::OnPlayerBeforeSendChatMessage`
+#       触发点: `src/server/game/Handlers/ChatHandler.cpp:364`
+#               `sScriptMgr->OnPlayerBeforeSendChatMessage(_player, type, lang, msg);`
+#       `msg` 是**非 const 引用** ⇒ 可原地改写, 与旧核心的原地 `Replace` 语义一致。
+#
+# 位置对照(⚠️ 不是逐字等价, 见已知差异 ②):
+#   旧: `recvData >> msg`(旧 :266-298) → **屏蔽词替换**(旧 :305) → 隐形字符剥离(:309)
+#       → 255 长度检查(:313) → 命令解析 / 静音检查(:316-324)
+#   新: 消息读取(:255-283) → 255 检查(:292) → 命令解析 / 静音检查(:295-317)
+#       → 畸形字符检查(:335) / 空格折叠(:346) / 超链接校验(:353) → **钩子**(:364) → 派发(:366)
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (a) 旧核心对**空词**或**替换串自身的子串**(如 `*`)没有任何防护。`CoreString::Replace` 的
+#       前进量是 `pos += 替换串.size()`(=`3`), 因此 `find` 会在**原地反复命中同一位置**
+#       ⇒ **死循环, 直接挂住世界会话线程**(运营表里误留一个空行即可触发)。
+#       修复: `SanitizeChatMessage()` 里跳过 `word.empty()` 与 `replacement.find(word) != npos` 的词。
+#       影响面: 纯增强(这两种词也没有屏蔽意义)。回退 = 删掉那个 `if`(会重新可挂线程)。
+#
+# ⚠️ 刻意偏离 (b): 旧核心对 **LANG_ADDON** 消息也会替换(addon 载荷里含屏蔽词时被改成 `***`)。
+#   本实现**只处理非 addon 消息**。理由: 屏蔽词过滤的意图显然是"玩家可见聊天",
+#   而 addon 载荷是 `\t` 分隔的协议串, 改写其中的文本属无意义且有风险的副作用
+#   (旧核心在别处的 `if (lang != LANG_ADDON && ...)` 守卫也说明作者知道这两类要分开对待)。
+#   影响面: addon 协议行为**回到新核心官方语义**。回退 = 删掉 `if (lang == LANG_ADDON) return;`。
+#
+# ⚠️ 已知差异 ②(位置): 新钩子落在"畸形字符检查 / 空格折叠 / 超链接校验"**之后**,
+#   旧核心落在它们**之前**。差异只在"消息同时含屏蔽词与超链接"这种组合下可见
+#   (`***` 不改变 `|H...|h` 结构, 影响面极小)。**不做等价化** —— 要等价就得放弃钩子、改核心。
+#
+# 数据表: 世界库 `__聊天屏蔽词列表`(屏蔽词) —— 中文分支名 = 线上真实表名, 沿用、零迁移、不 DROP。
+#   ⚠️ 不设主键(旧核心无 DDL, 且是运营手工维护的词表, 可能重复词)。
+#   ⚠️ 运营注意: **不要留空行或只含 `*` 的行**(代码侧已加守卫, 但表里最好也别留)。
+#   ⚠️ 该表是**序位 4 的第 6 张表**, 此前迁移时漏掉 ⇒ 本序位是补漏, 不是新增功能。
+
+# ==================================================================================================
+# GM 命令: ModZhBaseCommands   ✅ active
+#
+# 文件: src/ModZhBaseCommands.cpp(57) —— `.text <ID>` 显示 `__提示文本` 里指定 ID 的文本。
+#   旧核心无对应命令(`__提示文本` 只有代码读取, 没有查询入口) ⇒ **纯新增的运维工具**,
+#   用新核心 `ChatCommandTable` 语法 + `rbac::RBAC_PERM_COMMAND_STRING` 权限。
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (h) `PSendSysMessage("文本 ID %u 未找到。", id)` —— `%u` 是**普通文本**、`id` 被丢弃
+#       ⇒ 玩家看到的是字面量 `文本 ID %u 未找到。`(静默失效, 无编译错、无运行时报错)。
+#       修复: 改 `{}`(走 `Acore::StringFormat`)。影响面: 纯增强。回退 = 改回 `%u`。
+#       ⚠️ 根因是**两套占位符体系并存**(见文件头"占位符红线"), 本域已列入收尾必查项。
+
+# ==================================================================================================
+# 序位 5/7/8 —— dead-code(经用户确认, 不迁移)
+#
+#   5 Crypto(AES+RC4): `Custom/AesEncryptor/`(526 行) + `Custom/Rc4Encryptor/`(223 行) = 749 行。
+#     全库**无调用点**(仅未编译的 `Custom/Other/Test.cpp` 引用) ⇒ 不迁移。
+#     注: 新核心自带 `src/common/Cryptography/`(OpenSSL 封装), 需要加密时应优先用它。
+#   7 AuthCheck: `Custom/AuthCheck/` —— `AuthCheck.cpp` / `AuthCheck.h` 各 **3 字节(BOM 仅)**,
+#     另有 9 个 **0 字节**的乱名 `.cpp`(疑似旧核心混淆源码的残留) ⇒ 不迁移。
+#   8 FunctionCollection: `Custom/FunctionCollection/`(1034 行) —— 实测
+#     **902 行里 0 行有效代码**(全部被注释, 含 7 处被整段注释掉的 `sRecruit->` 调用,
+#     属更早一版的 gossip 挂载方式) ⇒ 不迁移。
+#
+# 序位 6 LoginCode —— inactive(暂缓)
+#   `Custom/LoginCode/`(192 行, 依赖 OpenSSL 自带)。旧核心给 Player 加字段 + 给 account 表加列,
+#   零核心改动下需要"自管化方案"(模块自管容器 + 登录库表), 且要先确认线上是否真在用该功能。
+#   ⚠️ 若启用, 需一并处理 `mod_zh_combat_auth.sql` 同类的**登录库表**(见 CONVENTIONS §4.7)。
+
+# ==================================================================================================
+# 待办 / 欠账(2026-09-18)
+# ==================================================================================================
+#
+# ① ✅ 已处理: 14 处 `DROP TABLE IF EXISTS` —— 全部在 B0(7)+B1(7) 的 8 份 SQL 里, 已**全部移除**。
+#      判据(CONVENTIONS §3): 这些表全是**线上存量表**(中文表名 = 线上真实表名, 有运营数据),
+#      运维若按"先导 dump、后跑模块 SQL"的顺序执行, DROP 会把配置**整表抹掉**。
+#      现在只剩 `CREATE TABLE IF NOT EXISTS`(线上已存在时是空操作) ⇒ 两种导入顺序都安全。
+#      留痕: 每份 SQL 头部加了说明块。回退 = 把 `DROP TABLE IF EXISTS \`X\`;` 加回 `CREATE` 之前。
+#      影响面: 只影响"重复导入时是否重建表"; 全新安装 / 线上已存在两种情况行为**完全不变**。
+#
+# ② 风格欠账(verify_module.py 第 [1] 项, 2026-09-18 实测 **17 处**):
+#      `CommonFunc.cpp` 4 行长行(264/394/632/707) + `CommonFunc.h` 5 行长行(44/45/46/49/59)
+#      + 8 个文件"末尾缺换行"(`ModZhBaseCommands.cpp` / `ModZhBaseLoader.h` /
+#        `CommonFunc.{h,cpp}` / `Switch.{h,cpp}` / `String/MyString.{h,cpp}`)。
+#      ⚠️ **CI 不检查这两项** —— `.github/workflows/codestyle.yml` 只跑
+#         `apps/codestyle/codestyle-cpp.py`, 实测该脚本通过(唯一输出是 `src/.DS_Store` 解码提示)。
+#         120 列与"末尾换行"是 `apps/verify_module.py` 的**自加检查**。
+#         B2/B3/B4 已全部满足 ⇒ 本域是唯一不达标处, 属**一致性问题**而非阻塞。
+#      修法: 纯机械(在逗号处折行 + 补 `\n`), 无编译风险, 但本机无工具链 ⇒ 建议与"开服冒烟"同批做。
+#
+# ③ 未编译验证 / 未开服冒烟(全批次共性欠账)。
+#
+# ④ 已知差异汇总: ①`.reload config` 不重载本域表(序位 1/2) ②`SetAnnounceData` 无对应(序位 2)
+#      ③掉落倍率改即时汇总(序位 3) ④名字前后缀改回调(序位 3) ⑤`.rl` 命令未迁(序位 4)
+#      ⑥屏蔽词钩子位置后移 + 只处理非 addon(序位 4b)。
+#      其中**只有 ① 会影响日常运维习惯**(改开关需重启), 其余对玩家不可见。
+#      ⚠️ 2026-09-28: 上述 ① **已作废** —— 见文末"★★ 2026-09-28 批次"。
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次: 零核心改动恢复热重载 —— base 三项(T1 / T4 / T9)
+# --------------------------------------------------------------------------------------------------
+# 勘察报告: 仓库根 `HOT_RELOAD_PLAN.md`。
+# 判据: "有锁才补" 的实质 = "读者代码是否已承认并发访问"的代理指标。
+# 统一方案: **RCU-lite 双缓冲**("原子换指针 + 旧表永不释放") —— 读者只做一次 acquire load,
+#   **零阻塞、零调用方改动**; 旧表进"墓地"(仅进程退出时释放), 因为读者可能持有旧表内的
+#   `const char*` / 引用跨越 swap, 立即释放会造成悬垂。
+# 装载时序依据(World.cpp): :297 配置 → :376 自定义表 → :380 DBC → :402 SpellInfo →
+#   :525 ItemTemplate → :609 Quest → :1018 世界初始化前。
+# --------------------------------------------------------------------------------------------------
+# 【序位 1 String / `__提示文本`】
+#   旧行为: 只挂 `OnLoadCustomDatabaseTable` ⇒ `.reload config` 不刷新(即上方"已知差异 ①")。
+#   改动:  ① `StringVec` 由裸成员 vector 改为 `std::atomic<TextTable*> _active` + 墓地
+#             + `std::mutex _loadMutex`(仅串行化 `Load()` 自身, 读者不碰);
+#          ② `GetText()` 改为一次 acquire load —— 返回的 `const char*` 指向**永不释放**的表
+#             ⇒ **88 处调用点零改动**(实测全部为"同一表达式内立即使用"或"立即赋值给 std::string");
+#          ③ `ZhBaseString_WorldScript` 增加 `OnAfterConfigLoad(reload)` 分支。
+#   影响面: 从"改文案必须重启"变为"`.reload config` 即时生效"; 返回指针语义**比旧核心更强**
+#           (旧核心 reload 后旧指针立即失效, 现在永远有效)。
+#           代价 = 每次 reload 多留一份文本表(几十 KB), 低频手工操作 ⇒ 可忽略。
+#   回退: 去掉 `OnAfterConfigLoad` 分支即回到旧行为(容器实现可保留, 无副作用)。
+#
+# 【序位 2 Switch / `__通用配置`】
+#   旧行为: 同上; 且曾据"`SwitchVec` 是裸全局、被多模块在**地图线程**读"判定
+#           "恢复热重载会引入数据竞争" ⇒ 刻意放弃。
+#   改动:  ① `SwitchVec` 从 `extern` 裸全局收为 `Switch.cpp` 匿名命名空间的
+#             `std::atomic<SwitchTable*>` + 墓地(实测全项目无本文件之外的读者);
+#          ② **`GetParam` 是全部调用的唯一漏斗**(`GetFlag` / `GetFlagByIndex` /
+#             `GetValueByIndex` / `GetOnOff` / `GetValue` / `GetVec` 均经它)
+#             ⇒ 只在这一处做 acquire load, 其余 6 个方法**零改动**;
+#          ③ 三个派生全局 `PlayerTimeRewType` / `PlayerTimeRewIntervals` / `AntiCheatType`
+#             改 `std::atomic<uint32>`(被 `VIP.cpp:509/512/559/571` **地图线程**直读;
+#             atomic 支持隐式转换 ⇒ 调用点零改动);
+#          ④ `ZhBaseSwitch_WorldScript` 增加 `OnAfterConfigLoad(reload)`。
+#   影响面: `.reload config` 即时生效; 地图线程读者**零锁开销**(优于加互斥量);
+#           顺带把"派生全局非原子"的既有无锁假设补成了显式原子。
+#   回退: 去掉 `OnAfterConfigLoad` 分支。
+#
+# 【序位 4 DataLoader / 6 张表】—— 策略分两类
+#   旧行为: `.reload config` 不刷新; 6 个容器均为 `extern` 裸全局。
+#   改动(A 类 · 5 张只读表): `KillerStreakMap` / `MountAllowedMap` / `BuyTransItemMap` /
+#           `AreaVisibilityDistMap` / `DirtyWordVector` 改为 `DataLoader.cpp` 匿名命名空间的
+#           "原子指针 + 墓地", 并新增**静态访问器** `DataLoader::GetXxx()`; `.h` 里对应的
+#           5 个 `extern` 声明删除。
+#   改动(B 类 · 1 张可写表): `PlayerDropRateMap` **保持 `extern`** —— 它被 `AddLootPl()`
+#           (GM 命令 `._set acc`, 见 framework/Command.cpp:1426)在运行期**修改**, 不是不可变表
+#           ⇒ 用 `std::mutex g_dropRateMutex` 保护(`AddLootPl` 与 `Load()` 的重填互斥)。
+#   改动(跨模块读者): `mod-zh-economy/MountVendor.cpp:175` 与
+#           `mod-zh-items/TransmogrificationItem.cpp:58` 各加一行局部引用遮蔽
+#           (`auto const& X = DataLoader::GetX();`), 其余代码零改动。
+#   影响面: `.reload config` 即时生效。A 类读者零阻塞; B 类因是 GM 命令路径(世界线程、低频),
+#           加锁零成本。
+#           ⚠️ 实测 `KillerStreakMap` / `AreaVisibilityDistMap` **当前无读者**(装载后无人使用) ——
+#              已顺带纳入双缓冲, 以便将来新增读者时天然安全。
+#   回退: 去掉 `OnAfterConfigLoad` 分支; 访问器可保留(无副作用)。
+# --------------------------------------------------------------------------------------------------
+# ⚠️ 未修(有意): `CoreString::Format()` 的 `static char str[2048]` 仍是**进程级共享缓冲**
+#    (并发调用互相覆盖, 见上方修复 (a) 的副作用说明)。它与热重载无关, 且改 `thread_local`
+#    会影响所有调用点的既有语义 ⇒ 作为独立项保留, 不在本批次内。
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-28 收尾复测(本批次改动全部完成后)
+# --------------------------------------------------------------------------------------------------
+#   `verify_module.py modules/mod-zh-base` 七项结果:
+#     [2] include 可解析(51 条, 缺 0) / [3] 注册点三方一致 / [4] 钩子 enabledHooks /
+#     [5] 头文件声明<->定义 / [6] SQL 列序(8 张表) / [7] 类型 —— **全部 0 问题**。
+#     [1] 风格: **17 处** —— 与上方 ② 记载的 17 处**完全一致**(即**零新增**)。
+#       ⚠️ 这 17 处的构成(逐条): `CommonFunc.cpp` 4 行长行 + `CommonFunc.h` 5 行长行
+#          + 8 个文件"末尾缺换行"(`ModZhBaseCommands.cpp` / `ModZhBaseLoader.h` /
+#            `CommonFunc.{h,cpp}` / **`Switch.{h,cpp}`** / **`String/MyString.{h,cpp}`**)。
+#          ★ 后 4 个虽在**本批次被改动**, 但其"末尾缺换行"**早已在基线里**(见上方 ② 原文即列出
+#            这 4 个文件) ⇒ 非本批引入。反证: 本批次同样改过的 `DataLoader.{h,cpp}` 与
+#            `ModZhBaseLoader.cpp` **均无此项** ⇒ 编辑操作不会剥掉行尾换行。
+#   ★ 逐条核过: 17 处**无一**含本批次新增的标识符(`std::atomic` / `_active` / `g_switchTable` /
+#     `SwitchTable` / `TextTable` / `g_dropRateMutex` / `GetDirtyWordVector` / `memory_order_*` 等)
+#     ⇒ 全部是既有欠账。
+#   ★ SQL 不变量: `apps/import_module_sql.sh` 挂载条数 **26 == 26** 实际 `sql/base/*.sql`(未破)。
+#   ★ 零核心改动红线: `find src data/sql -type f -mmin -600` **为空**。
+# --------------------------------------------------------------------------------------------------
+# ⚠️ 仍未编译 / 未开服冒烟(本机无工具链) —— 全批次共性欠账。上测前应先构建。
+# ==================================================================================================

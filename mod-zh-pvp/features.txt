@@ -1,0 +1,1749 @@
+# mod-zh-pvp 领域功能清单 (B7 PVP/排行/竞技)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#
+# ★ 并发红线(全项目级): 玩家登录/登出钩子跑在世界会话线程上, PlayerScript 的其余钩子跑在
+#   玩家所在地图的更新线程上(MapUpdater 多线程并行) ⇒ 模块自管的"按 GUID/账号索引"容器
+#   必须用 std::mutex 保护, 临界区只放读改写。
+#
+# ★ 本模块是 B7 新建模块(2026-09-20): 骨架 = CMakeLists.txt(仅 set SOURCE_GROUP) +
+#   src/ZhPvpScriptLoader.h + src/ScriptLoader.cpp(定义 Addmod_zh_pvpScripts) +
+#   sql/base/ + 本文件。模块由 modules/CMakeLists.txt 的 GetModuleSourceList **自动发现**,
+#   不需要在根 CMakeLists / conf 里登记; 加载函数名 = 目录名把 `-` 换成 `_` 后的
+#   `Addmod_zh_pvpScripts()`(ConfigureScriptLoader 的 string(REGEX REPLACE ...))。
+
+# ==================================================================================================
+# ★ B7 总纲: 本域的特点 —— "掉落/排行类功能高度依赖核心内机制, 每个序位先考钩子可用性"
+#
+# 一、本域与"核心内机制"的两次交锋
+# --------------------------------------------------------------------------------------------------
+#   序位 60 PlayerLoot 踩到旧核心 `GameObject::LootExtraItems`(核心字段, 由 `Loot::FillLoot`
+#   内部消费)。B5 序位 47 BattleIC 遇到同一机制时判了"能做但不做"(那边塞装备只是装饰性行为
+#   且关闭态恒不生效); 本序位塞装备是**功能本体** ⇒ 按"OnPlayerBeforeSendLoot(Player.cpp:8358,
+#   FillLoot 之后/发包之前, 带 lootGuid) + GO_READY 判据"落地注入式替代, 并在 mod-zh-instance
+#   的 BattleIC [已知差异 1] 处加注互链(两边处置不同是刻意选择)。
+#   ⇒ B7 后续序位(62 GvgSys / 63 CharPvpTop 排行 / 64 区域 PVP)凡涉"核心字段 + 核心内消费",
+#     **先复核这两处钩子 + LootStore 系列钩子(GlobalScript), 再下"不可表达"结论**。
+#
+# 二、序位 60-66 一览(序位表 = MIGRATION_FINAL.md §7.1, 旧功能 = Custom/<功能>/)
+# --------------------------------------------------------------------------------------------------
+#   60 PlayerLoot    198 行  PVP 掉落箱(DataLoader + OnPVPKill + 核心字段替代)
+#   61 Faction       243 行  自定义阵营(gossip 菜单 + Player::faction 核心字段替代; 见下序位 61 节)
+#   62 GvgSys        837 行  公会战(Player 上 4 方法 + 6 字段的替代; 见下序位 62 节)
+#   63 CharPvpTop    599 行  PVP 排行榜/比武大会(Player 上 7 字段 + DuelInfo::istop 的替代;
+#                             ⚠️ 含 **2 处不可表达**的已知差异 + **1 处"可表达但有代价"的差异**,
+#                             见下序位 63 节 (4) —— 本域差异最多的一个序位)
+#   64 PvP           ~? 行   区域 PVP(⚠️ 消费 `player->faction` 做决斗队伍号, 见序位 61 节"跨批次待办")
+#   65 1v1arena      410 行  1v1 竞技场(MIGRATION_FINAL.md §6.3 决策点 ⇒ 已于 2026-09-21 按"方案 2 ·
+#                            模块内自建"落地: 补核心静态映射表 + 4 个脚本类, **零核心改动**;
+#                            ⚠️ 本域第一个"必须动核心类型系统"的序位, 见下序位 65 节)
+#   66 Other(拆分)           JJC/WorldRank/CFBG→pvp; 其余→misc(B8)
+#                             ✅ 已于 2026-09-21 落地 pvp 部分: `JJC.cpp`(295 活行)→ `ArenaTopTeams/`、
+#                                `WorldRank.cpp`(33 活行)→ `WorldRank/`(⚠️ **空实现**, 逐字复刻)、
+#                                `CFBG.cpp/.h`(70 活行)→ **定案不迁移**(不可表达 2 条, 见下序位 66 节)。
+#                                其余 10 个文件归 B8 `mod-zh-misc`。
+#                             ⚠️ `Other/World_chat.cpp` 有**两处**消费 `player->faction`
+#                                (世界频道按门派分频道), 归 B8 ⇒ 见序位 61 节"跨批次待办"。
+#                             ⚠️ `Other/killstreak.cpp:182` 的 `sPvP->RewOnKill(...)` 也已由序位 64
+#                                预置出口(`PvP::RewOnKill`), 归 B8 时**直接调, 不要重写**。
+#
+# ==================================================================================================
+# ★ B7 批次内进度(2026-09-20 开批)
+# ==================================================================================================
+
+# --- 序位 60-66 ---
+PlayerLoot|-|B7|60|active
+Faction|-|B7|61|active
+GvgSys|-|B7|62|active
+CharPvpTop|-|B7|63|active
+PvP|-|B7|64|active
+Arena1v1|-|B7|65|active
+ArenaTopTeams|-|B7|66|active
+WorldRank|-|B7|66|active
+
+# ==================================================================================================
+# ★ 序位 60 PlayerLoot 落地留痕(2026-09-20)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/PlayerLoot/` = PlayerLoot.h(29 行, 含两个 #define + 文件级全局容器) +
+#   PlayerLoot.cpp(198 行)。活行 198/198, **启用性考古通过**(三层全活):
+#     * 装载: `DataLoader.cpp:266` 在 `LoadAll()` 内调 `sPlayerLoot->Load()`;
+#     * 注册: `ScriptLoader.cpp:222/960` 声明并调用 `AddSC_PlayerLoot()`;
+#     * 消费: `PlayerLootScript::OnPVPKill`(`PlayerLoot.cpp:188`)是唯一触发口。
+#   新落点: `src/PlayerLoot/{PlayerLoot.h, PlayerLoot.cpp, PlayerLootHooks.cpp}` 三件套
+#   (有真业务层, 按惯例拆业务/脚本两层)。世界库 `__玩家掉落` 零迁移(见 sql/base 注释)。
+#
+# (2) 机制替代: 旧核心字段 `GameObject::LootExtraItems` -> 模块自管 map(本序位的核心课题)
+# --------------------------------------------------------------------------------------------------
+#   旧行为: 三个载体——
+#     a) `GameObject.h:795` 给**核心类**加了 `std::unordered_map<uint32,uint32> LootExtraItems`;
+#     b) `Player.cpp:9853` 开箱时(仅 GO_READY 分支) `loot->LootExtraItems = go->LootExtraItems;`
+#        随后 `FillLoot()` 内(`LootMgr.cpp:480-487`)逐条
+#        `AddItem(LootStoreItem{entry, 0, 100, false, 1, 0, count, count})`;
+#     c) `PlayerLoot.cpp:179` 击杀时 `chest->LootExtraItems = LootExtraItems;` 装载。
+#   新落点: b'')  `OnPlayerBeforeSendLoot`(`Player.cpp:8358`, FillLoot 之后 / SMSG 之前,
+#   带 lootGuid) + `getLootState() == GO_READY` 复刻旧注入判据; c'') 模块自管
+#   `m_chestLoot[ObjectGuid]`(箱子 120s 自灭后由开箱路径**惰性清理**)。
+#   **与旧核心逐位对齐的论证**: 旧核心只在 GO_READY(核心刚 clear+FillLoot)那次注入;
+#   半途关窗重开走 GO_ACTIVATED"续拾"路径, 旧核心不重注入 ⇒ 新实现同判据 ⇒ 注入次数/时机一致。
+#   [已知差异 0](机制载体, 非行为): 注入发生在钩子里而非 `FillLoot()` 栈内 —— 唯一可观测差别是
+#   若**同一帧内**其它 `MiscScript` 先于本模块注册并在 `OnPlayerBeforeSendLoot` 里读 loot 内容,
+#   读到的 items 顺序可能不同。全仓 grep 无此类脚本 ⇒ 无影响面。回退: 删钩子接线即恢复旧行为
+#   (旧核心字段随旧核心回退, 两边天然配套)。
+#
+# (3) ★ 已修复的旧核心缺陷(三段式: 旧行为 -> 修复 -> 影响面 + 回退)
+# --------------------------------------------------------------------------------------------------
+#   (a) 候选判定与计数口径不一致(banBag 侧):
+#       旧行为: `GetItemCount()` 第一段循环(`PlayerLoot.cpp:49-52`, EQUIPMENT_SLOT_START..
+#               INVENTORY_SLOT_ITEM_END)把背包与装备一起计入、**不受 banBag**; 候选判定
+#               (`:109-119`)对背包段**受** banBag ⇒ banBag=1 的 entry, 死者装备/银行持有量
+#               低于上限时, "被禁止参与掉落"的背包份数也计进转移量, 并被 DestroyItemCount
+#               一并销毁(玩家资产被拿走, 且拿走了被规则明令豁免的物品)。
+#       修复:   扫描与计数共用同一遍历器 + 同一闸门(`IsLocationAllowed`) ⇒ 口径必然一致。
+#       影响面: 仅 banBag=1 且背包里也有该物品时, 转移量可能比旧核心少(不再多拿)。
+#       回退:   在 `CountItemsOwned()` 里对"背包"段恢复忽略闸门(改一处谓词)。
+#   (b) 银行袋槽位上的"容器袋本身"被当作物品:
+#       旧行为: 计数与判定的银行段循环上界都是 `BANK_SLOT_BAG_END`(`:68`/`:135`), 该区间把
+#               "银行袋槽位上的 Bag 对象本身"当 Item* 取出计数(袋子的 entry 若恰好配置为
+#               掉落物, 袋子会被算进持有量、甚至被销毁 —— 意图显然是"物品"而非"容器")。
+#       修复:   银行段拆为"银行本体物品区间(BANK_SLOT_ITEM_END 止)" + "银行袋内层循环"。
+#       影响面: 仅当运营把**容器袋**本身配置为掉落物且它放在银行袋槽位时, 计数差 1。
+#       回退:   把银行物品段上界改回 `BANK_SLOT_BAG_END`。
+#
+# (4) [已知差异](非缺陷, 逐条)
+# --------------------------------------------------------------------------------------------------
+#   [1] `LootStoreItem::maxcount` 在新核心收窄为 uint8(旧核心 int32) ⇒ 数量 > 255 的配置改按
+#       255 一段**分段等价注入**。AddItem 对 mincount==maxcount 是确定性的(urand 退化为常量),
+#       且本来就会按堆叠上限拆成多个 LootItem ⇒ 客户端可见结果与旧核心一致。唯一理论差别:
+#       段与段之间隔着一次"堆叠上限取整" ⇒ 仅当 物品堆叠上限 不整除 255 且 掉落数量>255 时,
+#       产生的 LootItem 条数分布可能不同(总数量不变)。
+#   [2] 箱子承载条的清理时机: 旧核心条目随 GameObject 对象一起析构; 新实现是模块侧 map,
+#       在箱子消失后的**首次开箱请求**时惰性摘除 ⇒ 箱子自灭到下次有人开同一 GUID 之间,
+#       该条目多存活一小段时间(内存占用: 每箱几十字节, 无行为影响)。
+#
+# (5) 前置条件与冒烟回归点
+# --------------------------------------------------------------------------------------------------
+#   * 前置: 线上库 `gameobject_template` 必须存在 **entry 5** 且为可开箱型(旧核心同款依赖,
+#     未做任何迁移/兜底 —— 与旧核心行为一致: entry 缺失时 SummonGameObject 失败,
+#     本实现按旧语义"一件不销毁"整体跳过, 仅 LOG_DEBUG)。
+#   * 冒烟: ① 击杀带配置物品的玩家 → 出箱、物品从死者身上(含银行)消失、开箱可见;
+#           ② banBag=1 / banBank=1 各配一行 → 对应位置的物品不被转移;
+#           ③ 开箱拿一半关窗再开 → 剩余物品仍在、**不出现重复条目**(GO_ACTIVATED 不重注入);
+#           ④ 120 秒后箱子自灭; 死者背包物品不被销毁(若箱子召唤失败);
+#           ⑤ `.reload config` 后修改 `__玩家掉落` 生效(手工重载路径)。
+#
+# (6) 红线自查
+# --------------------------------------------------------------------------------------------------
+#   * 零核心改动: 只新增 modules/mod-zh-pvp/**, 未碰 src/** 与 data/sql/**(建表 SQL 在模块
+#     sql/base/ 下, 导入方式见该文件头)。✅
+#   * enabledHooks: PlayerScript 列全 {ON_PVP_KILL, ON_PLAYER_KILLED_BY_CREATURE,
+#     ON_BEFORE_SEND_LOOT}; WorldScript 列全
+#     {ON_LOAD_CUSTOM_DATABASE_TABLE, ON_AFTER_CONFIG_LOAD}。✅
+#   * 并发: m_templates/m_chestLoot 被地图线程(OnPvpKill)与世界线程(Load/InjectChestLoot)
+#     同时触碰 ⇒ std::mutex 整体加锁, 临界区无跨方法嵌套。✅
+#   * codestyle: 4 空格 / Allman / {} 格式化 / fmt 日志 —— 收尾跑过 codestyle-cpp.py。✅
+
+# ==================================================================================================
+# ★ 序位 61 Faction 落地留痕(2026-09-20)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/Faction/` = Faction.h(32 行) + Faction.cpp(211 行; 去注释/空行后 **167 行活代码**)。
+#   **启用性考古通过(三层全活)**:
+#     * 装载: `DataLoader.cpp:250` 在 `LoadAll()` 内调 `sFaction->Load()`
+#             (+ `DataLoader.cpp:281/283 DataLoaderWorldScript::OnAfterConfigLoad` 忽略形参、
+#               无条件再调一次 `LoadAll()` ⇒ 启动读两遍, 见 (8) 的说明);
+#     * 注册: `ScriptLoader.cpp:195/934` 声明并调用 `AddSC_FactionScript()`;
+#     * 消费: 四处都是活路径 —— `MainFunc.cpp:538`(进子菜单)+ `:351`(条目点击)
+#             + `Requirement.cpp:560`(需求校验/文案)+ `FactionScript::OnLogin`(`Faction.cpp:201`)。
+#   新落点: `src/Faction/{Faction.h, Faction.cpp, FactionHooks.cpp}` 三件套
+#   (有真业务层, 按惯例拆业务/脚本两层)。SQL 见 sql/base 的两个文件。
+#
+# (2) 机制替代: 核心字段 `Player::faction` + 核心表列 `characters.faction`(**本序位的核心课题**)
+# --------------------------------------------------------------------------------------------------
+#   旧行为: 三个载体 ——
+#     a) `Player.h:1411 uint32 faction`(核心字段, `Player.cpp:807` 构造置 0);
+#     b) `characters` 表的 1 列 `faction`(登录读 `Faction.cpp:203`、加入/退出写 `:120`);
+#     c) `FactionDataMap`(世界库 `__自定义阵营`, 文件级全局 `std::map`)。
+#   新落点(全部零核心改动):
+#     a'') 字段 -> 本模块 `m_factions`(`std::unordered_map<ObjectGuid, uint32>`, 登出 erase);
+#     b'') 列   -> **模块自管角色库表 `_阵营`**(REPLACE 写入, 与旧 UPDATE 等效)—— 与序位 28
+#          `_灵力` / 29 `_转生` / 41 `_泡点` 同款; 存量数据由 sql/base 的迁移块从旧列搬入,
+#          旧列**不 DROP**(它是玩家资产, 且本模块不碰核心表);
+#     c'') 全局 map -> 单例**私有成员** `m_configs`(**刻意保留 `std::map`**: `AddGossip` 的展示
+#          顺序按门派 ID 升序, 换 unordered_map 会让菜单条目顺序随哈希漂移)。
+#
+# (3) 本序位的"提升可读性 / 可维护性"落点(5 条)
+# --------------------------------------------------------------------------------------------------
+#   [收敛 1] 旧核心有 **5 份逐字相同的 `std::map::find` + 各写一个兜底值**的样板
+#            (`GetName`/`GetGosstipText`/`GetRewId`/`GetReqId`/`GetSuffix`, `Faction.cpp:43-92`,
+#             每份 9 行 = 45 行) ⇒ 收敛为**一个** `FindLocked()`(找不到返回 nullptr),
+#            5 个取值口各剩一行; "找不到时取什么"的语义集中在一处, 不可能再各改各的。
+#   [命名化 2] 旧 `Action` 的 gossip action 是**裸算式**(`GOSSIP_ACTION_INFO_DEF + x` /
+#            `2 * GOSSIP_ACTION_INFO_DEF + y`), 两层分支靠 `>` 硬分; 且"确认加入"那支写的是
+#            `2 * DEF + action - DEF`(等价于 `2 * DEF + faction`, 但读起来像另一个公式)。
+#            ⇒ 命名化为 `FACTION_ACTION_SELECT` / `FACTION_ACTION_CONFIRM` 两个基点 +
+#            唯一的解码器 `DecodeAction()`(含"严格大于、不是 >="这条易错口径的说明)。
+#   [合并 3] 旧 `AddGossip` 把"自己的门派"与"其余门派"写成**两段循环**(第二段用同名变量遮蔽了
+#            第一段的 `iter`, `Faction.cpp:127-146`)⇒ 合并为**一次有序遍历**(先出自己的那条,
+#            其余按 ID 升序), 展示顺序逐条不变; 染色码提为两个具名常量。
+#   [拆分 4] 旧 `Action` 一个函数里塞了"子菜单构建"与"确认/拒绝"两种语义(44 行)⇒ 拆成
+#            `ShowSubMenu()` 与 `Confirm()` 两个意图明确的函数。
+#   [并发 5] gossip 下发**不放在临界区里**: 锁内只做配置快照, 锁外逐条 `AddGossipItemFor`
+#            (并发红线 —— 临界区只放读改写; 旧核心是单线程假设, 没有这个问题)。
+#
+# (4) 已修复的旧核心缺陷(3 处)
+# --------------------------------------------------------------------------------------------------
+#   [1] **可伪造的 gossip action ⇒ 跳过退出需求 + 反复刷加入奖励**(安全类, 玩家可感知)
+#       旧行为: `Faction.cpp:153-168` 把确认层解成"`faction == player->faction` 就退出,
+#               **否则一律加入**"。菜单本身从不提供"已有门派时直接换门派"这条路(有归属时点别的
+#               门派只显示说明文字、连按钮都不给), 但 **action 由客户端回传、核心不校验** ⇒
+#               伪造 `2 * DEF + 目标门派` 即可 ① 绕过退出需求(`Join` 走 else 分支, 根本不读
+#               `quitReqId`)② 每换一次重领一次 `加入阵营奖励模板ID` —— 可反复刷奖励。
+#       修复: `Confirm()` 把可接受的动作**收紧成菜单实际提供的那两条**(退出当前 / 中立时加入),
+#             其余一律拒绝 + `LOG_DEBUG("module.zh_pvp", "Faction: 丢弃非法 action(...)")` 留痕;
+#             同时要求目标门派**存在于配置表**(`Exists()`), 越界 ID 也一并拒掉。
+#       影响面: 正常玩家路径(点按钮)**零变化**; 只有手工构造包才会走到拒绝分支。
+#       回退: 删掉 `Confirm` 里那两行 `bool const leaving/joining` 判定、恢复旧二选一即可。
+#   [2] **误导性的成功提示**
+#       旧行为: `Action` 不看 `Join` 的返回值 —— 活动期间加入会被 `Join` 首行拦下(先打
+#               "事件中不能加入门派！"), 紧接着 `Action` 又打一条"加入XX" ⇒ 两条自相矛盾的消息。
+#       修复: `Join` 返回 bool, 失败时不再打成功消息(`Confirm` 内注)。
+#       影响面: 仅"活动期间点门派条目"这一条路径的提示文本(观感修复, 不改任何状态)。
+#       回退: 把 `if (Join(...))` 拆回"先调 Join 再无条件打消息"。
+#   [3] **编码修正(非行为变更)**
+#       旧行为: `GetName` 的兜底值 `"[无]"` 是 **GBK 字节写死**在源码里的(`Faction.cpp` 整个
+#               文件是 GBK 编码), 在 UTF-8 编译环境下显示为乱码。
+#       修复: 本实现用 UTF-8 字面量, 文本语义不变(`"[无]"` 仍是 `"[无]"`)。
+#       影响面: 只在"门派 ID 不在配置表里"这种异常配置下才显示这个串; 正常配置永不显示。
+#       回退: 无(这本来就是编码事故, 不构成行为契约)。
+#
+# (5) 刻意**不修**的旧行为(避免"顺手改掉"没人知道它是有意的)
+# --------------------------------------------------------------------------------------------------
+#   * 子菜单首条 = 该门派的**说明文字**条目, 但它的 action 也用的是选择层基点
+#     (`Faction.cpp:175` `GOSSIP_ACTION_INFO_DEF`)⇒ 点它会被 `Action` 归到"其余"分支、
+#     弹回主功能菜单。看着像 bug, 但这就是旧核心的观感(整条子菜单只有一个可用按钮), 逐字保留。
+#   * 加入失败(活动期间 / 退出需求不满足)时**仍然关窗** —— 旧 `Faction.cpp:168` 在确认分支末尾
+#     无条件 `CLOSE_GOSSIP_MENU()`, 逐字保留(与缺陷 [2] 的区别只在于"不再多打一条成功提示")。
+#   * `Player::faction = 0` 的"未加入"语义、以及"退出后 `GetSuffix(0)` 返回空串"的连带效果
+#     (换名字后缀的消费方在 B8), 一律照旧。
+#
+# (6) 跨模块改动与依赖(**改 B7 前先读这一节**)
+# --------------------------------------------------------------------------------------------------
+#   a) ⚠️ **framework 补了 1 行**(本序位依赖的接线, 原表缺这一条):
+#      `mod-zh-framework/src/MainFunc/MainFunc.cpp` 的 `Load()` 里 `功能选择` 名字映射表
+#      **缺 `"自定义阵营" -> MF_FACTION`**。逐条比对旧表(旧 36 条 / 新 35 条): 旧核心
+#      `MainFunc.cpp:142-143` 有, 新表**唯独漏了它**。后果是**静默**的 ——
+#      `__主功能配置` 里配了"自定义阵营"的那一行会落进末位 `else -> MF_NONE`,
+#      点它既不进子菜单也不报错(走 MF_NONE 的"回上级菜单"分支), 看起来就像"这个功能没做"。
+#      ⇒ 属"漏注册"类(与钩子红线 §5.1.1 同类); 已补 + 就地注释。
+#      **向后兼容**: 此前没有任何行为依赖"自定义阵营 -> MF_NONE"(线上那一行本来就是坏的)。
+#   b) **零改动自动生效的三处**(本序位只注册 `sReq->RegisterFactionReader(...)`, 对方一行不改):
+#        * `Requirement`(校验 + 文案): 旧 `Requirement.cpp:560` 与 `:270/?/:825/:962`;
+#        * 序位 41 VIP 的 `GC_S_CHAR` 第 3 段(`VIP.cpp:473`, 旧 `GCAddon.cpp:1070`);
+#        * B5 序位 47 CustomEvent 的 `Subgroup()` `C_ET_FACTION` 分支
+#          (`CustomEvent.cpp:1818`, 旧 `Event.cpp:1825 pl->faction`)——
+#          ✅ 已同步更新 `mod-zh-instance/features.txt` [不可表达项 G] 与 CustomEvent.cpp 的就地注释
+#          (原文写的是"B7 之前不可用", 现已解除, 不改会让后人以为它还坏着)。
+#   c) **本序位引入的唯一领域模块间编译依赖**: `mod-zh-pvp -> mod-zh-instance`
+#      (`sEvent->InEvent(player)`, 旧 `Player::InEvent()`)。与 `mod-zh-chars` VIP/HonorRank
+#      依赖 `mod-zh-items` 的 `ItemMod.h` 同类。报 `C1083 无法打开包括文件 CustomEvent.h`
+#      说明 `mod-zh-instance` 不在构建树里(缺目录 / 被 disabled / 新增后没重跑 CMake), **不是**代码问题。
+#      依赖方向无环(instance 只依赖 framework)。
+#   d) ⏳ **跨批次待办(其余 `player->faction` 消费方, 本序位不碰)**:
+#        * ✅ **[已兑现] `Custom/PvP/PvP.cpp:185` `PLAYER_DUEL_TEAM, FACTION_DUEL + player->faction`**
+#          —— **B7 序位 64(区域 PVP)已于 2026-09-21 落地时改读 `sReq->GetFaction(player)`**
+#          (即本序位的出口; 未注册时返回 0, 与"字段恒 0"等价)。
+#          见 features.txt 序位 64 节 (2) 与 `PvP.cpp:ApplyAreaEnterBusiness()` 的
+#          `case PVP_AREA_CUSTOM_FACTION` 内注(含"为什么走 framework 出口而不是 include Faction.h")。
+#        * ⏳ `Custom/Other/World_chat.cpp:128/145`(世界频道按门派分频道)⇒ **B8 `mod-zh-misc`**;
+#        * `Custom/FunctionCollection/FunctionCollection.cpp:213/676-678` 那两处 Faction 调用
+#          **本来就在注释块里**(死代码), 不迁移。
+#   e) ✅ 全量消费方清单已逐条 grep 核对(判据: `player->faction` / `->faction =`),
+#      除 (d) 的三处外无遗漏; `temp_faction` / `factionChatTimer` 是另外两个**无关**字段
+#      (`temp_faction` 只被构造置 0、无任何读写方).
+#
+# (7) 数据库侧(表名判定 / 迁移块 / 主键判据)
+# --------------------------------------------------------------------------------------------------
+#   * 世界库 `__自定义阵营`: 旧核心**双分支**(中文 `__自定义阵营` / 英文 `_faction`,
+#     `Faction.cpp:19-25`), 线上跑中文分支 ⇒ **中文名就是线上真实表名**, 沿用、**零迁移**、
+#     不改名、不 DROP(与序位 60 `__玩家掉落` 同一判据, CONVENTIONS §4.5 第 291 行有登记)。
+#   * 角色库 `_阵营`: 新建(角色库表名一律单个 `_` 开头)。**1 段"从别处搬数据"型迁移**,
+#     源 = `characters.faction` 列, 守卫 = 源列存在 + 目标表为空 ⇒ 按 §2.4 **放在 CREATE 之后**。
+#     只搬 `faction > 0` 的行(0 与"表里没有这一行"等价 —— 本模块对"查不到行"取 0),
+#     与序位 41 `_泡点` 只搬 `> 0` 同款。
+#   * **不猜主键**: `__自定义阵营` 全仓(含旧核心 data/sql)搜不到任何 DDL, 且它是"运营手工维护的
+#     少量配置行"; 代码语义是"重复 ID 先到先得"(`map::insert` / `emplace` 同语义)⇒ 不设 PRIMARY KEY
+#     (与序位 37/60 同一判据)。`_阵营` 是模块自管玩家数据表 ⇒ 设 `PRIMARY KEY(角色GUID)`。
+#   * ⚠️ **配表隐含约束**: `自定义阵营ID` 必须落在 **1..999** 内 —— 选择层 action 是
+#     `GOSSIP_ACTION_INFO_DEF(1000) + 门派ID`, ID ≥ 1000 会跨进确认层值域(2000 + x)被误判。
+#     (旧核心同样如此; 新实现会把这种行拒掉, 但那个条目在设计上就是点不动的 —— 要改配置。)
+#
+# (8) 钩子与注册表键位
+# --------------------------------------------------------------------------------------------------
+#   * WorldScript: {ON_LOAD_CUSTOM_DATABASE_TABLE, ON_AFTER_CONFIG_LOAD}。⚠️ 加 `if (reload)` 守卫:
+#     旧核心的 `OnAfterConfigLoad` **忽略**了形参、无条件 `LoadAll()`, 于是启动时读两遍(幂等、纯浪费);
+#     新架构沿用序位 40/60 的写法(启动时 `OnAfterConfigLoad(false)` 早于
+#     `OnLoadCustomDatabaseTable`), 手工 `.reload config` 行为与旧核心一致。
+#   * PlayerScript: {ON_LOGIN, ON_LOGOUT}。⚠️ 旧 `FactionScript` 的构造函数**没有**列 enabledHooks
+#     (旧基类也不需要), 新基类**必须**列 —— 漏了就是钩子静默失效, 这正是 §5.1.1 与
+#     apps/verify_module.py 第 [4] 项抓的那类。
+#   * `OnLogout` 是**新增**的(旧核心没有登出钩子): 归属只在加入/退出时落库, 登出无写入;
+#     本项纯做内存表清理(旧核心的归属挂在 Player 对象上随对象销毁, 本实现挂在全局 map 上)。
+#   * 注册表键位(唯一使用者约定, 后注册覆盖先注册):
+#       MainFunc : MF_FACTION(功能处理器) + SENDER_FACTION = 9002(发送器) —— 本序位独占;
+#       sReq     : RegisterFactionReader —— 本序位独占(三处消费方**只读**, 见 (6)b)。
+#     ⚠️ 旧 `DoAction` 开头就 `ClearMenu`; 新架构把"已注册的 sender"提到最前分发、尚未清菜单
+#     ⇒ `SENDER_FACTION` 的 lambda 里补了一次 `sMF->ClearMenu(pl)`(与序位 39/40 同款)。
+#
+# (9) 校验(本机无工具链, 只做静态校验)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-pvp` —— **6 项全过**:
+#     源文件 8 个 / include 34 条(缺 0)/ ScriptLoader 声明·定义·调用各 2(差集 0)/
+#     显式列钩子的脚本类 4 个(缺 0)/ 头文件声明↔定义 0 处 / SQL 2 份文件 3 张表 0 处问题
+#     (含 `__自定义阵营` 6 列 / `_阵营` 2 列 / `__玩家掉落` 5 列的双向列序核对)。
+#   * `python3 apps/verify_module.py modules/mod-zh-framework`(跨模块回归)——
+#     85 处问题, **全部是 §8.4 已登记的既有欠账**; 新增的那 7 行注释行长 ≤ 120,
+#     未触碰该文件任何一处既有超长行与文件尾, **零新增问题**。
+#   * `apps/codestyle/codestyle-cpp.py` —— 新模块源文件 + 改过的 `MainFunc.cpp` 全过
+#     (全仓 linter 被仓库里既有的 `src/.DS_Store` 卡住, 用临时目录镜像源文件绕开 —— 既有环境问题)。
+#   * `apps/import_module_sql.sh` —— ✅ **补挂 2 份**(本序位新增 `mod_zh_pvp_characters.sql`;
+#     ⚠️ 顺带发现**序位 60 的 `mod_zh_pvp_world.sql` 当时漏挂**, 一并补上, 22 → 24 份)。
+#   * **未编译、未冒烟**(见 (10))。
+#
+# (10) 冒烟回归点(本地无工具链, 需在开服实测)
+# --------------------------------------------------------------------------------------------------
+#   1) 开服日志出现 `>> 已装载 N 条自定义阵营配置。`(N = 线上 `__自定义阵营` 行数); 若为 0 ⇒
+#      先查中文表名/列名与线上是否一致(`CREATE TABLE IF NOT EXISTS` 是空操作, 查不到不报错)。
+#   2) 主功能菜单 → "自定义阵营": 能列出全部门派; 当前门派**蓝色**、其余(有归属时)**红色**、
+#      中立时**白色** —— 与旧核心观感逐条一致。
+#   3) 中立玩家进门派 → 子菜单出现 `>> 加入X` → 确认 → 提示"加入X"、发放 `加入阵营奖励模板ID`
+#      的奖励、`_阵营` 表出现该角色一行;(B8 之前**不会**看到名字后缀, 属预期)。
+#   4) 已有门派时进门派列表 → 子菜单只出现 `>> 退出X`(别的门派**没有**按钮)。
+#   5) 配了 `退出阵营需求模板ID` 的门派: 不满足需求时退出 → 报需求不足、归属**不变**;
+#      满足时退出 → 扣需求 + 提示"退出X"、`_阵营` 那一行的 `阵营ID` 变 0。
+#   6) 活动期间(`sEvent->InEvent`)点加入/退出 → 只出现"事件中不能加入门派！",**不出现**成功提示。
+#   7) `meetFaction` 需求: 配"需要门派 X"的需求模板 → 非 X 门派玩家看到"当前Y，需要X"(文案走
+#      本序位注册的门派名读取器); X 门派玩家通过。
+#   8) `GC_S_CHAR` 第 3 段: 用 GC 面板/日志确认第 3 个字段 = 当前门派 ID(客户端立绘系统据此显示)。
+#   9) **迁移核对**: 导入 `mod_zh_pvp_characters.sql` 后 `SELECT COUNT(*) FROM _阵营`
+#      应等于线上 `SELECT COUNT(*) FROM characters WHERE faction > 0`。
+#   10) **安全回归**(缺陷 [1]): 用手工构造的 `CMSG_GOSSIP_SELECT_OPTION`(action = 2000 + 另一个
+#       门派)打服务端 → 归属**不变**、`LOG_DEBUG` 出现 "Faction: 丢弃非法 action";
+#       且反复打**不会**重复发放加入奖励。
+#
+# (11) 旧核心 API -> 新核心的适配坑(下次碰到同名的直接抄)
+# --------------------------------------------------------------------------------------------------
+#   * `player->ADD_GOSSIP_ITEM(icon, text, sender, action)`
+#        -> `AddGossipItemFor(player, icon, text, sender, action)`;
+#     `ADD_GOSSIP_ITEM_EXTENDED(icon, text, sender, action, box, money, coded)`
+#        -> `AddGossipItemFor(player, icon, text, sender, action, box, money, coded)`(同序);
+#     `SEND_GOSSIP_MENU(npcText, guid)` -> `SendGossipMenuFor(player, npcText, guid)`;
+#     `CLOSE_GOSSIP_MENU()` -> `CloseGossipMenuFor(player)`。**(四个都是自由函数, 不再挂在 Player 上)**
+#   * `PSendSysMessage` 的格式串是 **fmt 风格**(`{}`), 旧核心的 `%s`/`%u` **必须**改掉 ——
+#     项目约定见 AGENTS.md"Use `{}` format specifiers"。本序位两处: `"加入{}"` / `"退出{}"`。
+#   * `player->GetGUIDLow()` -> `player->GetGUID().GetCounter()`。
+#   * `GOSSIP_ACTION_INFO_DEF` 两个核心**都是 1000**(`ScriptedGossip.h:68` 已核对)
+#     ⇒ action 编码可逐位沿用, 不需要重新编号。
+#   * `CharacterDatabase.PExecute("UPDATE ... WHERE guid = %u")` -> `CharacterDatabase.Execute(
+#     "REPLACE INTO `_阵营` (...) VALUES ({}, {})", ...)`(fmt 风格; 模块统一用 `Execute`/`Query`)。
+
+# ==================================================================================================
+# ★ 序位 62 GvgSys(公会战) 落地留痕(2026-09-20)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/GvgSys/` = GvgSys.h(79 行) + GvgSys.cpp(758 行)。活行 ~758/758,
+#   **启用性考古通过(三层全活)**:
+#     * 装载: `DataLoader.cpp:273` 在 `LoadAll()` 内调 `sGvgSys->LoadgvgSys()`;
+#     * 注册: `ScriptLoader.cpp:181/920` 声明并调用 `AddSC_GvgSys()`, 体内 `new GCnpcsay()`
+#             (CreatureScript, 脚本名 `gvg_npc` —— 与线上 `creature_template.ScriptName` 的隐式契约);
+#     * 消费: **七处全活** —— `World.cpp:2208`(1 秒心跳) / `Player.cpp:2400`(玩家 tick) /
+#             `Player.cpp:8281`(区域切换) / `Unit.cpp:866`(伤害累计) /
+#             `GameEventMgr.cpp:150/208`(开战/收工) / `Player.cpp:18758`(登录读 `_xlchar`)。
+#   新落点: `src/GvgSys/{GvgSys.h, GvgSys.cpp, GvgSysHooks.cpp}` 三件套(有真业务层, 按惯例拆两层)。
+#
+# (2) 机制替代: `Player` 上的 **4 个成员函数 + 6 个字段**(**本序位的核心课题**)
+# --------------------------------------------------------------------------------------------------
+#   旧核心直接给**核心类 `Player`** 加东西(`Player.h:1336-1346`):
+#     方法 `GCPlayerInTeam(bool)` / `GetGcRaceOrRace(bool)` / `IsInDistGCNPC()` / `IsInDistTELENPC()`
+#     字段 `goindisc` / `livedisc` / `inguildtime` / `lqguildtime` / `m_playereventdam` / `isfirstingvg`
+#   新架构不能给核心类加成员 ⇒ 全部搬进 `GvgSys`:
+#     方法 -> 本类的**普通函数**(`ApplyTeamAppearance` / `ResolveRace` / `IsNearZoneNpc` /
+#             `TryTeleportFromNpc`), 由各自钩子的根部调用;
+#     字段 -> 本类 `m_players`(`std::unordered_map<ObjectGuid, GvgPlayerState>`, **只存值不存
+#             裸 `Player*`**), `OnLogout` 里 erase(手动 GC)。
+#   ⚠️ 字段名映射: `goindisc -> inArea` / `livedisc -> leftArea` / `inguildtime -> guildJoinTime` /
+#      `lqguildtime -> lastRewardTime` / `m_playereventdam -> eventDamage`(map) /
+#      `isfirstingvg -> firstInGvg`。
+#
+# (3) 本序位的"提升可读性 / 可维护性"落点(6 条)
+# --------------------------------------------------------------------------------------------------
+#   [命名化 1] 旧核心用**裸 id** 调 `Findgvg(N)`(1/2/3/4..10 的含义只能从调用点反推)⇒ 命名化为
+#            `GVGCONF_DEFENDER_START` / `_ATTACKER_START` / `_ZONE` / `_TELEPORT_MIN` / `_MAX`。
+#   [命名化 2] 旧核心在调用点直接写 `sSwitch->GetValue(GVG_113)` 这类裸枚举 ⇒ 每个键给一个
+#            **用途别名**(`SW_WS_TITLE` 等 17 个)。行为零变化, 但调用点语义自明。
+#            ⚠️ **刻意不缓存取值** —— `Switch::GetValue` 是线性扫描 + 每次新建 `vector<string>`;
+#              缓存会把"本模块必须在 base 的 `Switch::Load()` 之后装载"变成隐性约束 ⇒ 不引入顺序赌注。
+#   [命名化 3] 旧 gossip 的 **sender / action 两列全是裸数字**, 且故意用"展示行 sender=1000/1002、
+#            action=1; 真动作行 sender=1、action=1000/1002"的把戏 ⇒ 提为 6 个具名常量 +
+#            文件内注释写清"为什么这样编"(这是旧核心的**分派键**约定, 逐位保留)。
+#   [收敛 4] `areaids` 的 `'#'` 分隔串在旧核心被**逐字重复解析 5 处**(每处都是
+#            `Tokenizer` + `std::set` 重建), 其中一处 (`IsInAreaGC`) 在**每一次伤害事件**上都会跑
+#            ⇒ 装载期**预解析一次**成 `GvgConf::areaIds`, 5 处收敛为一次 O(log n) 查找。
+#   [收敛 5] 同一条 `UPDATE GuildvsGuild ... WHERE guid = 1` 在旧核心**写 5 遍**(只有"要不要一起
+#            写 `data` 列"不同)⇒ 收敛为 `PersistOccupierLocked(bool writeTime)`, 把该差异变成
+#            显式参数(避免"某处漏写 data"或"某处多写 data"这类静默不一致)。
+#   [收口 6] 旧核心两处按 GUID 查角色名、一处查公会名 ⇒ 收成文件内两个小助手
+#            (`PlayerNameByGuid` / `GuildName`, 后者含"公会已解散返回空串"的兜底)。
+#
+# (4) 已修复的旧核心缺陷(8 处)
+# --------------------------------------------------------------------------------------------------
+#   [1] **空指针崩溃(最高危)**: `StartEventSys` / `UpdateGvGevent` / `StopEventSys` 三处把
+#       `Findgvg(3)` 的结果**不判空**直接解引用 `gcnpc->areaids` ⇒ 只要 `_活动_公会战` 里没有
+#       id = 3 那一行(配表漏一行, 或整表为空却已配了 GameEvent), **开战/心跳/收工三条路全部崩服**。
+#       (而 `IsInAreaGC` / `IsInDistGC` 两处**却判了空** ⇒ 旧核心自身前后不一致。)
+#       修复: 统一判空 + `LOG_WARN`(装载期还额外提前告警)并整体跳过。
+#   [2] **无符号下溢 ⇒ 攻城方永远赢不了**: `GVG_111`(每秒分数增量)配成 > 100 时,
+#       `uint32(100 - GVG_111)` 下溢成接近 2^32 ⇒ `GCpoint <= 那个巨数` 恒真 ⇒ `GCpoint += GVG_111`
+#       直接越过 100 ⇒ 后面的 `GCpoint == 100` 判据**永不成立**。
+#       修复: `GCpoint = min(100, GCpoint + step)` 收敛。
+#   [3] **堆缓冲区溢出(可被利用)**: `GCtijiao` / `GCsy` 用 `new char[800]` + `sprintf` 拼文本,
+#       其中含**公会名 / 会长名 / 物品名**(玩家可控长度)⇒ 合计超 800 字节即堆溢出。
+#       修复: 全程 `std::string`。
+#   [4] **重复解析 / 隐性脏数据**: 见 (3)[收敛 4]。顺带修掉 `atol("")` 把 **area 0** 塞进集合的
+#       隐性脏数据(真正的 area 0 不存在, 行为无差异)。
+#   [5] **并发穿透 ⇒ 白扣申请物品(安全类, 玩家可感知)**: gossip 分发跑在**世界会话线程**(多线程),
+#       而"检查 挑战者位为空 ⇒ 扣物品 ⇒ 占挑战者位"是**三步非原子**操作 ⇒ 两个公会会长同时点"申请"时
+#       双方都能通过检查, 后一个写覆盖前一个, 但**两人的申请物品都被扣掉**。
+#       修复: 三步收进同一临界区(`m_applyMutex`; 因扣物品不能放 `m_mutex` ——
+#       那条锁在活动期间每次伤害事件都要取)。
+#   [6] **攻方获胜后世界状态条不消失**: 攻方打满 100 并倒计时归零那条路只置 `GCevent = false`,
+#       **从不发** `SendUpdateWorldState(GVG_112/113, 0)`(只有 `StopEventSys` 发)⇒
+#       进度条永久留在**所有在线玩家**屏幕上, 直到下一次收工。
+#       修复: 该路径补发隐藏。
+#   [7] **倒计时公告刷屏**: 旧核心把 `SendServerMessage(...)` 写在**遍历场内玩家的循环体内**
+#       ⇒ 场内 N 人 = 全服收到 N 条完全相同的倒计时公告。修复: 每次心跳只播一次。
+#   [8] **"每日收益"门槛恒假(死路径, **如实复刻不补写**)**: 见 (5) 最后一条 —— 这是**唯一一处
+#       刻意保留的旧缺陷**, 因为它需要"给 `_xlchar.inguildtime` 写值"才谈得上修复, 那属于**新功能**。
+#
+# (5) 刻意**不修**的旧行为(避免"顺手改掉"没人知道它是有意的)
+# --------------------------------------------------------------------------------------------------
+#   * `StopEventSys` 的"守方守住"分支**不写** `data` 列(另一分支写 `data = time(NULL)`)。
+#     不是漏写: `data` 的语义是"当前占领方**取得**这座城的时间", 守方守住时并没有新的占领者
+#     ⇒ 不写才是对的。内存里的 `m_occupierSince` 同样不更新, 一起保留。
+#   * `StopEventSys` 里 `setGuildId1(getGuildId1())` 是**自赋值**(显然是复制粘贴残留), 无害, 照删。
+#   * 世界状态**发给全体在线玩家**(不限在区域内的人)⇒ 全服都能看到公会战进度条。看着像漏了区域
+#     过滤, 但这正是"全服事件"的观感, 逐字保留。
+#   * `IsInDistTELENPC` 每个玩家 tick 都掷一次 `urand(4, 10)` ⇒ 会扰动**全局随机序列**。
+#     旧核心如此(只有攻方公会成员站在传送 NPC 旁才走到这一行), 保留 —— 且 `urand` 的**位置**
+#     必须与旧核心一致(在"公会/距离"两道判断**之后**), 否则会改变同 tick 里其它玩法的随机结果。
+#   * `GetGcRaceOrRace` 名叫"取值"却**有副作用**(加/删 `GVG_178`/`GVG_179` 外观光环)。名字确实是
+#     坏的, 但拆开会让"取种族"与"开关光环"的**调用次数**发生变化(`AddAura` 的重复调用次数是
+#     旧核心观感的一部分)⇒ 只做**重命名**(`ResolveRace`), 不拆函数。
+#   * ⚠️ **"公会成员每日收益"的发放门槛恒假**: `if (player->inguildtime && player->inguildtime
+#     < m_gvgTime)` —— 而 `inguildtime` / `lqguildtime` 在整个旧核心(**含 3.3 MB 补丁
+#     `commit-24bdf9e`、含 SQL**)里**只有"登录时从 `_xlchar` 读出"和"初始化成 0"两种动作,
+#     从来没有任何写入方** ⇒ 两列恒为 0 ⇒ 门槛恒假 ⇒ "领取每日收益"**永远只回一句
+#     "公会战之前加入公会的玩家才可以领取"**, 发放分支不可达(`lqguildtime = now` 那行永不执行)。
+#     本实现**照读 `_xlchar` 这两列并照写该判据**(而不是把 0 写死) —— 理由: 线上库是否被人工/
+#     外部工具写过这两列无法从仓库证实, 写死 0 会引入一个"看不见的差异"; 照读则与旧核心逐位一致。
+#     要让它真正生效, 得先有人给 `_xlchar.inguildtime` 写值 —— 那属于**新功能**, 不在迁移范围。
+#
+# (6) 跨序位 / 跨模块待办(**改 B7 后续序位前先读这一节**)
+# --------------------------------------------------------------------------------------------------
+#   a) ✅ **[跨序位待办 —— 已由序位 63 兑现]** `_xlchar` 的归属 = 序位 63 CharPvpTop
+#      (它读/写 top / toptitle / lasttop 三列)。本序位原先在登录时也读它的
+#      `inguildtime` / `lqguildtime` 两列(旧 `Player.cpp:18758`)。
+#      ⇒ **序位 63 落地时已把这次查询合并**进 CharPvpTop::OnLogin 的**统一装载口**
+#      (一次 `SELECT top,toptitle,lasttop,inguildtime,lqguildtime`), 再由
+#      `sGvgSys->SetGuildTimes` **推送**给本序位 —— 登录路径上同一张表**只查一次**。
+#      ⚠️ 方向是 **push 而非 pull**(本序位只收不查, `OnLogin` 退化为 `try_emplace` 占位),
+#         避免依赖两个子系统注册顺序的先后。
+#      详见序位 63 节 (7), 以及 `GvgSys.h`:`SetGuildTimes` / `GvgSys.cpp`:`OnLogin` 的就地注释。
+#      ⚠️ **更正(2026-09-22)**: 原文写"已登记进 `sql/base/verify_exempt.txt`(不建表)" ——
+#      现该表 DDL **已由** `mod_zh_pvp_characters.sql` 建出, 豁免登记**已移除**。
+#      见本文件末尾「追加 3」。
+#   b) ✅ **本序位不新增任何领域模块间依赖**: 只 include `mod-zh-base` 的 `Switch.h` / `MyString.h`
+#      (枚举与文本库, 序位 2/1 随 base 一起迁移)⇒ `mod-zh-pvp` 的依赖面不变。
+#   c) ⚠️ **注册表键: 本序位一个都不占**(无 MainFunc / GCAddon / Req / Rew 键)。
+#   d) 缺陷 [1] 的"配表漏 id = 3"这类问题, 现已提前到**装载期**告警(旧核心要到开战才崩)——
+#      回归点见 (9) 第 1 条。
+#
+# (7) 数据库侧(表名判定 / 建表 / 豁免)
+# --------------------------------------------------------------------------------------------------
+#   * 世界库 `_活动_公会战`: 旧核心**无 CONFIG_ZHCN_DB 中英分支**(表名直接写中文)⇒ 中文名即
+#     **线上真实表名**(CONVENTIONS.md §4.6 的 12 张之一)⇒ **沿用中文表名 + 中文列名、零迁移**、
+#     不改名、不 DROP。已在 `sql/base/mod_zh_pvp_world.sql` 补 `CREATE TABLE IF NOT EXISTS`
+#     (14 列, 与 `GvgSys::Load()` 的 SELECT 列序逐字对齐; **不设 PRIMARY KEY** —— 代码语义是
+#     "重复 id 先到先得", 凭空指定 PK 会建出"重复行报错"的约束, 与语义不完全一致)。
+#     ⚠️ **id = 3 那一行是硬依赖**(战场定义/矩形/每日收益物品), 配表务必保留。
+#   * 角色库 `GuildvsGuild`: 旧核心**只有英文名、全仓搜不到任何 DDL** ⇒ 沿用英文原名。
+#     ⚠️ **更正(2026-09-22)**: 原文写"**不建表**、只读写 + 已登记 verify_exempt.txt" ——
+#     现 DDL **已并入** `mod_zh_pvp_characters.sql`(4 列, PK(guid)), 豁免登记**已移除**。
+#     ⚠️ 旧核心的 `else` 分支会 `INSERT INTO GuildvsGuild (guid) VALUES ('1')` 补一行 ——
+#        本实现**不做**这次插入: 观测效果完全相同(查不到行 ⇔ 三列都是 0 ⇔ 行存在但三列全是默认 0),
+#        且"给存量表建初始行"不属于迁移职责。建出来是**空表**, 如需物理一致可手工
+#        `INSERT IGNORE INTO GuildvsGuild (guid) VALUES (1);`(不影响任何可观测行为)。
+#   * `apps/import_module_sql.sh`: ✅ **无需改动** —— 本序位追加进的是**已挂载**的
+#     `modules/mod-zh-pvp/sql/base/mod_zh_pvp_world.sql`(序位 61 时已补挂)。
+#
+# (8) 校验结果(2026-09-20)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-pvp` —— ✅ **全部通过**
+#     ([1] 风格 / [2] 62 条 include 缺失 0 / [3] 三方一致 3-3-3 差集 0 /
+#      [4] 8 个脚本类 enabledHooks 零缺失 / [5] 头声明↔定义 双向 0 /
+#      [6] 2 份 SQL 4 张表 0 处问题 —— 含 `_活动_公会战`(14 列) ✔)。
+#     ⚠️ [5] 曾报出 `GvgSys::PersistOccupierLocked` **有声明无定义**(旧核心的 5 处 UPDATE 被
+#        内联在调用点、忘了落这个函数)⇒ 已补齐实现并让 5 处调用它(见 (3)[收敛 5])。
+#   * `python3 apps/codestyle/codestyle-cpp.py`(在模块目录内跑) —— ✅ **9/9 通过**。
+#   * `python3 apps/verify_module.py modules/mod-zh-base`(依赖方基线回归) —— 17 处问题,
+#     **全部是 `MIGRATION_PROGRESS.md:163` 已登记的既有欠账**(行长 >120、末尾缺换行),
+#     本序位未触碰 base 任何文件 ⇒ **零新增**。
+#   * **未编译、未冒烟**(见 (10))。
+#
+# (9) 冒烟回归点(本地无工具链, 需在开服实测)
+# --------------------------------------------------------------------------------------------------
+#   1) 开服日志: 若 `_活动_公会战` 缺 id = 3 ⇒ 出现 `>> \`_活动_公会战\` 缺少 id = 3 的战场定义行`
+#      的 `LOG_WARN`(**不是崩服** —— 这是缺陷 [1] 的修复点)。表正常时不出现该 warn。
+#   2) 配好 GameEvent 并触发开战 ⇒ 全服看到进度条(标题/分数/剩余时间三个世界状态槽)。
+#   3) 守/攻方公会成员靠近接引 NPC ⇒ 被传去各自出生点; 攻方成员靠近传送 NPC ⇒ 随机传去 4..10 号点之一。
+#   4) 进入战场区域 ⇒ 按公会换阵营外观(加 `GVG_178`/`GVG_179` 光环); 公会战**关闭期间**进入
+#      战场区域 ⇒ 收到"公会战区域地图关闭中。"并被传回**炉石绑定**点。
+#   5) 场内相互造成伤害 ⇒ 累计伤害随 tick 增长; 累计 ≥ `GVG_136` 的玩家在收工时按胜/败领到
+#      `GVG_137`/`GVG_138`。
+#   6) **缺陷 [2] 回归**: 把 `GVG_111` 配成 > 100(如 150)⇒ 分数**仍会被钳到 100**、
+#      攻方**能**获胜(旧核心此处永远赢不了)。
+#   7) **缺陷 [6] 回归**: 让攻方打满 100 并等倒计时归零获胜 ⇒ 世界状态条**立刻消失**
+#      (旧核心会一直留在屏幕上)。
+#   8) **缺陷 [5] 回归**: 两个公会会长**同一瞬间**点"申请攻打"⇒ 只有一人成功、**只有一人的**
+#      申请物品被扣(旧核心会两人都扣)。
+#   9) **缺陷 [8] 死路径确认(不是回归)**: 点"领取每日收益"⇒ 稳定回"公会战之前加入公会的玩家
+#      才可以领取", **不会**发物品 —— 与旧核心逐位一致(要改需先给 `_xlchar.inguildtime` 写值)。
+#   10) gossip 分派键核对: 点"提交攻城"菜单的**展示行** ⇒ 菜单**原地刷新**(不扣物品);
+#       点真按钮 ⇒ 才走申请/占领逻辑。若展示行就开始扣物品 ⇒ sender/action 两列写反了。
+#
+# (10) 旧核心 API -> 新核心的适配坑(下次碰到同名的直接抄)
+# --------------------------------------------------------------------------------------------------
+#   * `player->ADD_GOSSIP_ITEM(...)` / `player->SEND_GOSSIP_MENU(20001, guid)` /
+#     `player->CLOSE_GOSSIP_MENU()` -> `AddGossipItemFor(...)` / `SendGossipMenuFor(...)` /
+#     `CloseGossipMenuFor(player)`(**四个都是自由函数, 不再挂在 Player 上**)。
+#   * `sObjectMgr->GetPlayerNameByGUID(guid, out)` -> `sCharacterCache->GetCharacterNameByGuid(guid, name)`
+#     (新核心挪到角色缓存)。
+#   * 小写旧 API -> 新核心同名大驼峰: `setFaction` -> `SetFaction`、`setFactionForRace` ->
+#     `SetFactionForRace`、`getRace(bool)` -> `GetRace(bool)`、`m_homebindMapId` 等仍是公开成员。
+#   * `sWorld->SendServerMessage(...)` -> `sWorldSessionMgr->SendServerMessage(...)`(宿主已换)。
+#   * `CoreString::Format(...)` 返回的是**静态 2048 字节缓冲** ⇒ 必须**立刻**拷进 `std::string`
+#     (本模块统一 `std::string(sString->Format(...))`)。
+#   * `sSwitch->GetValue(SwithTypes)` **不缓存**(理由见 (3)[命名化 2])。
+#   * `Unit::GetCharmerOrOwnerPlayerOrPlayerItself()` 新核心仍在(`Unit.h:1295`)。
+#   * **`UNITHOOK_ON_DAMAGE` 的钩子位置与旧调用点不同**: 旧核心的伤害累计在 `Unit::DealDamage`
+#     **中段**(决斗钳位与 `if (!damage) return 0;` 之后), 新钩子在**函数最顶部**(`Unit.cpp:998`)
+#     ⇒ 业务层必须自己补 `attacker != victim` 与 `damage == 0` 两条守卫。
+#   * ⚠️ **`GameEventScript` 需要列 enabledHooks**(`GAMEEVENTHOOK_ON_START/ON_STOP`);
+#     `UnitScript` 的第 2 参是 `addToScripts`、第 3 参才是 enabledHooks(**必须写 `true, { ... }`**)。
+#   * ⚠️ `PlayerScript::OnPlayerUpdateArea(player, oldArea, newArea)` 的**参数顺序是旧区在前** ——
+#     与本模块业务层 `OnPlayerAreaChange(player, newArea, oldArea)` 相反, 钩子层必须显式倒过来。
+
+# ==================================================================================================
+# ★ 序位 63 CharPvpTop(比武大会 / PVP 排行榜) 落地留痕(2026-09-20)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/CharPvpTop/` = CharPvpTop.h(92 行) + CharPvpTop.cpp(507 行), 活行 599/599,
+#   **启用性考古通过(三层全活)**:
+#     * 装载: `DataLoader.cpp:272` 在 `LoadAll()` 内调 `sCharPvpTop->LoadTopSys()`
+#             (+ `World.cpp:3314` 在装载阶段扫 `_xlchar` 建排行榜 —— 旧核心把它拆在两处,
+#               本模块**合成同一个装载口**, 见 (3)[收敛 1]);
+#     * 注册: `ScriptLoader.cpp:179/918` 声明并调用 `AddSC_CharPvpTop()`, 体内 `new custom_top_group()`
+#             (CreatureScript, 脚本名 **`npc_top`** —— 与线上 `creature_template.ScriptName` 的隐式契约);
+#     * 消费: **七处全活** —— `World.cpp:2207`(1 秒心跳) / `Player.cpp:18758`(登录读 `_xlchar` 5 列) /
+#             `Player.cpp:8194`(区域切换) / `Player.cpp:8589`(决斗结束结算) /
+#             `Player.cpp:21685`(决斗开局) / `GameEventMgr.cpp:138/200`(开战/收工)。
+#             ⚠️ 另有第九处 `Object.cpp:1603`(`CanSeeOrDetect` 内的互相隐身)—— 那处**无钩子**,
+#                见 (4)[1]。
+#     玩法: 玩家在 `npc_top` 报名 → 活动开启时把报名者按 2 人一组随机配对、强制开一场决斗 →
+#           输家拿到"当前剩余人数"作为名次、从池子移除 → 池子只剩 1 人时该人夺冠、活动自动收工 →
+#           冠军按 `_活动_比武大会` 拿"称号光环 + 称号文本"; 其他人可领自己名次对应的物品奖励;
+#           NPC 里还能看"排行榜前 10 名"。
+#   新落点: `src/CharPvpTop/{CharPvpTop.h, CharPvpTop.cpp, CharPvpTopHooks.cpp}` 三件套
+#   (有真业务层, 按惯例拆业务/脚本两层)。SQL 见 sql/base(追加 1 张表 + 更新 1 条豁免)。
+#
+# (2) 机制替代: `Player` 上的 **7 个字段 + `DuelInfo::istop`**(**本序位的核心课题**)
+# --------------------------------------------------------------------------------------------------
+#   旧核心直接给**核心类**加东西:
+#     `Player.h:1330-1334` 7 个字段 `m_topteam` / `m_topmc` / `m_lasttopmc` / `m_toptitle` /
+#                                  `setpvptime` / `m_toptime` / `m_sendtoptitle`
+#     `Player.h:319/327`   `DuelInfo::istop`(核心结构体 `DuelInfo` 上的第 4 个字段)
+#   新架构不能给核心类加成员 ⇒ 全部合并进 `struct TopPlayerState`, 存进
+#   `m_players`(`std::unordered_map<ObjectGuid, TopPlayerState>`, **只存值不存裸 `Player*`**),
+#   `OnLogout` 里 erase(手动 GC)。
+#   ⚠️ **`istop` 的搬法值得单独说**: 旧核心靠"读 `pl->duel->istop`"来判断"当前这场是否比赛决斗"
+#      (在 `OnDuelEnd` 与心跳裁人两处用), 但新核心的 `DuelInfo` 成员**全是 `const`**
+#      (`Opponent` / `Initiator` / `IsMounted`), **不能**再加字段。
+#      ⇒ 改挂到玩家状态上: `TopPlayerState::inTopDuel`, 在 `StartTournamentDuel` 里置真、
+#        在 `OnDuelEnd` 里置假。判据从"看决斗对象"变成"看玩家状态", **语义等价**
+#        (旧核心那对 `DuelInfo` 与本模块这对玩家状态生命周期完全同始同终: 都是开局置、结算清)。
+#
+# (3) 本序位的"提升可读性 / 可维护性"落点(6 条)
+# --------------------------------------------------------------------------------------------------
+#   [收敛 1] 旧核心的装载被**拆成两个相距很远的文件**(`DataLoader.cpp:272` 读世界库配置 +
+#            `World.cpp:3314` 读角色库排行榜)⇒ 合成**同一个装载口** `Load()`(内部两半
+#            `LoadRankConfig` / `LoadCharacterTops`), 都在"自定义表装载"阶段跑。
+#   [收敛 2] 旧核心有 **5 处裸 `CharacterDatabase.PExecute("update _xlchar set ...")`**
+#            (清全表 lasttop / 清全表 titles / 写 top / 写 top+lasttop / 领奖时清 top)
+#            ⇒ 收敛为 **4 个具名写口**(`PersistClearAllLastTop` / `PersistClearAllTitles` /
+#            `PersistTopOnly` / `PersistTopAndLastTop`)。用途从调用点自明,
+#            "这次到底改哪几列"不必再去读 SQL 串。
+#   [收敛 3] 旧核心的**配对中间容器** `VCtopCustom[teamid]` 只在"`AddTopTeam` 写 → 紧接着
+#            `SengPVPgo` 读"这一次迭代内转手 ⇒ 整体删掉, 改成 `StartTournamentDuel(teamId, low1, low2)`
+#            直接传参。(⚠️ 名字相近的 `VCTopSys` 是**配置**表, 与它无关, 仍在。)
+#   [命名化 4] 旧核心在调用点直接写裸枚举 / 裸数字 / 裸哨兵:
+#              `sSwitch->GetValue(TOP_93..97)`、5 个 gossip action(1..5)、哨兵 `999`/`0`、
+#              `SEND_GOSSIP_MENU(20000)`、硬编码的夺冠法术 `47292`、排行榜上限 `10`
+#              ⇒ 全部提进 `namespace CharPvpTopConst` 并给**用途别名**
+#              (`SW_ARENA_AREA` / `RANK_SIGNED_UP` / `ACTION_SIGN_UP` / `CHAMPION_SPELL` …)。
+#            ⚠️ **刻意不缓存 `Switch::GetValue`** —— 与序位 62 [命名化 2] 同一理由:
+#              `GetValue` 是线性扫描 + 每次新建 `vector<string>`; 缓存会把"本模块必须在 base 的
+#              `Switch::Load()` 之后装载"变成隐性约束。
+#   [命名化 5] 旧核心的**三个判定助手** `Isintop(guid)` / `IsEventActive(eventid)` /
+#              `FindTopSys(rank)` 散落在头文件里且名字含义不清 ⇒ 收敛成 `IsInArenaArea` /
+#              `IsEventActive` / `FindConfLocked`(后者带 `Locked` 后缀, 明确"调用方必须持锁")。
+#            ⚠️ "持锁"这件事靠**命名**表达而不是注释, 是本序位对 (9)[并发] 的配套: 谁忘了持锁,
+#              在 review 里一眼就能看出来。
+#   [收敛 6] 旧核心有 **4 份**"遍历所有在线会话"的样板(心跳裁人 / 重建池子 / 两处刷称号),
+#            每份都是 `for (itr = sWorld->GetAllSessions().begin()...)` 加三重判空
+#            (`itr->second && ->GetPlayer() && ->IsInWorld()`)—— 这是**每次心跳**都要跑的路径。
+#            ⇒ 改用 `sWorldSessionMgr->DoForAllOnlinePlayers(lambda)`, 三重判空收进一处
+#              (`WorldSessionMgr::DoForAllOnlinePlayers` 自带)。
+#
+# (4) ★ 已知差异(4 条 —— **2 条不可表达 + 2 条落点差**, 全部登记不修)
+# --------------------------------------------------------------------------------------------------
+#   [1] ★★ **"非同队互相隐身"丢失(不可表达)**: 旧核心在 `Object.cpp:1603-1645`
+#       (`WorldObject::CanSeeOrDetect` **内部**)插了一段: 比赛期间、场内、两玩家都在决斗中且
+#       `m_topteam` 不同 ⇒ **互相看不见**。这是本玩法"盲打对阵"的**观感本体**。
+#       新核心**没有任何可见性钩子**:
+#         * `Scripting/ScriptDefines/WorldObjectScript.h` 只有 `Create` / `Destroy` / `SetMap` /
+#           `ResetMap` / `Update` 五个, 没有 `CanSeeOrDetect`;
+#         * `ScriptMgr.h` 里带 `Visible` 字样的三个都不是它 ——
+#           `OnPlayerNotVisibleGloballyFor` 只服务 Who/频道/好友列表的 **GM 隐身**;
+#           `OnPlayerSetServerSideVisibility[Detect]` 是"我对外隐身"的**单向**标志,
+#           无法表达"对甲可见、对乙不可见"这种**成对**关系。
+#       ⇒ **只能登记差异, 不发明机制**(不擅自改用相位/隐身光环 —— 那会改变可见性之外的东西,
+#          例如小地图/团队框体/AI 索敌)。这是本域**唯一丢掉的功能面**。
+#   [2] **称号前缀不显示(不可表达)**: 旧核心把称号写进**全局玩家数据**
+#       (`sWorld->UpdateTopPlayerData` → `GlobalPlayerData.topname`), 再由核心在角色名 / Who /
+#       频道前缀处显示。`GlobalPlayerData` 在新核心**整体不存在**(`mod-zh-base` 的 §6 映射表
+#       已定其读口为 `sCharacterCache`, 而 `CharacterCacheEntry` **没有 topname 字段**),
+#       且它的消费点全在核心内部、无钩子。
+#       ⇒ **称号数据照存照写、称号光环照发、夺冠公告照播、`_xlchar.toptitle` 照落库**,
+#          只是**不在名字前显示前缀**。取角色名走 `sCharacterCache->GetCharacterNameByGuid`。
+#   [3] **决斗结算的落点更早**: 旧核心那段在 `Player::DuelComplete` **尾部**
+#       (`PLAYER_DUEL_TEAM` 已清零、`duel` 即将 `delete` 之前); 新核心唯一的钩子
+#       `OnPlayerDuelEnd` 在 `Player.cpp:6619`, 位于 `switch (type)` 清理**之前**
+#       ⇒ 结算时两名玩家的 `PLAYER_DUEL_TEAM` **尚未**清零(旧核心是 0)。
+#       结算本身只读写本模块状态 + 发包, **不受影响**; 但业务层**绝不能**去动
+#       `winner->duel` / `loser->duel`(钩子返回后核心还在用, 见钩子层文件头)。
+#   [4] **普通 `/duel` 在比武场内不再被拉长到 10 秒**: 旧核心是改**核心**
+#       `Player::UpdateDuelFlag` 的等待秒数, 对"场内任何人发起的任何决斗"都生效;
+#       新架构只能让**本模块创建的比赛决斗**走 10 秒(做法见 (11) 末条), 亲手 `/duel`
+#       仍走新核心默认的 3 秒。⇒ 玩家在比武场里手动约架的手感与旧核心略不同。
+#
+# (5) 已修复的旧核心缺陷(5 处, 三段式)
+# --------------------------------------------------------------------------------------------------
+#   [1] **死参数**: `SendAndClearTopBuff(Player*, bool onlyph)` 的 `onlyph`
+#       旧行为: 函数体里**从未被读**; 两处调用点都不传它(取默认 `false`), 默认值也不影响行为。
+#       修复:   删参, 改名 `ClearTopBuff`(并把它并入 `SendTopTitle` —— 两者本来就是同一件事的两半)。
+#       影响面: 零(纯清理)。回退: 加回一个被忽略的形参即可(无实义)。
+#   [2] **装载日志表名写错 + 计数差 1**
+#       旧行为: 打印 "读取自定义功能数据表**1_topsys**", 实际读的是 `_活动_比武大会`(表名 100% 错,
+#               会误导排障); 且 `nCount` 从 1 起算、循环里自增 ⇒ 打印的是**实际条数 + 1**。
+#       修复:   `LOG_INFO("module.zh_pvp", ...)` + 真实表名 + 真实条数。
+#       影响面: 仅日志文本。回退: 无(这是排障信息, 不构成行为契约)。
+#   [3] **潜在 UB: 配对的局部变量未初始化**
+#       旧行为: `RollTopTeamID` 写的是 `uint32 pl1, pl2;`, 只在"掷出的下标在线性扫描里命中"时才赋值
+#               ⇒ 路径上**没有任何保证**会命中 ⇒ 可能拿**未初始化值**去 `AddTopTeam` / 开决斗。
+#       修复:   `PickAndRemoveRandom(pool)` 找不到时返回 **0**, 调用方按"配对失败"跳过。
+#       影响面: 仅"扫描未命中"这条(旧核心必崩/错配); 正常路径零变化。
+#       回退:   把返回值改成"不检查"(不推荐 —— 那是 UB)。
+#       ⚠️ **刻意保留旧算法与随机数消耗序列**(先掷下标、再线性扫描、再 erase; 每组恰好消耗
+#          `urand` 两次) —— 项目 RNG 纪律: 换洗牌算法会改变**全局**随机序列, 扰动同一 tick 里
+#          其它玩法的结果(同序位 62 保留 `urand(4, 10)` 的处置)。**只消除 UB, 不做优化**。
+#   [4] **排行榜容器的"名次 0"污染 + 显示范围由 `.size()` 决定 + `operator[]` 边显示边改容器**
+#       旧行为: (i) `LoadCharacterTops`(启动扫表)与登录读表时**无条件**执行
+#                   `m_playertopph[m_lasttopmc] = guid` ⇒ **所有没打过比赛的人**(`lasttop = 0`)
+#                   都会往排行榜里塞一条"第 0 名";
+#               (ii) 于是 `m_playertopph.size()` 几乎永远非 0 ⇒ "暂无排行榜"分支**不可达**;
+#               (iii) 显示循环 `for (i = 1; i < size + 1; ++i)` **按 size 截断** ⇒ 名次键不连续时
+#                    (键只有 1/3/5, size = 3)会**漏显**第 5 名;
+#               (iv) 更糟: 循环体里用 `m_playertopph[i]`(`std::map::operator[]`)查 —— **查不到
+#                    就往容器里插一条 0**, 即"显示过程中改动被显示的容器"。
+#       修复:   三处一起修 —— ① 只在 `lasttop != 0` 时登记; ② 显示改成"按名次升序遍历**真实键**"
+#               (不再用 size); ③ 查找改 `find`(不再用 `operator[]`)。
+#       影响面: 名次连续时显示结果与旧核心**逐条一致**; 名次不连续时**更完整**(旧核心会漏显,
+#               且每显示一次就往容器里插脏键)。
+#       回退:   把三处分别改回 `无条件登记` / `size 截断` / `operator[]`。
+#   [5] **配对失败却先把两人标成"在队"**
+#       旧行为: 旧 `SengPVPgo` 把 `pl1->m_topteam = pl2->m_topteam = teamid;` 写在
+#               `GameObject* obj = pl1->GetMap()->GetGameObject(topGobGuid); if (!obj) return;`
+#               **之前** ⇒ 比武场 GO 取不到时, 两人被标进本队却**没有决斗**。
+#               `m_topteam` 正是"非同队互相隐身"(已知差异 [1])与 `inTopDuel` 判据的来源
+#               ⇒ 半截状态会污染后续判断。
+#       修复:   把"入队"挪到 GO 判空**之后**。
+#       影响面: 仅"GO 取不到"这条异常路径; 正常路径零变化。回退: 把两行赋值挪回 GO 判空之前。
+#
+# (6) 刻意**不修**的旧行为(6 条, 逐字保留)
+# --------------------------------------------------------------------------------------------------
+#   * `SendTopTitle(true)` 里那句 `ToggleDND()` —— 每次活动开战/收工都会**翻转一次**
+#     "请勿打扰"标志。看着像误用(它出现在"刷新名字"的上下文里), 但旧核心如此, 逐位保留。
+#   * `update _xlchar set lasttop = 0` 与 `set lasttop = 0,toptitle = ''` **都没有 WHERE**
+#     ⇒ 意图就是"**全表**清零"(清掉上一届的称号与名次), 保留(没加 WHERE 就是对的)。
+#   * `SendTopTitle(false)` 分支**不**清 `_xlchar`、也**不**重置 `lastTopRank`
+#     (只有 `(true)` 分支重置)—— 这是"收工时清上一届"与"开战时清"两条路的**不对称**,
+#     看着像漏写, 实际是旧核心的既有语义, 逐位保留。
+#   * 领奖(gossip action 2)时**不校验**该名次是否配了奖励物品: `FindConfLocked` 取不到或
+#     `itemId == 0` 就**静默不发物品**, 但**仍然**把名次清 0 并回一句"领取成功"。
+#     这是"玩家点了就消耗名次"的语义 ⇒ 保留(不擅自加校验/加提示 —— 那会改变玩家的可用次数)。
+#   * 报名时**不校验**活动是否已开始、也**不校验**是否在场内(菜单层已挡, 但 action 由客户端回传)
+#     —— 旧核心不挡, 保留(与序位 61 Faction 的"安全类修复"不同: 这里**没有**可刷的资源,
+#       无非是报名早了/在场外报名, 属运营观感而非漏洞)。
+#   * `isfirst`(旧构造里置 `false`、无任何读取方)与 `m_toptime` / `m_sendtoptitle`
+#     (全仓只有"初始化"与"赋值", **零读取方**)⇒ 前两个随 `TopPlayerState` 保留为字段并照写,
+#     `isfirst` 连写入点都只是 `= true` 且本模块的开停已由 `m_eventActive` 表达 ⇒ **不迁**, 仅登记。
+#
+# (7) ★ [跨序位兑现] `_xlchar` 的登录查询合并(序位 62 的待办)
+# --------------------------------------------------------------------------------------------------
+#   **背景**: 序位 62 GvgSys 与序位 63 CharPvpTop 都要在**登录路径**上读角色库 `_xlchar`
+#   (旧 `Player.cpp:18758` 那段是**一次性**读 5 列)。若各自查一次 ⇒ 同一张表在每次登录时被查两遍。
+#
+#   **处置(已完成)**: `_xlchar` 的**唯一读者 = 序位 63**。`CharPvpTop::OnLogin` 用**一条**
+#   `SELECT top,toptitle,lasttop,inguildtime,lqguildtime FROM _xlchar WHERE guid={}` 全取,
+#   然后把 `inguildtime` / `lqguildtime` 通过 **`sGvgSys->SetGuildTimes(guid, join, reward)`**
+#   推给序位 62; `GvgSys::OnLogin` 退化为 `m_players.try_emplace(guid)` 占位(**不再查表**)。
+#
+#   ⚠️ **为什么是 push 而不是 pull**: 若让 GvgSys 反过来调 `sCharPvpTop->GetGuildTimes(...)`,
+#      就隐含了"CharPvpTop 必须已登录过"的**装载/注册顺序**依赖(两个子系统在不同脚本类里注册,
+#      顺序不保证)⇒ 一旦顺序反了就是**静默读到 0**。push 方向把顺序依赖**彻底消除**:
+#      GvgSys 只被写、从不主动读, 且用 `try_emplace` 保证"先到先建、后到覆盖字段"。
+#      这已写进 `GvgSys.h` 的 `SetGuildTimes` 注释(供后来者复用这个判断)。
+#
+#   ⚠️ **这是本序位唯一的跨序位改动面**: 动了 `GvgSys.h`(加 1 个 public 声明)与
+#      `GvgSys.cpp`(`OnLogin` 重写 + 加 `SetGuildTimes` 实现)。**未碰任何核心文件**。
+#      序位 62 的"每日收益"死路径语义**完全不变**(照读、照判、照恒假)。
+#
+#   **本序位不新增领域模块间依赖**: 只 include `mod-zh-base`(`Switch.h` / `MyString.h`)
+#   与**模块内**的 `../GvgSys/GvgSys.h`(同模块相对路径)。依赖面不变 —— 序位 61 引入的
+#   `mod-zh-pvp -> mod-zh-instance`(CustomEvent)本序位**不改动**, 也**不依赖**它。
+#   ⚠️ **注册表键: 本序位一个都不占**(无 MainFunc / GCAddon / Req / Rew 键)。
+#      唯一的隐式契约是 **CreatureScript 脚本名 `npc_top`** 必须与线上
+#      `creature_template.ScriptName` 一致(否则 NPC 点不动, 且**不报错**)。
+#
+# (8) 数据库侧(表名判定 / 建表 / 豁免)
+# --------------------------------------------------------------------------------------------------
+#   * 世界库 `_活动_比武大会`: 旧核心**无 CONFIG_ZHCN_DB 中英分支**(表名直接写中文,
+#     `CharPvpTop.cpp:28`)⇒ 中文名即**线上真实表名**(CONVENTIONS.md §4.6 的 12 张之一)
+#     ⇒ **沿用中文表名 + 英文列名、零迁移**、不改名、不 DROP。已在
+#     `sql/base/mod_zh_pvp_world.sql` 补 `CREATE TABLE IF NOT EXISTS`(4 列 `entry,name,itemid,buff`,
+#     与 `Load()` 的 SELECT 列序逐字对齐; **不设 PRIMARY KEY** —— `entry` 在旧核心**只写不读**,
+#     不能当主键)。
+#     ⚠️ **源文件是 GBK 编码**: 旧 `CharPvpTop.cpp` 第 1 行虽有
+#        `#pragma execution_character_set("utf-8")`, 那只影响编译出的字面量, **源文件本身仍是 GBK**。
+#        转录表名时按 GBK 解码, 与线上表名逐字节一致(与序位 61 Faction 的 `"[无]"` 同一坑)。
+#     ⚠️⚠️ **本表最特殊的约束: 行的物理顺序 = 名次**。旧核心用 `nCount` 从 1 起算做 map 键
+#        ⇒ "第 1 行 = 名次 1", 而 `SELECT` **没有 `ORDER BY`** ⇒ 名次完全由**存储顺序**决定。
+#        本模块**逐位保留**这一语义 ⇒ 建表里**不设** AUTO_INCREMENT、**不设**唯一键 ——
+#        任何"让库重排行"的约束/优化都会**静默改变名次映射**。
+#   * 角色库 `_xlchar`: 旧核心**只有英文名、全仓搜不到任何 DDL** ⇒ 沿用英文原名。
+#     ⚠️ **更正(2026-09-22)**: 原文写"**不建表**、只读写 + 已登记 verify_exempt.txt" ——
+#     现 DDL **已并入** `mod_zh_pvp_characters.sql`(**6 列**, PK(guid)), 豁免登记**已移除**。
+#     (注: 上面序位 63 段里"全 5 列"是**装载用的 SELECT 列数**, 表的物理列数是 **6**。)
+#   * `apps/import_module_sql.sh`: ✅ **无需改动** —— 追加进的是**已挂载**的
+#     `modules/mod-zh-pvp/sql/base/mod_zh_pvp_world.sql`。
+#
+# (9) 校验结果(2026-09-20)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-pvp` —— ✅ **全部通过**
+#     ([1] 风格 / [2] 91 条 include 缺失 0 / [3] 三方一致 4-4-4 差集 0 /
+#      [4] 11 个脚本类 enabledHooks 零缺失(另 2 个未传第二参数, 基类会启用全部钩子)/
+#      [5] 头声明↔定义 双向 0 /
+#      [6] 2 份 SQL **5 张表** 0 处问题 —— 新增 `_活动_比武大会`(4 列) ✔)。
+#   * `python3 apps/codestyle/codestyle-cpp.py`(在**仓库根**跑) —— ✅ 通过
+#     (全仓 linter 被仓库里既有的 `src/.DS_Store` 卡住一条 "Could not decode file",
+#      与本序位无关, 其余零问题)。
+#   * **未编译、未冒烟**(见 (10))。
+#
+# (10) 冒烟回归点(本地无工具链, 需在开服实测)
+# --------------------------------------------------------------------------------------------------
+#   1) 开服日志出现 `>> 已装载 N 条比武大会名次配置。`(N = 线上 `_活动_比武大会` 行数);
+#      N 为 0 时先查中文表名/列名与线上是否一致(`CREATE TABLE IF NOT EXISTS` 是空操作, 查不到不报错)。
+#   2) 主功能/`npc_top` 对话: 未报名 ⇒ 出现"比武大会报名"; **报名后**再点 ⇒ 出现"你已报名"。
+#   3) 活动开启后点 NPC ⇒ 出现"比武大会已经开始"(不再给报名按钮); **停下活动**后再点,
+#      有名次的人 ⇒ 出现"领取比武大会奖励"(该名次配了 `itemid` 时)或"比武大会报名"(没配/名次为 0)。
+#   4) 领奖 ⇒ 物品 +1、名次清 0、回"领取成功"; **再点一次** ⇒ 不再能领(名次已是 0)。
+#   5) 排行榜: 点"比武大会排行榜" ⇒ 列出**名次升序**的前 10 名(格式 = `称号文本;角色名`,
+#      该名次没配称号时 = `第N名;角色名`)。
+#      **缺陷 [4] 回归**: 手工造一个"名次键不连续"的库(如只有第 1 与第 5 名有 `lasttop != 0`)
+#      ⇒ 列表**必须**两行都在(旧核心只会显示 1 行, 且每看一次就往容器里插脏键);
+#      且"没人上榜"时**必须**显示"暂无排行榜"(旧核心因名次 0 的脏键而到不了这个分支)。
+#   6) 活动开战后: 每秒心跳; 超过 `SW_ROUND_SECONDS` ⇒ 全服收到"第 N 轮开始";
+#      场内成对玩家被强制开决斗并看到 **10 秒**倒计时(已知差异 [4]: 只有比赛决斗是 10 秒)。
+#   7) 一场决斗结束 ⇒ 输家 `_xlchar.top` = 当时的池子人数、血蓝回满、竞技场冷却被清
+#      (`RemoveArenaSpellCooldowns`); 赢家继续留在池里。
+#   8) 池子只剩 1 人 ⇒ 该人 `top` 写 1、`_xlchar` 的 `toptitle` 落库、收到夺冠法术
+#      (`CHAMPION_SPELL = 47292`)与"XX 夺得冠军"公告, **活动自动收工**(世界状态/GO 一并清理)。
+#   9) 报名人数 < `SW_MIN_SIGNED_UP` ⇒ 全服收到"报名人数不足 N, 比赛取消"且**活动立即停**
+#      (不等下一轮)。
+#   10) **缺陷 [5] 回归**: 把比武场 GO 的 spawn id 配成一个不存在的值(`SW_ARENA_GO`)
+#       ⇒ 配对时**不崩**, 且两人**不会**被标成"已在队"(旧核心会留下半截状态)。
+#   11) **已知差异 [1] 确认(不是回归)**: 两名非同队玩家在比赛期间**能互相看见**
+#       —— 旧核心会长达整场比赛互相隐身。这是本序位唯一丢掉的功能面, 见 (4)[1]。
+#   12) **已知差异 [2] 确认(不是回归)**: 冠军角色名**不带**称号前缀; 但夺冠公告与
+#       `_xlchar.toptitle` 都正常。见 (4)[2]。
+#   13) **跨序位回归(序位 62)**: 登录后点公会战的"领取每日收益" ⇒ 仍然稳定回
+#       "公会战之前加入公会的玩家才可以领取"、**不发物品**(死路径照旧; 证明 `_xlchar`
+#       两列的合并装载没有改变序位 62 的语义)。
+#
+# (11) 旧核心 API -> 新核心的适配坑(下次碰到同名的直接抄)
+# --------------------------------------------------------------------------------------------------
+#   * **`DuelInfo` 变了三处**(本序位踩得最深):
+#       ① 旧核心 `Player::duel` 是裸指针 `DuelInfo*`(自己 `new`), 新核心是
+#          **`std::unique_ptr<DuelInfo>`**(`Player.h:1904`)⇒ 赋值用
+#          `pl->duel = std::make_unique<DuelInfo>(opponent, initiator, isMounted)`;
+#       ② `Opponent` / `Initiator` / `IsMounted` 是 **`const` 成员**(构造时给全, 之后不可改);
+#          `State` / `StartTime` / `OutOfBoundsTime` 才是可写成员;
+#       ③ 成员名**大写开头**(`duel->Opponent`, 不是旧核心的 `duel->opponent`)。
+#       同型先例: `mod-zh-instance/src/ArenaDuel/ArenaDuel.cpp:576-577`。
+#   * **"给决斗设 10 秒倒计时"的新做法(零核心改动)**: 新核心
+#     `Player::UpdateDuelFlag`(`PlayerMisc.cpp:416-427`)的判据是
+#     `duel && duel->State == DUEL_STATE_COUNTDOWN && duel->StartTime <= currTime`
+#     且 `currTime` 来自 `GameTime::GetGameTime().count()`(= unix 秒)⇒ **建决斗时**把
+#     `State` 置 `DUEL_STATE_COUNTDOWN`、`StartTime` 设成 `now + 10`、`SendDuelCountdown(10000)`,
+#     即得旧核心那 10 秒。**不需要任何钩子**。
+#   * `Player::SetUInt64Value(PLAYER_DUEL_ARBITER, obj->GetGUID())` -> **`SetGuidValue`**
+#     (新核心 `ObjectGuid` **没有**到 `uint64` 的隐式转换)。
+#   * `sObjectMgr->GetPlayerByLowGUID(low)` -> **`ObjectAccessor::FindPlayerByLowGUID(low)`**。
+#   * `sWorld->GetGlobalPlayerData(low)->name` -> **`sCharacterCache->GetCharacterNameByGuid(guid, out)`**
+#     (返回 `bool`; ⚠️ `CharacterCacheEntry` **无** `topname` 字段 ⇒ 称号前缀不可表达, 见 (4)[2])。
+#   * `sWorld->GetAllSessions()` + 三重判空 -> **`sWorldSessionMgr->DoForAllOnlinePlayers(lambda)`**。
+#   * `sWorld->SendServerMessage(...)` -> **`sWorldSessionMgr->SendServerMessage(...)`**(宿主已换)。
+#   * `player->SendNameQueryOpcode(guid)` 新核心仍有(在 `Player` 上)。
+#   * `DUEL_FLED` / `DUEL_WON` / `DUEL_INTERRUPTED` 定义在 **`src/server/shared/SharedDefines.h`**
+#     (`enum DuelCompleteType`), 不在 `Player.h`。
+#   * ⚠️ `sScriptMgr->OnPlayerDuelEnd(opponent, this, type)`(`Player.cpp:6619`)在
+#     `DuelComplete` 的**中段** ⇒ 钩子返回后核心**还在**解引用 `duel` 与 `duel->Opponent`
+#     ⇒ 业务层**绝不能**去 `reset` 或改写 `duel`(同 `mod-zh-instance/ArenaDuel` 的血泪注释)。
+#   * ⚠️ **`GameEventScript` 必须列 enabledHooks**(`GAMEEVENTHOOK_ON_START/ON_STOP`)——
+#     与序位 62 同一个坑, 第二次踩到。
+#
+# (9) ★★ 迁移期编译修复(2026-09-21 晚 —— 用户 MSVC 实测报错后补修, 属**迁移引入**)
+# --------------------------------------------------------------------------------------------------
+#   用户贴出 26 条 MSVC 报错(CharPvpTop.cpp 24 条 + PvP.cpp 2 条)。**四个根因**, 其中**一个是
+#   静默运行时错**(编译能过但读错开关槽), 比编译错误更危险 —— 详下。
+#
+#   [1] ★★★ **`SW_EVENT_ID` / `SW_ROUND_SECONDS` 被 GvgSys 的全局同名量静默遮蔽**(0 条报错!)
+#       症状: **编译期完全静默**, 但比武大会读到的是**攻城战**的开关槽 ——
+#             本 .cpp 第 74 行 include 了 `../GvgSys/GvgSys.h`(为跨序位 `SetGuildTimes`),
+#             而 `GvgSys.h:166-182` 把它的别名常量定义在**全局作用域**(那个头**整份不带 namespace**):
+#                 `::SW_EVENT_ID`          = GVG_109 (攻城战 GameEvent)
+#                 `::SW_ROUND_SECONDS`     = GVG_110
+#             而 `CharPvpTop.h:115/117` 把同名别名放在 `namespace CharPvpTopConst` 里:
+#                 `CharPvpTopConst::SW_EVENT_ID`      = TOP_93
+#                 `CharPvpTopConst::SW_ROUND_SECONDS` = TOP_95
+#             ⇒ 本 .cpp 里 6 处**未限定**的 `Sv(SW_EVENT_ID)`(477/798/821/855/1098)与
+#               1 处 `Sv(SW_ROUND_SECONDS)`(414)全部解析到**全局那个** ⇒
+#               "比武大会是否开赛/收工"问的是攻城战的事件、"每轮间隔"取的是攻城的 110 号槽。
+#               ⚠️ 这正是"**同名不同值**"最坏的一种: 不是 C2065(未声明), 而是**合法解析到错的**。
+#       修复: 全部写成 `CharPvpTopConst::SW_*`(与文件里其余已限定的用法一致), 并在
+#             `IsInArenaArea` 处留一段 ⚠️⚠️ 注释锁定"本文件 `SW_*`/`TXT_*` 一律必须限定"。
+#       ⚠️ **命名空间不是隔离手段**: 只要另一个头把同名名字放进**全局**作用域, 未限定用法就会
+#          被它抢走。判据 = "同名名字在**别的**头里存在吗? 那个头在不在 include 链上?"
+#
+#   [2] `SW_ARENA_AREA` / `SW_ARENA_GO` / `SW_MIN_SIGNED_UP` / `TXT_TOO_FEW` /
+#       `TXT_ROUND_STARTED` / `TXT_CHAMPION` 未声明(C2065 ×6 + 连带 C2737 ×3)
+#       根因: 同一次迁移把旧核心的裸枚举/裸文本别名收进了 `namespace CharPvpTopConst`,
+#            但**只有这 6 个**在调用点漏写限定(其余 `RANK_*` / `ACTION_*` 都写了)。
+#            这 6 个在全局**没有**同名物 ⇒ 报 C2065(而不是像 [1] 那样静默)。
+#       修复: 逐处加 `CharPvpTopConst::`(共 14 处)。
+#       ⚠️ 连带 C2737("必须初始化 const 对象")是 `uint32 const x = <报错表达式>;` 的**副作用**,
+#          修好 C2065 自动消失, 不要单独处理。
+#       全仓扫描(未限定用法 = 0 才算干净; 注释里的旧写法不匹配):
+#         `grep -rnE '(?<![\w:])(SW_EVENT_ID|SW_ARENA_AREA|…)\b' modules/mod-zh-pvp/src/`
+#
+#   [3] `TopPlayerState*` -> `TopPlayerState&` 绑定失败(C2440 ×8) + 指针上用 `.`(3 处)
+#       根因: `CharPvpTop::StateLocked()` 的**声明就是返回指针**(`CharPvpTop.h:228`), 且
+#            `try_emplace` 保证**永不返回 nullptr**; 但调用点有两种写法:
+#              · `TopPlayerState& state = StateLocked(...);`  ← 引用绑定指针(8 处, 报 C2440)
+#              · `StateLocked(...).pvpTimeSet = true;`        ← 指针上用 `.`(3 处)
+#       ⚠️ 后 3 处**用户贴的报错清单里没有** —— 清单是**不完整**的(MSVC 的 C2228 未出现在贴文里),
+#          说明**不能只改报错行**, 必须按"助手契约"把**全部**调用点核一遍。
+#       修复(保指针契约, 零语义变化): 8 处改成 `TopPlayerState& x = *StateLocked(...);`
+#            (引用别名, 可读性保留); 3 处改成 `StateLocked(...)->member`。
+#       附带: `OnDuelStart` 里那句 `TopPlayerState* state = FindStateLocked(...)` 需要**可写**状态
+#            (它读改 `pvpTimeSet`), 而原 `FindStateLocked` 只有 `const` 版 ⇒ **新增一个非 const
+#            重载**(`CharPvpTop.h:229` + .cpp 定义), 语义是"只查不建"(与 `StateLocked` 的
+#            "按需创建"区分开)。⚠️ **不用 `StateLocked` 顶替** —— 那会在"读"路径上**创建**记录,
+#            把 `GetGuildTimes` 的 `false` 悄悄变成 `true`(0/0)。
+#
+#   [4] `IsEventActive(eventId)` 报 C2660("函数不接受 1 个参数")
+#       根因: **成员函数遮蔽全局自由函数**。本类有一个**无参**成员
+#             `CharPvpTop::IsEventActive()`(`CharPvpTop.h:213`, 读 `m_eventActive`),
+#             而核心的 `bool IsEventActive(uint16)` 是 `GameEventMgr.h:204` 的**全局自由函数**
+#             (在 `class GameEventMgr` 之外)。类内不限定 ⇒ 只看得见成员那个。
+#       ⚠️ 两者语义完全不同: 全局那个问"**核心的** GameEvent 开着吗", 成员那个问"**本模块的**
+#          比武大会开着吗"。修复: 写 **`::IsEventActive(eventId)`**。
+#       (同族陷阱: 成员名与全局名撞车时, 类内**一律**要 `::` 限定 —— 与 `std::` 系列同理。)
+#
+#   [5] `WorldSession::SendNotification` 不存在(C2039 ×2, 在 `PvP.cpp:520/527`)
+#       根因: 新核心把通知收在 **`ChatHandler`** 上, `WorldSession` 没有这个方法(旧核心有)。
+#       修复: `ChatHandler(inviter->GetSession()).SendNotification(std::string_view(PVP_MSG_*))`
+#             —— 显式包 `std::string_view` 以选中**非模板**重载(`Chat.h:52`), 免得
+#             `char const*` 落进 `SendNotification(fmt, ...)` 模板跑一遍 fmt 解析。
+#       ⚠️ `ChatHandler::SendNotification` 内部**不判空** `m_session`(`Chat.cpp:120`) ——
+#          本路径 `inviter` 是钩子给的在线玩家, 必非空(与旧代码同一前提)。
+#       全仓扫描: `grep -rnE 'Session\(\)->SendNotification' modules/` ⇒ 修复后**只剩注释**。
+#
+#   ★ 本序位**未碰任何核心文件**; 改动面 = `CharPvpTop.h`(+1 行重载 +注释)、
+#     `CharPvpTop.cpp`(限定 14 处 / 解引用 11 处 / `::` 1 处 / +1 个重载定义)、
+#     `PvP.cpp`(2 行)。
+#   ★ **仍未编译验证**(本机无 boost, 见技能 `references/cpp-compile-traps.md` 文件头)
+#     ⇒ 由用户手工编译确认。
+
+
+# ==================================================================================================
+# ★ 序位 64 PvP(区域 PVP)落地留痕(2026-09-21)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/PvP/` = PvP.h(49 行) + PvP.cpp(215 行) = 264 行。
+#   ⚠️ 源文件编码: `PvP.h` 是 **UTF-8**, `PvP.cpp` 是 **GBK**(第 1 行
+#      `#pragma execution_character_set("utf-8")` 只影响编译出的字面量, 源文件本身仍是 GBK)。
+#      转录中文(表名/列名/`区域属性` 文本/两条拦邀提示原文)时按 GBK 解码。
+#
+#   ★ 启用性考古(三层)—— 与序位 60/61/62/63 同一判据, 但本序位多一条**专门结论**:
+#     ① 装载: `DataLoader.cpp:255` 在 `DataLoader::LoadAll()` 内调 `sPvP->Load()`;
+#        并且 `DataLoader.cpp:281/283 DataLoaderWorldScript::OnAfterConfigLoad(bool)` 又调一次
+#        `sDataLoader->LoadAll()`(忽略形参、无条件) ⇒ 启动时同一份配置被读两遍(幂等, 纯浪费)。
+#     ② 注册: `ScriptLoader.cpp:193` 声明 + `:932` 调用 `AddSC_FFAPvP()`。
+#        ⚠️⚠️ **这个注册面是死的**: `AddSC_FFAPvP()`(`PvP.cpp:212-215`)函数体里
+#        `new FFAPvPPlayer()` 被**注释掉**, 而那个 `PlayerScript` 的 `OnUpdateZone`
+#        (`PvP.cpp:206-209`)本身就是**空函数体** ⇒ 注册与不注册**行为完全相同**。
+#        ⇒ 本序位**不迁移**这个脚本类(见下 (7) "未迁移的死代码")。
+#     ③ 消费(这才是本序位的全部行为来源 —— **7 处核心文件内直调 + 1 处脚本内调用**):
+#          a) `DataLoader.cpp:255` / `:281`(装载, 见上)
+#          b) `MiscHandler.cpp:475`  `sPvP->GetType(...) == PVP_TYPE_SANCTUARY`(即时登出判据)
+#          c) `GroupHandler.cpp:149/155` `sPvP->EnableGroup(...)`(拦组队邀请, 两侧各判一次)
+#          d) `StatSystem.cpp:320-327` `sPvP->GetMinHp/GetMaxHp`(最大生命夹取)
+#          e) `Player.cpp:8192` `sPvP->GetType(GetZoneId(), newArea)`(在 `Player::UpdateArea` 内)
+#          f) `Player.cpp:8365` `sPvP->Update(this, GetZoneId(), newArea)`(在 `Player::UpdateZone` 内)
+#          g) `Custom/Other/killstreak.cpp:182` `sPvP->RewOnKill(pKiller, pVictim)`(脚本侧, 属 B8)
+#      ⇒ 结论: **必须迁移**, 而且本序位是 B7 里"钩子适配"最重的一个(核心调用点最多)。
+#
+# (2) 本序位的核心课题: 7 个核心调用点 -> 钩子(附 3 处"落点差"的补偿)
+# --------------------------------------------------------------------------------------------------
+#   逐条对照表见 `src/PvP/PvPHooks.cpp` 文件头。三条关键的"不能照抄"之处:
+#
+#   ★ 课题 A(落点差①, 最麻烦): 旧核心把本序位逻辑**劈成两半**, 分塞在 `UpdateZone` 与
+#     `UpdateArea` 里; 而新核心在 `UpdateArea` 的**最开头**就调 `OnPlayerUpdateArea`
+#     (`PlayerUpdates.cpp:1221`), 紧接着核心自己无条件覆盖:
+#         `:1228  pvpInfo.IsInFFAPvPArea = area && (area->flags & AREA_FLAG_ARENA);`
+#         `:1234-1242  圣域字节(按 area->IsSanctuary())`
+#     ⇒ **在 `OnPlayerUpdateArea` 里写自定义 FFA/圣域状态会被立刻覆盖, 等于没写**。
+#     补偿: 把 `OnPlayerUpdateArea` 降级为**只打脏标**, 真正的重断言放到紧随其后的
+#     `OnPlayerUpdate`(`PlayerUpdates.cpp:309`, 同帧同线程)里做。
+#     ⇒ 覆盖面: `Player::UpdateArea` 的 **3 个**调用点(`PlayerUpdates.cpp:301` 同 zone 换 area、
+#       `:1286`(在 `UpdateZone` 内)、`Player.cpp:2298`(在 `SetGameMaster` 里传当前 area 的**冗余**
+#       调用))全部经过 `OnPlayerUpdateArea` ⇒ 全覆盖 ✔(连冗余那次的"再跑一遍 CombatStopWithPets"
+#       也与旧核心一致)。
+#     ⇒ 唯一时序差: 世界会话线程驱动的传送(`MovementHandler:276/336` → `UpdateZone`)要等
+#       **地图线程**下一拍 ⇒ 见下 (4)[4]。
+#
+#   ★ 课题 B(落点差②): 旧 `sPvP->Update(this, GetZoneId(), newArea)` 里的 `GetZoneId()` 读的是
+#     `m_zoneUpdateId`, 而 `m_zoneUpdateId = newZone` 那行(`Player.cpp:8372`)**在它之后**
+#     ⇒ **旧核心传进去的是"上一个 zone"**, 不是当前 zone。这是旧核心的真 bug, 但**可观测**:
+#       · 若旧 zone 配的是**整区生效行**(`区域ID=旧zone, 地域ID=0`), 则"从旧 zone 踏入新 zone"
+#         这一拍会按**旧 zone 的规则**执行 ⇒ 多发一次旧的进入提示 + 按旧 zone 的 `进入自动满血` 补一次;
+#       · `PLAYER_DUEL_TEAM` 也会被写成旧 zone 的值(该值在新核心无人消费, 见 (4)[3])。
+#     补偿: 用模块自管的 `PvPPlayerState::lastZone` 影子字段逐位复刻 —— 初值必须是
+#     **`uint32(-1)`**(核心在 `Player::Player()` 里就是把 `m_zoneUpdateId` / `m_areaUpdateId` 置成
+#     `uint32(-1)`, 新旧核心同值, 见 `Player.cpp:191/192`)。
+#     ⚠️ 这是**刻意保留的旧行为**, 不是没看见 —— 见下 (6)。
+#
+#   ★ 课题 C(落点差③): 旧 `UpdateArea` 里那句 `UpdatePvPState(true)` —— 旧签名是
+#     `void UpdatePvPState(bool onlyFFA = false)`(`Player.cpp:2369`), 实现里 FFA 段之后紧跟
+#     `if (onlyFFA) return;` ⇒ `true` = **只更新 FFA 段**。新核心把这个形参拆成了实体函数
+#     (`UpdatePvPState()` 的第一句就是 `UpdateFFAPvPState()`)⇒ 直接调 `UpdateFFAPvPState()` 即可,
+#     语义逐位对应; 而且旧核心"离开 FFA 区后清理无效攻击者"那段在新核心已被合并进
+#     `UpdateFFAPvPState()` 的 `else if (IsFFAPvP())` 分支 ⇒ 一次调用覆盖两处 ✔。
+#     另一半("敌对区域判定")由核心在本帧更后面的 `PlayerUpdates.cpp:1337 UpdatePvPState()` 收口,
+#     与旧核心 `UpdateZone` 尾部那句 `UpdatePvPState()` 位置一致 ✔。
+#
+# ★ **[跨序位兑现] 序位 61 留下的待办(本序位已做)**
+#   旧 `PvP.cpp:185 PLAYER_DUEL_TEAM = FACTION_DUEL + player->faction` 读的是**核心字段**
+#   `Player::faction`(序位 61 已把它搬进模块自管容器)⇒ 本序位改读**序位 61 的出口**
+#   `sReq->GetFaction(player)`(`Req::GetFaction`, framework 层注册的读取器, `Requirement.cpp:931`)。
+#   * **不** include `Faction.h` ⇒ **不新增领域模块间依赖**(走的是 framework 出口, 与
+#     `sReq->GetFaction` 的另外两个消费方 —— 序位 41 VIP、B5 序位 47 CustomEvent —— 同一路径);
+#   * 未注册(序位 61 未加载)时返回 0 ⇒ 队伍号 = `10000 + 0`, 与"`faction` 字段恒 0"的新装等价;
+#   * 本序位**不新增**任何注册表键(旧 `PvP` 对 Requirement 只是**消费**方)。
+#
+# ★ **[留下的跨序位接缝] killstreak → B8**
+#   旧 `Custom/Other/killstreak.cpp:182` 的 `sPvP->RewOnKill(pKiller, pVictim)` —— killstreak 归
+#   **B8 mod-zh-misc**(`Custom/Other/`), 尚未迁移 ⇒ 本序位把 `RewOnKill` 做成 `PvP` 的**公开出口**
+#   (语义: 取**击杀者**所在 (zone,area) 的规则; 事件组空 = 无条件, 非空 = 任一激活;
+#    然后 `sRew->Rew(击杀者, 击杀奖励模板ID)` + `sRew->Rew(被杀者, 被杀奖励模板ID)`)。
+#   B8 落地时直接 `sPvP->RewOnKill(...)` 即可(同序位 62 `sGvgSys->SetGuildTimes` 的同类接缝)。
+#
+# (3) 重构点(可读性 / 可维护性)
+# --------------------------------------------------------------------------------------------------
+#   * **7 份重复的匹配循环 -> 1 个** `FindConfLocked()`: 旧核心 `GetType` / `GetMinHp` / `GetMaxHp` /
+#     `AutoMaxHP` / `EnableGroup` / `RewOnKill` / `Update` 各写一份**逐字相同**的判据
+#     (`zone == zone && area == 0 || zone == zone && area == area`)。
+#     收敛后"先到先得"(结果集顺序里第一条命中行胜出)只在一处实现。
+#   * **补括号 + 拆成两条布尔**: 旧判据没有括号, 靠 `&&` 优先于 `||` 才成立; 本实现写成
+#     `zoneMatches && (wholeZoneRow || areaMatches)` 并加注 —— 读错一次就会变成"任意 zone 都能命中"。
+#   * **热/冷两条出口**: `FindHpClamp()`(只拷 2 个标量, 走"每次属性重算"的热路径)与
+#     `FindAreaRule()`(拷整行含字符串/事件组, 走"区域进入 / 击杀奖励"的冷路径)分开
+#     ⇒ 热路径不再为用不到的字符串付拷贝费。
+#   * **锁内取值、锁外消费**: 两个出口都把值**拷出**临界区, 绝不把裸指针/引用带出锁
+#     (`.reload config` 会整体重建配置表)。
+#   * **`PvP::Update` 拆三段**: 旧函数把"补满血 / 清队伍号 / 发提示 / 退组 / 写队伍号"压在一个
+#     40 行函数里、用 `exsit` 标志在尾部收口 ⇒ 拆成 `ApplyAreaEnterBusiness()` 里顺序清晰的
+#     (a) 生命 / (b) 清队伍号 / (c)(d)(e) 命中后的效果三段。
+#   * **常量命名化**: 裸 `#define FACTION_DUEL 10000` / `GUILD_DUEL 20000` ->
+#     `PVP_DUEL_TEAM_BASE_FACTION` / `_GUILD`(并加注"为什么要用基址错开核心自己的 1/2");
+#     5 个 `区域属性` 中文文本 -> `PVP_AREA_TEXT_*` 常量 + 唯一的 `TypeFromText()` 对照点;
+#     两条拦邀提示 -> `PVP_MSG_*`。
+#   * **枚举重命名**: 旧 `PvPTypes` 里 `PVP_TYPE_*` 与 `PvP_TYPE_*` **大小写不一致**(旧核心自己
+#     的拼写漂移), 且数值不落库、不跨模块 ⇒ 统一成 `PVP_AREA_*` 一套。
+#   * **装载失败不再清空配置**: 旧核心先 `clear()` 再查 ⇒ 一次瞬时 DB 故障把所有区域规则清空、
+#     全服静默退回核心默认 PvP 行为。本实现"装到局部容器、最后一次换入", 失败保留上一份
+#     (与序位 62 `GvgSys::Load()` 同一处置, 属**刻意的稳健性改进**)。
+#
+# (4) 已知差异(6 条, 全部登记不修)
+# --------------------------------------------------------------------------------------------------
+#   [1] **"进入获得名字前缀"不显示**(不可表达)
+#       旧 `PvP.cpp:172` 用 `sWorld->UpdateNamePrefixSuffix(player, prefix + player->namePrefix,
+#       player->nameSuffix)` 给进入该区域的玩家挂名字前缀。新核心**整体没有**这套东西
+#       (`UpdateNamePrefixSuffix` / `Player::namePrefix` / `Player::nameSuffix` 全仓无定义)
+#       —— 与序位 63 [已知差异 2] 同源。⇒ 该列**照读但不生效**(列位保留, 不改名、不删列);
+#       `PvPAreaRule::prefix` 已拷出并保留在配置里(只是不显示)。
+#       ✅ **2026-09-21 收口**: 该机制的持有者 B8 序位 73 `CharNameMod` 已**定案不迁移**
+#          (不可表达, 见 MIGRATION_PROGRESS.md §11.32) ⇒ 本差异**终结**;
+#          `ApplyAreaEnterBusiness()` 的 (c) 段是**终态空段**, 不是"待接的接缝"。
+#
+#   [2] **自定义"安全区"不再提供即时登出**(不可表达)
+#       旧 `MiscHandler.cpp:475` 的 `instantLogout` 判据里有一条
+#       `sPvP->GetType(...) == PVP_TYPE_SANCTUARY`。新核心
+#       `HandleLogoutRequestOpcode`(`MiscHandler.cpp:423`)的同一判据只剩
+#       `HasPermission(INSTANT_LOGOUT) || (PLAYER_FLAGS_RESTING && !IsInCombat()) || IsInFlight()`,
+#       且**没有任何**登出相关钩子。唯一杠杆 `PLAYER_FLAGS_RESTING` 会连带改动
+#       "战斗中也允许登出"(`MiscHandler.cpp:433` 的 `canLogoutInCombat`)与客户端休息图标, 且该
+#       标志由核心的 `SetRestFlag/RemoveRestFlag`(`Player.cpp:1142/1149`)统一维护
+#       ⇒ **不采用**(不发明机制)。影响面: 只是"在自定义安全区里登出要多等正常的下线计时"。
+#       ⚠️ 注意: 自定义安全区的**主要效果**(不可被攻击/不进入 PvP)由 (2) 课题 A 的圣域段完成,
+#         本条只丢"登出便利"这一项。
+#
+#   [3] **自定义阵营 / 公会PVP 的实际效果不可表达**(部分不可表达)
+#       旧核心把门派号/公会号写进 `PLAYER_DUEL_TEAM`(`10000 + faction` / `20000 + guildId`),
+#       而该字段的**唯一消费方**是 `Object.cpp:1603-1645`(`CanSeeOrDetect` 里的"非同队互相隐身"
+#       盲打对阵, 判据是双方 `PLAYER_DUEL_TEAM` 是否都 > 0 / 是否相等)。新核心**没有**可见性钩子
+#       (与序位 63 [已知差异 1] 同源 —— 两处是**同一段旧核心代码**的两个消费方)。
+#       ⇒ 本实现**照旧写入**该字段(字段本身存在, `UpdateFields.h:184`, PUBLIC 可见), 但**无人读取**
+#         ⇒ "不同门派 / 不同公会的玩家互相隐身"这一效果在新核心不可表达。
+#       处置与序位 63 一致: 不发明机制(不用相位/隐身光环顶替)、不删配置列。
+#
+#   [4] **自定义 FFA/安全区状态的重断言晚 ≤1 个地图 tick**(时序差, 终态一致)
+#       见 (2) 课题 A 的补偿。**同帧**完成的走法: `Player::Update` 区域块内的两条
+#       (`PlayerUpdates.cpp:294-302` 换 zone / 仅换 area) —— 这是绝大多数(走动触发的区域变化);
+#       **晚一拍**的走法: 世界会话线程驱动的传送(`MovementHandler:276 HandleMoveWorldportAck` /
+#       `:336` >100 码传送)。
+#
+#   [5] **HP 夹取与 `p_hpLimit` 的先后顺序不可控**(不可表达)
+#       旧 `Player::UpdateMaxHealth` 的顺序是: `sPvP` 夹取(`StatSystem.cpp:320-327`)
+#       → `p_hpLimit` 夹取(`:329-330`)→ `sScriptMgr->OnAfterUpdateMaxHealth`(`:331`)。
+#       新核心把钩子开在"算完最大值、`SetMaxHealth` 之前"(`StatSystem.cpp:322`), 而
+#       **mod-zh-combat CharMod 已经把 `p_hpLimit` 夹取搬进了同一个钩子**
+#       (mod-zh-combat `features.txt:133` / `CharModHooks.cpp:154 sCharMod->ClampMaxHealth`)
+#       ⇒ 两段夹取的**先后 = 模块注册顺序**, 本模块无法控制。
+#       差异窗口(**很窄**): `0 < p_hpLimit < minHp` 且 value < minHp 时 —— 旧核心 `p_hpLimit` 胜出,
+#       若本模块的钩子后跑则变成 `minHp` 胜出(`minHp` 会**抬高**值, 而 `p_hpLimit` 只会压低)。
+#       不修: 唯一"修法"是抢注册顺序(跨模块脆弱依赖), 代价远大于收益。
+#
+#   [6] (边界)**`newZone == 0`**: 新核心 `Player::UpdateZone` 首行 `if (!newZone) return;`
+#       (`PlayerUpdates.cpp:1255`, 旧核心**没有**这条守卫)⇒ 该拍不跑 `UpdateArea`/自定义状态。
+#       因匹配判据要求 `zone == 配置行.zone` 而配置行不可能以 `区域ID = 0` 命中
+#       ⇒ **无观测差异**, 仅登记备查。
+#
+# (5) 已修缺陷(3 条)
+# --------------------------------------------------------------------------------------------------
+#   [1] **英文分支越界读(UB)**: 旧 `PvP::Load()` 的三元表达式两条 SQL **列数不同** ——
+#       中文分支 11 列、英文分支 10 列(英文表 `_pvp` 没有 `进入自动满血`), 而循环体**无条件**
+#       读 `fields[10].GetBool()` ⇒ 走英文分支时是**越界读**(`Field*` 只有 10 个元素)。
+#       旧核心线上从未走英文分支(`CONFIG_ZHCN_DB = true`)所以一直没暴露。
+#       修复: 只保留中文分支(与序位 37 `__招募` / 60 `__玩家掉落` / 61 `__自定义阵营` 同一判据,
+#       英文表属未使用分支)⇒ 该 UB 的触发路径**整体消失**。
+#   [2] **`区域属性` 配错时完全静默**: 旧核心对无法识别的文本一律降级成 `PVP_TYPE_NONE`
+#       (= 配了区域却毫无效果), 且**不打任何日志** —— 这是运维最难自查的一类错配。
+#       修复: 保持同样的降级(**不改行为**), 但对"非空且无法识别"的行补一条 `LOG_WARN`
+#       (打出 zone/area/原文 + 5 个允许值)。只加日志。
+#   [3] **装载日志缺失**: 旧核心 `Load()` 没有任何"装载了多少条"的输出。
+#       修复: 补 `LOG_INFO("server.loading", ">> 已装载 N 条区域 PVP 配置。")`
+#       (与序位 61/62/63 的装载口一致)。
+#
+# (6) 刻意**不**修的旧行为
+# --------------------------------------------------------------------------------------------------
+#   * **`Update` 用的是"上一个 zone"**(见 (2) 课题 B)。看着像 bug, 改掉却会**改变线上观感**
+#     (少一次进入提示 / 少一次满血 / 队伍号不再"残留一拍")。本实现用 `lastZone` 影子字段
+#     **逐位复刻** ⇒ 与旧核心不可区分。若要"修正", 需先与运营确认"整区生效行"(`地域ID = 0`)
+#     在线上是否真的存在。
+#   * **不补 `OnPlayerCanGroupAccept`**: 旧核心只在**邀请方**那侧判(两人各判一次), 接受邀请那一侧
+#     没有判据。补上会变成**新行为**。(旧核心的实际观感一致: 进区域时已经
+#     `UninviteFromGroup()` + `RemoveFromGroup()` 了。)
+#   * **`区域属性` 精确比较、区分大小写与空格**: 多一个空格或用半角括号都会静默降级成
+#     `PVP_AREA_NONE`。保持精确比较(与旧 `strcmp` 同语义), 只加日志(见 (5)[2])。
+#   * **`EnableGroup` 的"任一条命中行"语义**: 旧实现的循环是"命中即判类型、不是就继续扫"
+#     ⇒ 同一 (zone,area) 配了 `安全区` + `禁止组队` 两行时**禁止组队生效**(不是"先到先得"取第一行)。
+#     这与 `FindConfLocked` 的"先到先得"**不同**, 故 `EnableGroup` **没有**复用 `FindConfLocked`,
+#     而是自己照抄了旧循环结构(见 `PvP.cpp:EnableGroup` 内注)。
+#   * **自定义安全区的 `CombatStopWithPets()` 无条件调用**: 新核心自己的**真·圣域**分支带
+#     `if (!duel && GetCombatManager().HasPvPCombat())` 守卫(`PlayerUpdates.cpp:1238`), 本分支
+#     **不跟随** —— 那是新核心对真·圣域的处置, 本分支要迁的是旧核心的自定义安全区语义
+#     (跟随会变成"新行为")。实际可达性极低(需把比武场地标成安全区才会与序位 63 的决斗重叠)。
+#   * **不把 `事件组` 的"任一事件激活"改成"全部激活"**、**不给 `killRewId == 0` 加快路径**
+#     (framework 的 `Rew(player, 0)` 本身是 no-op, 照留可避免将来"0 被当成有效模板"时行为漂移)。
+#
+# (7) 未迁移的死代码(登记, 不搬)
+# --------------------------------------------------------------------------------------------------
+#   * `PvP.h` 的 `class PvP` 在本迁移里对应的**注册面**是死代码: 见 (1)② —— `AddSC_FFAPvP()` 是
+#     空函数、`FFAPvPPlayer::OnUpdateZone` 是空函数体 ⇒ **不迁移**(不新建 `FFAPvPPlayer`)。
+#   * 旧 `PvP::GetType` / `GetMinHp` / `GetMaxHp` / `AutoMaxHP` 四个**对外取值口**在本序位没有
+#     外部调用方(旧核心的唯一外部调用方 `MiscHandler.cpp:475` 在新核心不可表达, 见 (4)[2])
+#     ⇒ 收敛进 `FindConfLocked()` + 两个热/冷出口, **不对外暴露**(避免留下无人调用的公开 API)。
+#   * `PvPTemplate::eventData` 的旧解析用 `atol`, 空 token 由旧 `Tokenizer` 吃掉; 本实现用
+#     `Acore::Tokenize(text, ' ', false)` + `std::atol`, 与 mod-zh-combat SpellMod 的 `SplitIds` 同法。
+#
+# (8) 数据库侧(表名判定 / 建表 / 主键判据)
+# --------------------------------------------------------------------------------------------------
+#   * 世界库 `_属性调整_区域`: 旧核心 **双分支**(中文 `_属性调整_区域` / 英文 `_pvp`,
+#     走 `CONFIG_ZHCN_DB`; 对照登记 = `mod-zh-base/CONVENTIONS.md` §4.5 的
+#     `_属性调整_区域` ⇄ `_pvp` 一行)。线上跑中文分支 ⇒ **中文名即线上真实表名**,
+#     沿用中文表名 + 中文列名、**零迁移**、不改名、不 DROP。
+#   * 英文表 `_pvp` **不迁移**(见 (5)[1]: 列数与中文分支不同, 是那个 UB 的源头)。
+#   * `sql/base/mod_zh_pvp_world.sql` 追加 `_属性调整_区域` 11 列 `CREATE TABLE IF NOT EXISTS`
+#     (列序: 地域ID / 区域属性 / 进入提示文本 / 进入获得名字前缀 / 生命值下限 / 区域ID /
+#      生命值上限 / 击杀奖励模板ID / 被杀奖励模板ID / 获得奖励时满足的事件组 / 进入自动满血)。
+#   * **不设 PRIMARY KEY**: 旧核心从未提供 DDL, 且本表的匹配语义是"**先到先得**"(同一 (zone,area)
+#     允许出现多行)而 `EnableGroup` 又是"**任一条**命中行"⇒ 凭空指定 `PRIMARY KEY(区域ID,地域ID)`
+#     会与代码语义冲突(与序位 60/61/62/63 同一判据)。
+#   * ⚠️⚠️ **列名字面意思与用途是反的**(旧核心如此, 逐位保留, 已在建表注释里标红):
+#       `地域ID`(列 0) = **area** 子地域 id;  `区域ID`(列 5) = **zone** 顶层区域 id。
+#       配表时填反 = 规则一条都不命中且不报错。
+#   * ✅ 跨序位共享检查: 全仓(含 mod-zh-combat)搜 `_属性调整_区域` 的**精确**引用只有本序位。
+#     ⚠️ 注意 `_属性调整_区域平衡光环`(mod-zh-combat 序位 21 ZoneAura)是**另一张表**,
+#        只是前缀相同 —— 两者**没有**任何数据依赖。
+#
+# (9) 线程与钩子枚举
+# --------------------------------------------------------------------------------------------------
+#   * 世界线程: `OnLoadCustomDatabaseTable` / `OnAfterConfigLoad`;
+#     世界会话线程: `OnPlayerLogin` / `OnPlayerLogout` / `OnPlayerCanGroupInvite`;
+#     地图更新线程: `OnPlayerUpdate` / `OnPlayerUpdateArea` / `OnPlayerAfterUpdateMaxHealth`。
+#     ⚠️ `OnPlayerAfterUpdateMaxHealth` 还会从**非地图线程**间接触发(任何触发 `UpdateMaxHealth`
+#        的路径, 如会话线程上的装备/天赋变更)⇒ 业务层的锁必须"极短临界区"
+#        (已做到: `FindHpClamp` 只拷两个 `uint32`)。
+#   * `ZhPvpPvP_PlayerScript` 必须列全 6 个钩子:
+#     `ON_LOGIN` / `ON_LOGOUT` / `ON_UPDATE` / `ON_UPDATE_AREA` /
+#     `ON_AFTER_UPDATE_MAX_HEALTH` / **`CAN_GROUP_INVITE`**(布尔钩子, 漏列 = 拦邀静默失效)。
+#   * ⚠️ `OnPlayerCanGroupInvite` 返回 false 时核心**直接 return、不替我们发包**
+#     (`GroupHandler.cpp:89`)⇒ 旧核心那两句提示必须由业务层自己补发, 否则**点邀请什么都不发生**。
+#
+# (10) 冒烟回归点(未编译验证, 落地后按此逐条过)
+# --------------------------------------------------------------------------------------------------
+#    1. 启动日志出现 `>> 已装载 N 条区域 PVP 配置。`(N = 表行数); `.reload config` 后 N 不变。
+#    2. `区域属性 = 安全区` 的区域: 收到 `进入提示文本`; 该处不能被攻击(圣域字节生效); 离开恢复。
+#    3. `自由PVP`: 同阵营玩家之间可以互殴(`UNIT_BYTE2_FLAG_FFA_PVP` 置位)。
+#    4. `自由PVP - 禁止组队`: 进入即退组; **别人邀请你** 与 **你邀请别人** 都被拦下, 提示为
+#       `对方处在特殊区域中，无法被邀请！` / `你处在特殊区域中，无法邀请玩家！`(两侧各一条)。
+#    5. `自定义阵营`: 进入后 `PLAYER_DUEL_TEAM` == `10000 + sReq->GetFaction(player)`;
+#       ⚠️ **预期看不到"不同门派互相隐身"**(登记差异 (4)[3], 不是 bug)。
+#    6. `公会PVP`: `PLAYER_DUEL_TEAM` == `20000 + 公会ID`(无公会时 == 20000)。
+#    7. 生命值下限/上限: 在配置区脱穿装备触发 `UpdateMaxHealth`, 最大生命被夹进区间;
+#       `生命值上限 = 0` 时确实**不**夹。
+#    8. `进入自动满血`: 每次区域刷新(含子区域间走动)补满; 未配的区域不补。
+#    9. 击杀奖励: 在配置区击杀另一玩家 ⇒ 双方各按模板发奖; 配了事件组时只在事件激活期发放。
+#   10. 跨区域(整区生效行): 从配了 `地域ID = 0` 的 A 区走进 B 区 ⇒ **应再出一条 A 区的提示**
+#       (旧 zone 语义, 刻意保留, 见 (2) 课题 B)。若只配了具体地域行, 则不会出现这条。
+#   11. 登出/重登: 影子游标重置(首次区域更新时上值 = `0xFFFFFFFF`)⇒ 不会误命中任何配置行;
+#       重登后进入配置区行为与首次一致。
+#   12. 与 mod-zh-combat CharMod 同装时: 两段 HP 夹取都跑(顺序见 (4)[5]);
+#       在 `p_hpLimit = 0` 的常规账号上**没有任何可观测差异**。
+#   13. 无配置表(空表 / 表不存在): 启动不崩, 各钩子走"无规则"分支(不写任何自定义状态)。
+#
+
+# ==================================================================================================
+# ★ 序位 65 1v1arena(1V1 竞技场)落地留痕(2026-09-21)
+# ==================================================================================================
+#
+# (1) 旧核心形态与侵入面
+# --------------------------------------------------------------------------------------------------
+#   旧 `Custom/1v1arena/` 只有一个文件 `npc_arena1v1.cpp`(410 行, GBK), 里面 `new` 了三个脚本类
+#   (`configloader_1v1arena` / `npc_1v1arena` / `eventstop`)。**启用性考古通过(三层全活)**:
+#     * 装载: `ScriptLoader.cpp:89/827` 声明并调用 `AddSC_npc_1v1arena()`;
+#     * 配置: `worldserver.conf.dist:3726-3732` 明确开着 `Arena.1v1.Enable = 1` / `Event = 130`;
+#     * 消费: `npc_1v1arena` 这个 gossip NPC 由运营在 `creature_template.ScriptName` 里配出。
+#   新落点: `src/Arena1v1/{Arena1v1.h, Arena1v1.cpp, Arena1v1Hooks.cpp}` —— 沿用本模块的"业务层 +
+#   钩子层"拆分惯例(本序位不读自定义表、也没有自己的 db 表)。
+#
+# (2) ★ `MIGRATION_FINAL.md` §6.3 决策点的裁决: **方案 2 —— 模块内自建, 零核心改动**
+# --------------------------------------------------------------------------------------------------
+#   §6.3 给了三条路, 逐条审:
+#     ① "查官方版本是否已含 1v1 枚举" —— **否**。核实记录:
+#          `src/server/game/Battlegrounds/Battleground.h:206` `enum ArenaType` 只有 2v2/3v3/5v5;
+#          `Battlegrounds/ArenaTeam.h:93` `enum ArenaTeamTypes` 与 `:100 enum ArenaSlot` 同上;
+#          `src/server/shared/SharedDefines.h:3874` `enum BattlegroundQueueTypeId` 只到
+#          `BATTLEGROUND_QUEUE_5v5 = 10`(而 `MAX_BATTLEGROUND_QUEUE_TYPES = 20` ⇒ 11~19 空闲)。
+#     ② "改用 `mod-1v1-arena`" —— **否**: 那份模块的天赋校验 / 队长限制与旧核心不同, 换了就是改行为。
+#     ③ **"模块内自建" —— 采用**, 且它比预想的要好: 官方为这类需求留了成套扩展位 ——
+#          a) `ArenaTeamScript` 的 5 个钩子(其中 3 个正好替代旧核心在 `BattlegroundMgr` /
+#             `ArenaTeam` 里补的 switch 分支);
+#          b) `ArenaTeam::ArenaSlotByType` / `ArenaReqPlayersForType` 与
+#             `BattlegroundMgr::queueToBg` 是**公有静态成员** ⇒ 模块可在启动期补行, 不改源码;
+#          c) 队列号取 **11**(与旧核心 `Miscellaneous/SharedDefines.h:3441` **同一个数**)。
+#   ⇒ 旧核心改的 16 处里, 12 处等价于补表/钩子/配置, 2 处不可表达(登记为已知差异),
+#     2 处是旧代码里的死分支(不迁)。逐条对照表见 `Arena1v1.h` 文件头。
+#
+# (3) ★ 已修复的旧核心缺陷(三段式: 旧行为 -> 修复 -> 影响面 + 回退)
+# --------------------------------------------------------------------------------------------------
+#   (a) **重复装载时禁用天赋表无限增长**:
+#       旧行为: `OnAfterConfigLoad` 对文件级全局 `std::vector<uint32> forbiddenTalents` 只
+#               `push_back`(从不 `clear`)⇒ `.reload config` 每执行一次, 表就翻倍。
+#       修复:   全部配置收进值对象 `Arena1v1Config`, 每次装载**整体重建**, 对外一律按快照消费。
+#       影响面: 无观感差别(重复的 id 不影响 `find`), 不再随 reload 次数膨胀。
+#       回退:   把赋值改回 push_back。
+#   (b) **一行脏配置会让 1v1 NPC 整体不可用**:
+#       旧行为: `std::stoi(token)` —— 配错一个 id(比如写了中文逗号)就会抛异常 ⇒ 装载中断。
+#       修复:   跳过非法 token 并打 `LOG_ERROR`, 其余照常生效。
+#       影响面: 仅在该配置项写错时可见(旧: NPC 整体哑火; 新: 忽略脏项)。
+#       回退:   把 `catch` 去掉。
+#   (c) **统计文案被当格式串解析**:
+#       旧行为: `PSendSysMessage(sendmess.c_str())` —— 文案来自**运营配表**(`__提示文本` ID=98),
+#               里面若含 `%` 就会被当 printf 格式串(新版核心虽然没有 printf 语义, 但仍会交给
+#               `Acore::StringFormat` 处理, 文案里的花括号同样会被吃掉)。
+#       修复:   改用 `SendSysMessage`(只回显, 不做任何解析)。
+#       影响面: 只有在该配表含格式占位符时才看得出差别。
+#       回退:   改回 `PSendSysMessage`。
+#   (d) **金币比较依赖整型回绕**:
+#       旧行为: `GetMoney() >= getIntConfig(COSTS)` 是 `uint32 >= int32` 的比较 ⇒ 配成负数时
+#               右侧被隐式转成巨值, 判据永远不成立(而且 `-1 * costs` 的扣钱方向也是反的)。
+#       修复:   显式把金额规范化(`<= 0` 一律视为 0)后再比较。
+#       影响面: 仅在 `Arena.1v1.Costs` 配成负数时不同(旧: 永远不让建队; 新: 免费建队)。
+#       回退:   去掉规范化。
+#
+# (4) [已知差异](非缺陷, 逐条论证)
+# --------------------------------------------------------------------------------------------------
+#   [1] **1v1 不再"人齐即提前开场"**(不可表达): 旧 `Battleground.cpp:478` 在双方到齐后会把开门
+#       倒计时压到 `StartDelayTimes[BG_STARTING_EVENT_THIRD]`。新核心的开场时序写在核心里,
+#       没有任何钩子能改 ⇒ 1v1 需要等满完整的开门倒计时(多几秒), 不影响胜负计算与点数结算。
+#       为何不绕: 唯一受影响的只是"快几秒"的体验, 而任何绕法都会引入新的状态来源 ⇒ 不发明机制。
+#   [2] **1v1 队列不参与核心的"竞技场队列互斥"检查**(不可表达): 旧
+#       `BattleGroundHandler.cpp:127/310/377` 的清单里逐字列了 `BATTLEGROUND_QUEUE_1v1`,
+#       新核心的同一清单只列 2v2/3v3/5v5(`BattleGroundHandler.cpp:180/236`), 无钩子可补 ⇒
+#       "先排 1v1、再去找战场管理员排别的"在新核心是允许的。反向(先排 BG 再点 NPC 排 1v1)由本实现
+#       自己的 `InBattleground()` 判据挡住 —— 这一侧与旧核心完全一致。
+#   [3] **1v1 战队与 5v5 战队共用槽位 2**(照搬而非缺陷): 见 `ARENA1V1_TEAM_SLOT` 的注释。旧核心的
+#       `MAX_ARENA_SLOT = 3`(只有 0..2)逼着它这么写, 本实现沿用 ⇒ "同角色不能同时拥有
+#       1v1 队与 5v5 队"这个限制在新核心**照旧存在**。
+#       ⚠️ 可选项(默认不改): 新核心的 `MAX_ARENA_SLOT` **已经是 4**, 3 号槽空着没人用
+#          ⇒ 想解除这个限制只需把 `ARENA1V1_TEAM_SLOT` 改成 3 —— 一行、零核心改动,
+#          但那属于**行为变更**(旧核心不允许并存), 故只在注释里登记, 不擅自改。
+#
+# (5) 刻意**不**修的旧行为 + 未迁移的死代码
+# --------------------------------------------------------------------------------------------------
+#   * **禁用天赋的判据不含"玩家是否真的点了"**: 旧循环只问 `sTalentStore` 里**存在**该天赋吗,
+#     完全不看 `player` ⇒ 运营一旦配了 `ForbiddenTalentsIDs`, **所有人**都会被拦。逐位保留,
+#     并把这一事实写进函数名与注释。`count` 改名 `spentPoints` 不是修正, 只是为了不再误导读者。
+#     默认配置缺这一行 ⇒ 列表为空 ⇒ 无人被拦。
+#   * **"投入点数超阈值"分支永远走不到**: `count` 从未自增 ⇒ 只有把 `ForbiddenTalentpoints`
+#     配成 `<= 0` 才会成立(一旦成立 ⇒ 全员被拦)。行为保留; 装载期对这种畸形配置打一条 LOG_WARN。
+#   * **`CreateTeam` 里那句多余的 `AddMember`**: 核心 `ArenaTeam::Create` 内部已经加过队长,
+#     第二次调用必然被"已拥有同类型战队"守卫挡掉(新旧核心都如此)⇒ 只剩一条 ERROR 日志。
+#     逐字保留 —— 删掉它除了少一条日志外什么都不改变, 反而让读者以为缺了什么。
+#   * **未迁移的死代码**: `case 8 "Script Info"`(唯一入口 `npc_arena1v1.cpp:274` 那行是注释)、
+#     旧 `BattleGroundHandler.cpp:581/1054` 那两句"入场再查天赋"(判的是 `bgTypeId_ == 11`,
+#     而 `bgTypeId_` 来自客户端的 `BattlemasterList.dbc` id, 实际送 `BATTLEGROUND_AA = 6`
+#     ⇒ **恒为假**)、旧 `BattleGroundHandler.cpp:837` 的 `case 3 -> ARENA_TYPE_1v1`
+#     (只有改过的客户端才会送 3)。
+#   * **未迁移的配置项**: `Arena.1v1.Announcer` / `Arena.1v1.VendorRating` —— 旧核心只在
+#     `World.cpp:1402/1405` 读进配置表, **全仓零消费者** ⇒ 与序位 56/58/59 同一判据
+#     (没有代码读的配置项就等于不存在), 配了也没有效果。
+#
+# (6) 数据库侧
+# --------------------------------------------------------------------------------------------------
+#   * **不新增任何表**, 也不改任何既有表 —— 1v1 战队直接走核心自带的 `arena_team` /
+#     `arena_team_member`(`Type` 列写 **1**, 与旧核心同一个值 ⇒ 线上已有的 1v1 战队行原样继承)。
+#   * 唯一会落库的常量就是这个 **Type = 1**, 改动它等于"让旧数据变成孤儿" ⇒ 已在 `Arena1v1.h` 标红。
+#   * 统计文案仍走运营配表 `__提示文本` 的 **ID=98**(mod-zh-base 序位 1 的 `sString`),
+#     硬编码的那部分文案一条没改。
+#
+# (7) 线程与钩子枚举
+# --------------------------------------------------------------------------------------------------
+#   * 世界线程: `WorldScript::OnAfterConfigLoad`(补表 + 读配置)、
+#              `GameEventScript::OnStop`(活动结束结算)、
+#              `ArenaTeamScript::OnGetArenaPoints`(点数结算);
+#     世界会话线程: `CreatureScript` 的三个 gossip 入口;
+#     地图线程(创建 BG / 队列撮合): `ArenaTeamScript::OnTypeIDToQueueID` / `OnQueueIdToArenaType`。
+#   * enabledHooks 名单(写漏 = 钩子静默失效):
+#       WorldScript     -> `WORLDHOOK_ON_AFTER_CONFIG_LOAD`
+#       GameEventScript -> `GAMEEVENTHOOK_ON_STOP`
+#       ArenaTeamScript -> `ARENATEAMHOOK_ON_GET_ARENA_POINTS` /
+#                          `ARENATEAMHOOK_ON_TYPEID_TO_QUEUEID` /
+#                          `ARENATEAMHOOK_ON_QUEUEID_TO_ARENA_TYPE`
+#       CreatureScript  -> **无名单**(三个 gossip 入口是普通虚函数, override 即生效)
+#   * ⚠️ `ARENATEAMHOOK_ON_SET_ARENA_MAX_PLAYERS_PER_TEAM` **故意不注册**: "每队 1 人"已经由
+#     `ArenaReqPlayersForType[1] = 2` 自然得出(核心算 `maxPlayersPerTeam = 2 / 2 = 1`), 重复注册
+#     只会让同一件事有两个落点, 将来改一处漏一处。
+#
+# (8) 校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-pvp` —— ✅ 全部通过
+#     ([1] 风格 / [2] **142 条 include 缺失 0** / [3] 三方一致 **6-6-6** 差集 0 /
+#      [4] **16 个脚本类**显式列出钩子、0 处缺失(另有 3 个类属"基类启用全部"形态, 无需列)/
+#      [5] 头声明<->定义 双向 0 / [6] 2 份 SQL **6 张表** 0 处问题 —— 本序位无 SQL)。
+#   * `python3 apps/codestyle/codestyle-cpp.py`(仓库根跑)—— ✅ 通过(全仓 linter 仍被仓库里既有的
+#     `src/.DS_Store` 卡住一条 "Could not decode file", 与本序位无关)。
+#   * **未编译、未冒烟**(与本批次其余 5 个序位同一条红线)。冒烟回归点:
+#       ① NPC 对话的三种菜单形态(无队伍 / 有队伍 / 已在队列里);
+#       ② 建队: 金币不足 / 成立 / 已有 5v5 队伍(应提示"已在竞技场队伍中");
+#       ③ 练习赛不需要队伍, 竞技赛没队伍应报"你不在这支竞技场队伍中";
+#       ④ 入队 -> 离开队列 -> 再入队;
+#       ⑤ 活动未开启时的倒计时文案 / `Event = 0` 时的"错误的事件ID";
+#       ⑥ 等级不足的两条不同提示(对话侧 vs 创建队伍侧);
+#       ⑦ 查阅统计(需 `__提示文本` 里配了 ID=98);
+#       ⑧ 活动结束 -> `DistributeArenaPoints()` 被调用, 且 1v1 队伍按 0.64 倍率结算;
+#       ⑨ `.reload config` 之后再对话(配置应生效、禁用天赋表不应翻倍);
+#       ⑩ 建队伍后核对 `arena_team.Type = 1`、`arena_team_member` 只有一行。
+#
+# (9) 下一个序位
+# --------------------------------------------------------------------------------------------------
+#   **66 Other(拆分)** —— JJC / WorldRank / CFBG -> pvp; 其余 -> misc(B8)。
+#   ✅ **已于 2026-09-21 落地 pvp 部分**(见本文件末尾"序位 66"节)⇒ 本模块 B7 的**全部 7 个序位
+#      (60-66)到此收官**; 下一站是 B8 `mod-zh-misc`(序位 67+, 尚未建模块)。
+#   ⚠️ 还悬着一处跨批次待办: B8 `Other/World_chat.cpp:128/145` 消费 `player->faction`
+#      (世界频道按门派分频道)⇒ 落地时改读 `sReq->GetFaction(player)`(序位 61 已就绪的出口)。
+
+# ==================================================================================================
+# ★ 序位 66 `Other(拆分)` 落地留痕(2026-09-21) —— 本模块只做 pvp 部分
+# ==================================================================================================
+#
+# (1) 本序位不是"一个功能", 而是**一次目录级拆分**
+# --------------------------------------------------------------------------------------------------
+#   旧核心 `Custom/Other/` 是"什么都往里扔"的杂项目录: **14 个文件 / 1706 活行**
+#   (活行 = 去空行与纯注释行, 与本文件其它序位同一口径)。序位表(`MIGRATION_FINAL.md` §7.1)
+#   把它定义为**跨两个批次**的拆分: pvp 部分 → 本模块(B7), 其余 → B8 `mod-zh-misc`。
+#
+#   逐文件归属表(本序位最重要的产出之一 —— B8 落地时**直接照这张表做**)
+#   | 旧文件                  | 活行 | 归属            | 落点 / 定案                                     |
+#   |-------------------------|------|-----------------|-------------------------------------------------|
+#   | `JJC.cpp`               |  295 | B7 mod-zh-pvp   | `src/ArenaTopTeams/`(业务层 .h/.cpp + 钩子层 .cpp)|
+#   | `WorldRank.cpp`         |   33 | B7 mod-zh-pvp   | `src/WorldRank/WorldRank.cpp`(⚠️ 空实现, 见 (5)) |
+#   | `CFBG.cpp` + `CFBG.h`   |   70 | B7 mod-zh-pvp   | **定案不迁移**(逐条证据见 (6))                   |
+#   | `AutoJoinGuild.cpp`     |   37 | B8 mod-zh-misc  | 未开始                                           |
+#   | `CampAttack.cpp`        |  188 | B8 mod-zh-misc  | 未开始                                           |
+#   | `FactionBossBattle.cpp` |  147 | B8 mod-zh-misc  | 未开始                                           |
+#   | `Fountain.cpp`          |   66 | B8 mod-zh-misc  | 未开始                                           |
+#   | `OnLogin.cpp`           |   82 | B8 mod-zh-misc  | 未开始                                           |
+#   | `Test.cpp`              |  212 | B8 mod-zh-misc  | 未开始                                           |
+#   | `TimeReward.cpp`        |   16 | B8 mod-zh-misc  | 未开始                                           |
+#   | `TrainerNPC.cpp`        |  247 | B8 mod-zh-misc  | 未开始                                           |
+#   | `World_chat.cpp`        |  156 | B8 mod-zh-misc  | 未开始(⚠️ 消费 `player->faction`, 见 (11))        |
+#   | `killstreak.cpp`        |  157 | B8 mod-zh-misc  | 未开始(⚠️ 调 `sPvP->RewOnKill`, 出口已预置)       |
+#   | 合计                    | 1706 |                 | pvp 398 + B8 1308                                |
+#
+#   ⇒ 本序位**不新建模块 / 不新增表 / 不新增注册表键 / 不新增配置项** —— 全部工作是
+#     "把三个文件里的两个搬进来 + 一个定案 + 把拆分表登记下来"。
+#     **B7 的 7 个序位(60-66)到此收官**。
+#
+# (2) `JJC.cpp` → `ArenaTopTeams/`: 旧形态与启用性考古
+# --------------------------------------------------------------------------------------------------
+#   源文件: `Custom/Other/JJC.cpp` —— **354 行 / 活行 295**, GBK, 单文件单类:
+#   `class arena_top_teams : public CreatureScript`, 一个类里塞了"菜单渲染 + 查库 + 文案拼装"
+#   三件事(`OnGossipSelect` 一个函数就有 160 行, 里面还嵌了两层 `switch`)。
+#   启用性:**三层全活**
+#     * 编译: `Custom/CMakeLists.txt` 的 `file(GLOB_RECURSE Custom/*.cpp)` ⇒ 自动进构建;
+#     * 注册: 旧 `ScriptLoader.cpp:90` 声明 + `:828` 调用 `AddSC_arena_top_teams()`;
+#     * 触发: `CreatureScript("arena_top_teams")` ⇒ 世界库某只生物配
+#             `creature_template.ScriptName = 'arena_top_teams'` 就会走它。
+#   ⚠️ 作者自己知道它不完美: 旧 `ScriptLoader.cpp:90` 那行声明旁有作者自注 **"天梯不完美"**
+#      —— 本序位修掉的缺陷 (1)(见 (4)) 正是"不完美"的来源之一。
+#   数据面:**零自管表、零 SQL 建表** —— 只读三张核心表 `arena_team` / `arena_team_member` /
+#     `characters` ⇒ 本序位**不需要任何 sql/base 文件**(核心表已由 `verify_module.py` 内置豁免)。
+#   侵入面:**全部 (A) 级 —— 零核心侵入**(与序位 60 / 64 同类)。完整对照表在
+#     `ArenaTopTeams.h` 的文件头(gossip 宏 → 新 API、`PQuery` → `Query`、`GetUInt32()` →
+#     `Get<uint32>()`、`SendNotification` → `ChatHandler`、`AddSC_*` 改名)。
+#   新落点: `src/ArenaTopTeams/{ArenaTopTeams.h, ArenaTopTeams.cpp, ArenaTopTeamsHooks.cpp}`
+#     —— 沿用本模块"业务层 + 钩子层"的拆分惯例(与 60/61/62/63/64/65 一致)。
+#
+# (3) 本次"可读性 / 可维护性"改造的三个落点
+# --------------------------------------------------------------------------------------------------
+#   ① **查询与渲染分开**: `LoadLadder` / `LoadTeamDetail` / `LoadTeamMembers` 只做
+#      "查库 → 填结构体", `BuildLadderMenu` / `BuildTeamDetailMenu` 只做"结构体 → gossip 条目"。
+#      旧代码把 SQL、字段下标、文案拼接、发包混在同一个 `OnGossipSelect` 里, 想核对一条文案
+#      要先在两层 `switch` 之间来回跳。现在结构体(`ArenaTopLadderRow` / `ArenaTopTeamDetail` /
+#      `ArenaTopMember`)同时充当"SQL 列序的位置契约"的书面记录。
+#   ② **两个手写 `switch` 收成一张表**: 旧 `optionToTeamType()` 与 `teamTypeToOption()` 是
+#      **同一份映射的两次实现**, 而且两边 case 集合还不一致(一个列 action 2/3/5、一个列 type
+#      2/3/5, 而本服真实在用的是 **type = 1**) —— 那正是缺陷 (1) 的成因。现在只有 `.cpp` 匿名
+#      命名空间里的 `kLadders[]` 一张表, 两个方向(`TeamTypeFromAction` /
+#      `ParentActionFromTeamType`)都查它 ⇒ "改一处漏一处"在结构上不可能再发生。
+#   ③ **裸数字命名化**(值一概未改):
+#        图标 4 / 7 / 0        → `GOSSIP_ICON_INTERACT_1` / `GOSSIP_ICON_TALK` / `GOSSIP_ICON_CHAT`
+#                                (定义在 `GossipDef.h:61-68`, 已逐字核对 4/7/0);
+#        正文 90085/90086/90087 → `ARENA_TOP_TEXT_LADDER` / `_LADDER_LIST` / `_TEAM_DETAIL`;
+#        空榜正文 **1**        → `ARENA_TOP_TEXT_EMPTY_LADDER`(旧核心确实用的是默认文本 1);
+#        天梯上限 10           → `ARENA_TOP_MAX_RESULTS`(同时是 SQL 的 `LIMIT`);
+#        6 个 action           → `ArenaTopGossipAction` 枚举(`GOSSIP_ACTION_INFO_DEF + 1/2/3/4/5/9999`,
+#                                基值 1000 新旧核心一致: 旧 `ScriptedGossip.h:57` / 新 `:68`, 已核对)。
+#      ⚠️ 常量**改名**了一处: 旧 `ARENA_5V5_LADDER` → `ARENA_TOP_ACTION_1V1_LADDER` —— 旧名字与
+#         它实际查询的 `type = 1`(1v1)**自相矛盾**, 是本序位可读性改造的一部分; action 对客户端
+#         是**不透明标识**(只负责回传)⇒ 改名零影响, **值未改**。
+#      ⚠️ 结构体成员 `Class` 改名 `clazz`(`class` 是关键字), 旧核心形参名即 `Class`。
+#
+# (4) 已修复的旧核心缺陷(1 处修复 + 1 处同源加固)
+# --------------------------------------------------------------------------------------------------
+#   ★ (1) `teamTypeToOption()` **没有 `default` 且返回未初始化的局部变量** —— **玩家可主动触发**:
+#         它只列了 `case 2 / 3 / 5`, 而本服真实存在的是 `type = 1`(菜单第 4 项"竞技场1v1"
+#         查的就是 `type = 1`, 见 (3)②)。
+#         旧行为: 打开一支 1v1 队伍的详情页时, `uint32 option;` **从未被赋值** ⇒ `parentOption`
+#           是**栈上的垃圾值**, 而详情页**每一行**(队名 / 等级 / 本周 / 全赛季 / 成员三行)的
+#           gossip action 都填这个垃圾值。玩家点任意一行, 客户端把它原样回传 ⇒ 落进
+#           `default:` 分支; 那里又写着 `if (uiAction > ARENA_START_TEAM_LOOKUP)`, 垃圾值一旦
+#           大于该阈值就被 `uiAction - ARENA_START_TEAM_LOOKUP` 当成 **teamId** 去查库
+#           ⇒ 既读未初始化内存, 又拿随机数当 teamId 查库; 可观测症状是"**点什么都回不到列表**,
+#             而是随机跳到另一支队伍或弹'竞技场队未找到...'"。
+#         修复: `ParentActionFromTeamType()` 改查 `kLadders[]`, 命中 ⇒ 返回该天梯的 action
+#           (于是 1v1 队伍现在**正确地**回到 1v1 天梯列表), 未命中 ⇒ 兜底 `ARENA_TOP_ACTION_GOODBYE`
+#           (关掉对话框, 语义明确、无副作用)。**函数不可能再返回未初始化值**(全路径有返回)。
+#         影响面: 仅"队伍详情页里点任意一行"这一条路径; 不涉及数值、不涉及数据库。
+#         回退: 把 `ParentActionFromTeamType` 的兜底改成返回 `option`(即恢复 UB) —— **不要回退**。
+#   ☆ (2) `optionToTeamType()` 同款写法(无 `default` + `uint32 teamType;` 未初始化) ——
+#         它的调用点只有一处、三个 case 恰好覆盖全部菜单项 ⇒ **不可达**(不是缺陷)。
+#         但同属 UB 写法 ⇒ 一并消掉, 登记为"**同源加固**", **不计入缺陷数**。
+#
+# (5) `WorldRank.cpp` → `WorldRank/`: 为什么"空实现"也必须落地
+# --------------------------------------------------------------------------------------------------
+#   源文件: `Custom/Other/WorldRank.cpp` —— **40 行 / 活行 33**。启用性:**在跑(三层全活)**
+#     * 编译: 同上 GLOB; * 注册: 旧 `ScriptLoader.cpp:111` + `:850` `AddSC_WorldRank_NPC()`;
+#     * 触发: `CreatureScript("WorldRank_NPC")` ⇒ 配了该 `ScriptName` 的生物拿到这个 AI。
+#   但它的"逻辑"是空的: AI 每累计 >1000ms 调一次 `SetPlayerGossipFlag()`, 而那个函数体
+#     **一行都没有**(旧源码里只有一个空行)⇒ 属"**函数可达、函数体空转**"
+#     (与 B5 47b-3 ArenaDuel 的 `EndGamble()` 同类形态: 判"在不在跑"要看**数据 + 控制流**两头)。
+#   ★ **为什么值得单独落地**(这不是可有可无的死代码): 注册与否会改变这只 NPC 的战斗行为 ——
+#       * 注册了(旧核心 + 本序位): AI 是 `ScriptedAI`, 且 `UpdateAI` **覆盖后没有调基类**
+#         ⇒ 生物**不做普攻**, 也不跑 `ScriptedAI::UpdateAI` 那套"有目标就砍一刀"
+#         (`ScriptedCreature.cpp:236-244`);
+#       * 不注册: 核心按 `creature_template.AIModuleType` 造默认 `CreatureAI` ⇒ 行为完全不同。
+#     ⇒ 若当"死代码"删掉, 线上配了 `ScriptName = 'WorldRank_NPC'` 的生物会**静默**换一套 AI。
+#   等价简化(不是缺陷, 不计入修复数):
+#     (a) 旧 AI 里有个 `SummonList Summons;` 成员(构造函数里还专门初始化), 但**全文件从未读写**
+#         ⇒ 不迁移(删掉不影响任何可观测行为, 还省掉对 `SummonList` 的依赖);
+#     (b) 旧 `uint32 Timer = 0;` → `_timer{0}` 的 NSDMI 写法(语义相同, 纪律落在声明处)。
+#   零运行期依赖: 不读表、不读配置、不发包、不注册任何注册表键。
+#
+# (6) `CFBG.cpp` / `CFBG.h` 定案不迁移(逐条证据)
+# --------------------------------------------------------------------------------------------------
+#   源文件: `Custom/Other/CFBG.h`(18 行 / 活行 15) + `CFBG.cpp`(61 行 / 活行 55) = **70 活行**。
+#   ★ **它不是脚本类**: 全仓**没有** `AddSC_CFBG`; 它是被核心**直接 `#include`** 进去的
+#     单例辅助类 —— `Player.cpp:89` / `ChatHandler.cpp:31` / `BattleGroundHandler.cpp:28`
+#     三处 include, 调用点 6 处。⇒ 连"脚本名 / 钩子"这个接缝都没有, 功能是**焊在核心里的**。
+#      (`Player.cpp:89` 那处 include 其实是**多余的**: 该文件里没有任何 `sCFBG` 使用点。)
+#   它本身只有两个函数:
+#     * `SetFaction(Player*)`: 按 `getRace()` 把玩家的 **faction 改成对面阵营**(兽人 / 人类)。
+#     * `SendCFBGChat(Player*, msgtype, msg)`: 战场内 say/yell 时, 按距离 + 阵营**自己构造聊天包**
+#       (同阵营 `LANG_UNIVERSAL`、敌对阵营 `LANG_TITAN`)发给范围内每个玩家。
+#   ⇒ 但**功能本体不在这 70 行里**, 而在它周围 **9 处核心改动**中(这才是"不可表达"的所在):
+#     [队列/战场判定 —— 4 处, 全部无钩子]
+#       a) `BattlegroundQueue.cpp:395`(`AddGroup` 正常队列路径): `if (sFTB->GetCFFlag(m_bgTypeId)) return;`
+#          ⇒ **直接跳过整套阵营平衡**;
+#       b) `BattlegroundQueue.cpp:481`(双边队列路径): 同上;
+#       c) `BattlegroundQueue.cpp:608`(开场人数判定): 改为 `return 双方人数之和 >= minPlayers * 2`
+#          ⇒ **把"每边够人"换成"总数够人"**;
+#       d) `Battleground.cpp:1366` `GetFreeSlotsForTeam()`: 忽略 `teamId` 参数, 返回
+#          `每队上限 * 2 - 双方已邀请数` ⇒ **空位不再按阵营算**。
+#       这四处全在核心函数体内, 新核心**没有任何钩子**能改判定结果(`AllBattlegroundScript`
+#       的钩子是 Update / 结算 / 离场 / 销毁这类**事件型**, 没有"查询型")。
+#     [队伍翻转 —— 2 处, 见 `BattleGroundHandler.cpp:668-693` 与 `:1141-1163`]
+#       e) `_player->m_team = TEAM_HORDE;`(直写核心字段) +
+#          `ginfo.teamId = TEAM_HORDE;`(**`ginfo` 是 `BattleGroundHandler` 里的栈上局部
+#          `GroupQueueInfo`, 见该文件 `:594`**) + `sCFBG->SetFaction(_player);` +
+#          `sWorld->UpdateGlobalPlayerData(..., RACE_ORC);`
+#       三件事缺一不可: 翻 `m_team` 才有阵营判定, 翻 `ginfo.teamId` 才能让状态包与
+#       `SetBattlegroundId(...)` 认这个新阵营, 改 faction 才让模型/种族显示对得上。
+#       ⚠️ `setTeamId()` 在新核心虽然是 **public**(`Player.h:2139`, 已核实 1090→2139 全在
+#          `public:` 区段内), 但**只翻这一个字段**会造出"阵营不一致"的中间态 ——
+#          战场内的队伍归属 / 旗帜 / 可见性 / 结算 / 墓地选择全依赖核心阵营状态, 而 `ginfo`
+#          是核心局部变量, 模块**根本拿不到**。⇒ 仍属不可表达。
+#       ⚠️ `sWorld->UpdateGlobalPlayerData` 在新核心**不存在**(旧核心的 `GlobalPlayerData`
+#          整套已移除)⇒ 这一段在新架构里要改成走 `GCAddon` 数据段, 又是一处额外改造。
+#     [聊天 —— 3 处, ★ 这一半**是可表达的**]
+#       f) `ChatHandler.cpp:389` `if (sCFBG->SendCFBGChat(GetPlayer(), type, msg))`(say/yell 拦截);
+#       g) `ChatHandler.cpp:578/594`: `BATTLEGROUND` / `BATTLEGROUND_LEADER` 的语言按 CFFlag
+#          切成 `LANG_UNIVERSAL`。
+#       新核心有 `PlayerScript::OnPlayerCanUseChat`(5 个重载, `PlayerScript.h:652-704`), 其中
+#       无 receiver 的那一个由 `Player::Say` / `Player::Yell` 在**发包之前**调用
+#       (`Player.cpp:9559` / `:9587`)⇒ 理论上可以"否决默认包 + 自己按距离与阵营重发"。
+#       **但不做**: 单独迁这一半 = 只迁了半个功能(队伍分配那一半根本做不到), 结果是
+#       "玩家还在原阵营、聊天却按跨阵营逻辑走" —— 比不迁更糟。
+#   ⇒ **定案: 整体不迁移**。与 B5 序位 47b-1 的 **[已知差异 1]** 同一结论(那边已把
+#      `FixedTimeBG::GetCFFlag()` 保留为"**无消费点的查询口**", 见
+#      `mod-zh-instance/src/FixedTimeBG/FixedTimeBG.h:165` 与 `:68` 的注) —— 两处**互链**。
+#   ⇒ 运营影响: 线上配了跨阵营标志的战场, 迁移后**不再跨阵营**(回到普通同阵营战场)。
+#      这是**唯一**的行为差异, 且它是"功能整体消失"而不是"功能变坏", 不会产生不一致状态。
+#
+# (7) 已知差异 / 等价简化 / 刻意保留
+# --------------------------------------------------------------------------------------------------
+#   [已知差异 —— 2 条, 都是"行为变更"而非等价迁移]
+#     (a) 详情页"队伍未找到"的提示显式传 `std::string_view`。
+#         新核心 `ChatHandler::SendNotification` 有两个重载: `std::string_view`(原样发)与
+#         `char const* fmt, Args&&...`(**先过 `Acore::StringFormat`**)。传字面量会命中后者
+#         ⇒ 文案被当成格式串: 将来运营把这句话改成含 `{` 的文案就会抛 `fmt` 异常 / 被吃掉。
+#         本序位要的是"**原样**把话说出去"⇒ 显式 `string_view`(与 `mod-zh-base` 对
+#         `PSendSysMessage` 的既有结论同源)。影响面: 仅这一句提示。回退: 去掉 `std::string_view`。
+#     (b) `RaceToString()` 里 `RACE_GNOME` 的文案旧核心写的是英文 `"Gnome"`, 而同一张表里
+#         另外 9 个种族(含 `RACE_TROLL` / `RACE_DRAENEI`)全是中文 ⇒ 明显是漏改。已统一为
+#         `"侏儒"`。影响面: 仅"成员名单里侏儒角色显示的种族名", 不涉及数值/流程。
+#         回退: 改回 `"Gnome"`。
+#   [等价简化 —— 2 条, 不计入修复数]
+#     (c) 成员名单表头旧核心是 `((memberCount == 1) ? " 成员" : " 成员")` —— **两个分支完全相同**
+#         (作者写了一半的复数处理)⇒ 收成单串 `" 成员"`, 渲染结果逐字不变(含前缀 6 个空格)。
+#     (d) 三条 SQL 里旧核心把数值比较写成 `WHERE type = '%u'` / `arenaTeamId = '%u'`(**带引号**),
+#         本实现写成 `= {}`(不带引号)。MySQL 会做隐式转换 ⇒ 结果集相同; 去掉引号是为了
+#         让"这是数值而不是字符串"在代码里一眼可见。
+#   [刻意保留 —— 6 条, 看着奇怪但**不要**顺手"修正"]
+#     (1) 详情页"等级"一行写成 `Type: {type}v{type}` —— 对 `type = 1` 恰好渲染成 `1v1`,
+#         对 2/3/5 也各自成立 ⇒ 保持原样, 不改写成固定文案。
+#     (2) "本周 / 全赛季"两行的百分比与 `win` 之间**没有空格**(旧核心字符串拼接如此), 且百分比前
+#         有 `|cFF1E90FF`、`|r` 在后面 ⇒ 逐字保留。
+#     (3) `getWinPercent` 用**整数**百分比(`wins * 100 / total`), `total == 0` 时返回 `"0%"`。
+#     (4) 三个菜单正文的 `npc_text` 是 90085 / 90086 / 90087, 空榜分支用的是 **1**(默认文本)。
+#     (5) 详情页"点任意一行 ⇒ 回到上一级天梯列表"是靠"每行的 action 都填 `parentOption`"实现的
+#         —— 不是 bug, 是旧核心的导航手法。
+#     (6) 详情页 action = `ARENA_TOP_ACTION_TEAM_LOOKUP + teamId`(阈值 1005), 而
+#         `ARENA_TOP_ACTION_HELP`(10999)也落在"大于阈值"的区间里 ⇒ `teamId == 9994` 时两者撞号。
+#         旧核心同款编码 ⇒ 逐字保留, 不发明新编码(现实中 `arenaTeamId` 是自增主键, 远到不了 9994)。
+#   [声明未使用 —— 1 条]
+#     `ArenaTopMember::level` 读了 `characters.level`(第 10 列)**却从未使用**(旧核心同样如此)。
+#     保留字段是为了让 `LoadTeamMembers` 的"10 列逐列对齐"完整可见 —— 列序是位置契约,
+#     少读一列会让下标对应关系断掉。
+#
+# (8) 数据库侧
+# --------------------------------------------------------------------------------------------------
+#   * **不新增表、不改任何表、不新增 sql/base 文件** —— 只读三张核心表。
+#   * **逐列核对(2026-09-21, 与 `data/sql/base/db_characters/` 双向对齐)**:
+#       `arena_team`(15 列) 用到 10 列: `arenaTeamId` / `name` / `captainGuid` / `type` /
+#         `rating` / `seasonGames` / `seasonWins` / `weekGames` / `weekWins` / `rank` ✅ 全存在;
+#       `arena_team_member`(7 列) 用到 **全部 7 列**: `arenaTeamId` / `guid` / `weekGames` /
+#         `weekWins` / `seasonGames` / `seasonWins` / `personalRating` ✅;
+#       `characters` 用到 5 列: `guid` / `name` / `race` / `class` / `level` ✅ 全存在。
+#     三条 SELECT 的**列序**与 `fields[0..9]` 的下标**逐一对齐**(第 4 / 6 列是减法表达式
+#     `seasonGames - seasonWins` / `weekGames - weekWins`, 按位置取值 ⇒ 列序不可重排)。
+#   * `LEFT JOIN characters` 意味着**角色已被删除**的成员行 `c.name/race/class/level` 全为 NULL
+#     —— 新核心 `Field::Get<std::string>()` 对 NULL 返回空串、`Get<uint32>()` 返回 0
+#     (旧核心 `GetString()` / `GetUInt32()` 同样如此)⇒ 不需要额外判空, 也不会崩。
+#   * 三条 SQL 都是**裸 SQL**(`CharacterDatabase.Query("... {}", ...)`)而不是 `PreparedStatement`:
+#     新核心的语句枚举表(`CharacterDatabase.h` 的 `CharacterDatabaseStatements`)**在核心源码里**,
+#     本模块不许改核心 ⇒ 加不了新语句 ID。与 B5 序位 47b-3 ArenaDuel 的处置完全一致。
+#
+# (9) 线程与钩子枚举
+# --------------------------------------------------------------------------------------------------
+#   * 世界会话线程(两个 gossip 入口都在地图更新线程 `Map::Update` 上, 多张地图并行):
+#       `CreatureScript::OnGossipHello`(打开菜单)、`CreatureScript::OnGossipSelect`(点菜单项)。
+#   * `WorldRank` 侧: `CreatureScript::GetAI`(构造 AI) + `ScriptedAI::UpdateAI`(1s 节拍)。
+#   * enabledHooks 名单:**两者都不需要** —— `CreatureScript` 属于**没有钩子枚举名单**的
+#     那类基类(与 `ItemScript` / `AllCreatureScript` / `GameObjectScript` / `CommandScript` 同类):
+#     构造第二参数不是钩子集合, 那几个虚函数 override 即生效 ⇒ 不会踩"漏列钩子 ⇒ 静默失效"的坑。
+#   * ★ **本序位不需要锁**: 两个类都**没有任何模块自管状态**(不缓存、不落库、不注册注册表键),
+#     每个入口都是"当场查库 → 当场拼包 → 结束", 局部变量全在栈上。⇒ 无需 `std::mutex`,
+#     也无需 `OnPlayerLogout` 清理(与 60-65 那些"按 GUID 存状态"的序位形态不同)。
+#     ⚠️ 将来若要给天梯加缓存, **必须回来补锁**(多张地图并行调 `Map::Update`)。
+#   * ⚠️ **两个脚本名必须与旧核心逐字一致**: `arena_top_teams` / `WorldRank_NPC`。
+#     新核心把 `creature_template.ScriptName` 收进 `ObjectMgr::_scriptNamesStore`
+#     (`LoadScriptNames()`, `ObjectMgr.cpp:10571`), 再用**二分精确匹配**解析成脚本 id
+#     (`GetScriptId`, `:10633`)⇒ 差一个字符(大小写!)就是"脚本静默不生效"(无报错、日志干净)。
+#     与序位 65 `npc_1v1arena` 的区别: 那个脚本名是旧核心自己起的(`npc_` 前缀), 本序位两个
+#     **没有前缀** —— 一律以**旧核心的原字符串**为准, 不要"统一风格"。
+#   * ⚠️ 运行期依赖(上线前须由运营在世界库配好, 本地无 DB 只能登记):
+#       ① `creature_template.ScriptName = 'arena_top_teams'` / `'WorldRank_NPC'`;
+#       ② `npc_text` 的 90085 / 90086 / 90087 三行(菜单正文; 缺行时客户端显示空白正文,
+#          **不报错、不崩服**);
+#       ③ **不要**把这两个 entry 配进主功能菜单(`__主功能配置`): 新架构里
+#          `AllCreatureScript::CanCreatureGossipHello`(framework `MainFunc.cpp:730`)排在
+#          `CreatureScript::OnGossipHello` **之前**, 以 `HasGossipData(creature)` 为判据
+#          ⇒ 两边都配时主功能菜单会**抢先接管**, 本菜单永远不显示。
+#       ④ `WorldRank_NPC` 那个还多一问: 线上**到底有没有**配它的生物?
+#          有 ⇒ 本文件就是它现在唯一的 AI(空转), 与旧核心一致; 没有 ⇒ 本文件是纯保险,
+#          也**不要**因此删掉它 —— 一删就等于"哪天运营配上这个名字, 行为与旧核心不同"。
+#   * ⚠️ `OnGossipHello` 里**不要**自己清菜单(核心 `ScriptMgr::OnGossipHello`,
+#     `CreatureScript.cpp:38` 在派发前已调过 `ClearGossipMenuFor(player)`);
+#     但 `OnGossipSelect` **必须**清(`ScriptMgr::OnGossipSelect`, `:55` 只是转发,
+#     没有清菜单)⇒ 少了那一句, 点"返回"再点别的会把上一屏条目**累加**进同一个菜单。
+#
+# (10) 校验结果(2026-09-21)
+# --------------------------------------------------------------------------------------------------
+#   * `python3 apps/verify_module.py modules/mod-zh-pvp` —— ✅ 全部通过(24 个源文件):
+#       [1] 风格全部通过 / [2] **160 条 include 缺失 0** / [3] 三方一致 **8-8-8** 差集 0 /
+#       [4] **16 个脚本类**显式列出钩子、0 处缺失(另有 6 个类属"基类启用全部"形态)/
+#       [5] 头声明<->定义 双向 0 / [6] 2 份 SQL **6 张表** 0 处问题(本序位无 SQL)/
+#       [7] 模块自定义类型 使用 48 个、未找到定义 0 处。
+#   * `python3 apps/codestyle/codestyle-cpp.py`(仓库根跑)—— ✅ 通过(全仓 linter 仍被仓库里
+#     既有的 `src/.DS_Store` 卡住一条 "Could not decode file", 与本序位无关)。
+#   * ★ **工具补第 [7] 项盲区(2026-09-21)**: 本序位手写的结构体 `ArenaTopLadder`
+#     一开始**只在 `.cpp` 里被使用、忘了在头文件里定义** —— 而 [2]/[5] 都放行
+#     ([2] 只管 include 文件名能否解析, [5] 只管"类方法"的声明<->定义, 结构体不是方法)
+#     ⇒ 这是**必然编译失败**(GCC "unknown type name"), 却能整片躲过免编译校验。
+#     人眼抓出来后给 `apps/verify_module.py` 补了第 [7] 项"**模块自定义类型: 使用 <-> 定义**"
+#     (判据与已知盲区写在 `check_module_types` 上方; 已用"临时把结构体改名"的方式回归自测
+#     —— 确认能抓到, 再跑全 8 个模块确认 0 误报)。**这正是免编译校验存在的意义**。
+#   * **未编译、未冒烟**(与本批次其余序位同一条红线)。冒烟回归点:
+#       ① 找天梯 NPC 对话 → 三种天梯都能列出(2v2 / 3v3 / 1v1), 空榜时显示默认正文 1;
+#       ② 点某一支队伍 → 详情页显示评级/名次/本周/全赛季/队长/成员;
+#       ③ ★ 在**1v1 队伍**的详情页点任意一行 → 应**回到 1v1 天梯列表**(旧核心这里是 UB,
+#          随机跳队或弹"未找到")—— 这是缺陷 (1) 的验收点;
+#       ④ 点"竞技场排名?" → 出那段 `[Information]` 说明; 点"返回" → 关闭;
+#       ⑤ 成员里若有已删除的角色 ⇒ 该行显示 `Unknown Unknown` 而不是崩服;
+#       ⑥ `WorldRank_NPC`: 配一只生物, 确认它**不做普攻**、且 1s 节拍不产生任何日志/包;
+#       ⑦ `npc_text` 90085/90086/90087 缺行时**不报错**(只显示空白正文)。
+#
+# (11) 下一个序位
+# --------------------------------------------------------------------------------------------------
+#   **67+** —— B7 已收官(60-66 全部处置完毕), 下一站是 **B8 `mod-zh-misc`**(尚未建模块),
+#   来源 = `Custom/` 里剩余的功能目录 + 本序位拆分表里那 10 个 `Other/` 文件。
+#   已预置的跨批次接缝(**B8 落地时直接用, 不要重写**):
+#     * `Other/World_chat.cpp:128/145` 消费 `player->faction`(世界频道按门派分频道)
+#       ⇒ 改读 `sReq->GetFaction(player)`(序位 61 已就绪的出口);
+#     * `Other/killstreak.cpp:182` 调 `sPvP->RewOnKill(...)` ⇒ 序位 64 已把它做成
+#       `PvP::RewOnKill` 公开出口(见 §11.23 与序位 64 节)。
+
+# ==================================================================================================
+# [2026-09-21 追加] 存量表缺失的**优雅降级**（序位 62 GvgSys / 63 CharPvpTop）
+# --------------------------------------------------------------------------------------------------
+# 背景: 功能测试阶段开服报 `[1146] Table 'acore_characters.character_recruit' doesn't exist`
+#   (序位 37, 属 mod-zh-chars)。排查时发现**同类问题共 8 张存量表**, 本模块占 2 张:
+#     · `GuildvsGuild`(角色库, 序位 62)  —— **开服装载**路径;
+#     · `_xlchar`     (角色库, 序位 63)  —— **开服装载**路径(且本序位是该表的**唯一读写方**)。
+#   这两张都是旧核心遗留、**全仓无任何 DDL** ⇒ 刻意"沿用英文原名、只读写不建表",
+#   登记在 `sql/base/verify_exempt.txt`。**全新安装**若未从线上 dump 导入, 必然查不到。
+#   为什么校验全绿: `verify_module.py [6]` 只核对"已建表 <-> SELECT 列序", `verify_exempt.txt`
+#   恰好把这类表压掉 ⇒ **工具绿 + 运行时炸**。
+#   ⚠️ **更正(2026-09-22)**: "只读写不建表 + 登记 verify_exempt"已**被「追加 2」取代**(DDL 已并入
+#     模块 SQL、豁免登记已移除); 且本段"降级能兜住缺表"的前提**已被「追加 3」推翻**
+#     (缺表 ⇒ `[1146]` ⇒ `ABORT()`, 是**致命错误**, `else` 分支根本走不到)。
+#
+# 落点(2 处, **文案已于 2026-09-22 改口径** —— 见「追加 3」):
+#   · `GvgSys.cpp:175`  `SELECT guild1,guild2,data FROM GuildvsGuild WHERE guid = 1`
+#     → 补 else: LOG_INFO("server.loading", ">> `GuildvsGuild` 表内无数据, 序位 62 的公会战占领方按全 0 处理。");
+#     ⚠️ 需与紧邻的既有注释区分: "表存在但只有默认值 0 的行" 与 "表不存在" 在本模块的
+#        **观测效果完全不同** —— 后者是 `[1146]` ⇒ `ABORT()` ⇒ **worldserver 起不来**。
+#   · `CharPvpTop.cpp:217` `SELECT guid,toptitle,lasttop FROM _xlchar GROUP BY guid`
+#     → 补 else: LOG_INFO("server.loading", ">> `_xlchar` 表内无数据, 序位 63 的比武大会名次/称号不生效。");
+#   口径与**既有先例** `mod-zh-instance/src/MapMod/MapMod.cpp:110` 一致 ⇒ 对齐, 不发明新手法。
+#
+# 影响(刻意偏离, 已登记): 旧核心在表缺失时是 `[1146]` ⇒ 进程终止。本改动只影响
+#   **"表存在但 0 行"**这一种情况的日志可读性。**不改变功能语义**。
+#
+# 重建途径(按代码反推, **非权威**): ★ 2026-09-21 更新 —— 本模块这 2 张已**并入模块 SQL**
+#   `mod_zh_pvp_characters.sql` 的「存量表」段(原 `apps/legacy_tables/` 独立脚本已删除)。
+#   权威结构仍只能从旧核心线上库 dump。运维侧指引已补进 `apps/import_module_sql.sh` 头部。
+#   ★ 重建时注意: `GuildvsGuild` 是"单行配置表"(所有语句都写 `WHERE guid = 1`) ⇒ PRIMARY KEY(guid),
+#     且模块**不插那一行**(不插与"插一行全 0"观测等价); `_xlchar` 的 `INSERT (guid)` 只在查不到行时
+#     执行 ⇒ 也必须 PRIMARY KEY(guid), 否则重复 INSERT 会堆行。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-pvp` → 全部通过
+#   ([1] 风格 0 / [2] include 160 缺失 0 / [3] 8-8-8 / [4] 钩子类 16 个 0 缺失 /
+#    [5] 缺定义 0 / [6] SQL 2 份文件 6 张表 0 问题 / [7] 自定义类型 48 个 0 未定义)。
+# ==================================================================================================
+
+# ==================================================================================================
+# [2026-09-21 追加 2] ★ 存量表 DDL **并入模块 SQL**（用户决定；取代上一条的"只读写不建表"）
+# --------------------------------------------------------------------------------------------------
+# 起因(现象): 上一条把 2 处裸 Query 加了降级, 但**表本身仍然不存在** —— 全新安装开服照样报
+#   [1146](降级只是把"错误"降成"INFO", 并没有让功能可用)。用户要求"把 sql 表放到相应的模块
+#   里面" ⇒ 7 张可重建的存量表全部并入各模块 `sql/base/`, 由 `apps/import_module_sql.sh` 一键建出。
+#
+# 落点(本模块 2 张, 追加进 `sql/base/mod_zh_pvp_characters.sql` 文件尾的「旧核心遗留存量表段」):
+#   · `GuildvsGuild`(4 列, 序位 62) —— PK(guid): 单行配置表(所有语句都 `WHERE guid = 1`);
+#   · `_xlchar`(6 列, 序位 63)      —— PK(guid): `INSERT INTO _xlchar (guid)` 只在查不到行时执行,
+#     不唯一会堆行。⚠️ 是 **6 列** 不是 3 列(文档里常被简写)。
+#   · 全部 `CREATE TABLE IF NOT EXISTS` + `ENGINE = InnoDB` + `utf8mb4`, **零 DROP/TRUNCATE**;
+#     表名/列名**故意保持英文原名**(铁律 8 例外段); 每张表上方写明 `[列名依据]`/`[主键依据]`。
+#   · ⚠️ `GuildvsGuild` 建出来是**空表** —— 模块不插 `guid = 1` 那行(不插与"插一行全 0"
+#     观测等价, 见 `GvgSys.cpp` 内注); 如需与旧核心物理一致, 可手工
+#     `INSERT IGNORE INTO GuildvsGuild (guid) VALUES (1);`(不补不影响任何可观测行为)。
+#
+# 影响(刻意偏离, 已登记):
+#   · 上一条加的 2 处降级**保留**(语义变了): 走到 `else` = **模块 SQL 没导入**, 不再是"设计上不建表";
+#     两处代码注释已改判。
+#   · `sql/base/verify_exempt.txt` 里这 2 条的登记**已移除**(文件保留, 作为"曾经不建表"的历史
+#     与将来新增豁免的位置; `load_exempt()` 对纯注释文件返回空字典, 不会报错)。
+#   · 原先放在 `apps/legacy_tables/` 的独立重建脚本**已删除**(模块 SQL 是唯一落点)。
+#   · ★ 附带收益: `verify_module.py [6]` 现在会逐列核对 `GuildvsGuild` / `_xlchar` 的列序。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-pvp` → 全部通过
+#   ([1] 风格 0 / [6] SQL **2 份文件 8 张表** 0 问题 / [7] 自定义类型 48 个 0 未定义;
+#    [2]–[5] 与上一轮一致 —— 本轮只改注释)。
+#   ★ 其中 `GuildvsGuild`(4 列) / `_xlchar`(6 列) 两行都是 `✔` —— 列序核对通过。
+# ==================================================================================================
+# [2026-09-22 追加 3] ★★ 两条定案（**推翻**上面「追加」「追加 2」里的旧结论）
+# --------------------------------------------------------------------------------------------------
+# 触发(现象): 用户实测开服 ——
+#   ① `[1146] Table 'acore_characters.character_recruit' doesn't exist`;
+#   ② 补上 7 张表后**仍报** `[1146] Table 'acore_world._地图装备控制' doesn't exist` +
+#      `Your database structure is not up to date. Please make sure you've executed all queries
+#      in the sql/updates folders.`;
+#   ③ 重启后 authserver 报 `No valid realms specified`。
+#
+# 【定案 1】`[1146]` / `[1054]` 是**致命错误** ⇒ **"优雅降级"是死代码**
+#   `MySQLConnection::_HandleMySQLErrno`(src/server/database/Database/MySQLConnection.cpp:628-635)
+#   对 `ER_NO_SUCH_TABLE` / `ER_BAD_FIELD_ERROR` 执行 `LOG_FATAL` + `sleep_for(10s)` + **`ABORT()`**
+#   (= `Acore::Abort`, Errors.cpp:139-146 = 打印 + sleep + `Crash()`) ⇒ **进程终止**。
+#   ⇒ 「表缺失 ⇒ `Query()` 返回空 ⇒ 走 `else` 优雅降级」**是错的**(`Query()` 不返回);
+#     `else` 分支**只在"表存在但 0 行"时**才会走到 ⇒ **缺任何一张表 = 开不了服**。
+#
+# 【定案 2】8 张存量表**全部可重建, 零 dump** —— 推翻"`_地图装备控制` 结构上不可重建"
+#   关键: MySQL 只禁止**建表**时重名列; **`SELECT` 里同一列出现两次完全合法**
+#   ⇒ 按去重后的 **18 个唯一列**建表即可(已建, 在 `mod_zh_instance_world.sql`)。
+#
+# 【定案 3】`realmlist.flag` 因果链(解释"重启后又出现")
+#   `authserver/Main.cpp:134` 每次启动对所有 realm `flag |= 2`(fork 特有) + 查询 `WHERE flag <> 3`;
+#   `worldserver/Main.cpp:284` 加载一开始置 `1`, 只有 `:372` 才清 ⇒ worldserver 加载中撞缺表 ⇒
+#   `ABORT()` ⇒ **`flag` 永久停在 `1`**(`World.cpp:1290-1294` 的自愈在 `World::Update` 里、
+#   且只清 OFFLINE 位) ⇒ 下次 authserver `1|2 = 3` ⇒ 被排除 ⇒ `No valid realms specified`、**不重试**。
+#   ★ **「authserver 先起」安全**; 治标 `UPDATE realmlist SET flag = flag & ~3 WHERE id = 1;`,
+#   治本 = 等 worldserver 打出 `(worldserver-daemon) ready...` 再起 authserver。
+#   完整版见 `mod-zh-instance/features.txt` 的同名「追加 3」段。
+#
+# 本轮改动(本模块):
+#   · `src/GvgSys/GvgSys.cpp` + `src/CharPvpTop/CharPvpTop.cpp`: 降级文案 ">> 未找到 `X`" ⇒
+#     ">> `X` 表内无数据"; 就地注释改判(表不存在 ⇒ **致命**, 不是"打条 INFO 就过去")。
+#   · 上面几处**仍写着"不建表 / 已登记 verify_exempt"的旧行**就地更正 —— DDL 早已在「追加 2」
+#     并入 `mod_zh_pvp_characters.sql`。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-pvp` → 全部通过
+#   ([6] SQL 2 份文件 8 张表 0 问题; [7] 48 个 0 未定义)。本模块**已无 verify_exempt 豁免项**。
+# ==================================================================================================
+

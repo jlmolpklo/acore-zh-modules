@@ -1,0 +1,799 @@
+# mod-zh-items 领域功能清单 (B2)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 2026-09-16 复盘记录)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+
+# 决策记录（迁移前已确认的口径）:
+# - VIP/HR(军衔)/DBCCreate 为跨域依赖, 未迁移批次(B3/B4/B8)未注册前一律读 0/降级处理, 不阻塞本批。
+# - Transmogrification 使用官方钩子 OnPlayerAfterSetVisibleItemSlot, 表走模块自管
+#   sql/base/mod_zh_items_characters_transmog.sql (角色库, 表 `_幻化` / `_幻化套装`)。
+# - 不挂官方 mod-transmogrification (定稿方案 §1 决策 1: 全自研迁移)。
+#
+# 决策记录（2026-09-16 复盘新增, 影响后续序位）:
+# - 旧核心 CommonFunc::SendAcceptOrCancel 弹的"假 gossip 面板"靠 MiscHandler 里一行核心改动
+#   (sCF->DoAciotnAfterAccept(player, menuId) 早于所有 GUID/menuId 校验)才生效。
+#   新核心已无此早派发点, 且 HandleGossipSelectOptionOpcode 在脚本分派前有三道硬校验:
+#     (a) PlayerTalkClass->GetGossipMenu().GetItem(gossipListId) 必须存在;
+#     (b) GetSenderGUID() 必须等于客户端上报的 guid;
+#     (c) guid 为玩家自身时 menuId 必须等于 PlayerTalkClass 记录的 menuId。
+#   假面板是裸封包, 不写入 PlayerTalkClass ⇒ menuId 钩子永不触发。
+#   结论: 后续序位如需"确认/取消"交互, 一律改为在真实 gossip 菜单上做两步确认
+#         (popupText 承载提示 + 第二级菜单), 不要复用 SendAcceptOrCancel 的 menuId 分派。
+#   受影响项: 本批 TransmogrificationItem(已改造); 后续 Recruit / Event / TalentReq /
+#             buy-item(996) / mount(997) / enter-map(994) 等所有 menuId 分派点。
+#
+# 决策记录（2026-09-16 序位 18 ExtraEquipment 落地, 影响后续序位）:
+# - 新核心把属性/附魔施加接口做了重构, 迁移时必须逐项替换(旧名在新核心已不存在):
+#     HandleStatModifier(unitMod, type, v, apply)   -> HandleStatFlatModifier(unitMod, type, v, apply)
+#     ApplyStatBuffMod(STAT_X, v, apply)            -> UpdateStatBuffMod(STAT_X)   [按当前值重算, 无 apply 参]
+#     HandleBaseModValue(group, FLAT_MOD, v, apply) -> HandleBaseModFlatValue(group, v, apply)
+#     ApplyRatingMod / ApplyManaRegenBonus / ApplySpellPowerBonus /
+#     ApplyHealthRegenBonus / ApplySpellPenetrationBonus -> 签名不变
+#   BASE_VALUE=0 / TOTAL_VALUE=1 在新旧核心取值一致; 新核心 Unit::UpdateUnitMod 已含
+#   CanModifyStats 守卫与同样的分派分支, 与旧核心 HandleStatModifier 行为等价。
+# - Item::SetEnchantment 新核心只有 5 参 (旧核心多一个 bool 尾参, 已移除)。
+# - 新核心 SpawnItem 相关: sItemMod->AddItem 属序位 20, 尚未迁移, 序位 18 内联了一份等价实现
+#   (ExtraEquipment.cpp 匿名命名空间的 AddItemToPlayer), 序位 20 落地后应改为直接调用并删除副本。
+# - Player 自定义字段的通用替代口径(后续序位复用): 一律改为模块内
+#   std::unordered_map<ObjectGuid, XxxPlayerState>, 登出时 erase; 状态里禁止存裸 Item*/Player*,
+#   改存 ObjectGuid 或 GUID 低位, 用时再解析。
+# - 世界表加载统一挂 WorldScript::OnLoadCustomDatabaseTable (旧核心挂在 Custom/DataLoader)。
+# - 数据表一律用**中文表名 / 中文列名**, 见 modules/mod-zh-base/CONVENTIONS.md。
+#   旧核心按 CONFIG_ZHCN_DB 在中/英两套表名间切换, 新核心无此配置项 ⇒ 统一采用其**中文分支**,
+#   即线上库的真实表名(线上库跑在 CONFIG_ZHCN_DB=true 下)。详见下方表名中文化决策记录。
+# - 通配注意: 旧核心大量使用 MAX_ITEM_ENCHANTMENT_EFFECTS(=5) 遍历 SpellItemEnchantmentEntry,
+#   而该结构体各数组长度实为 MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS(=3) ⇒ 越界读。
+#   迁移此类循环一律改用 MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS。后续序位(RandomEnchant/ItemMod)需复查。
+#
+# 决策记录（2026-09-16 数据表表名中文化, 全局约定, 后续所有批次适用）:
+# - 权威文档: modules/mod-zh-base/CONVENTIONS.md。本节只记结论。
+# - 表名: 世界库 `_类别_名称` / 框架级 `__名称`; 角色库**无前缀** `_名称`。
+# - 列名一并中文 —— 这是功能要求而非风格: 线上库中文分支的列名就是中文, 不改列名会直接
+#   报 Unknown column。
+# - 旧核心已有中文名的表, 直接采用(线上库已是中文名, 零迁移):
+#     _itemmod_extra_equipments        -> `_物品_双甲`      (属性倍率/附魔属性倍率/是否可以取回)
+#     _itemmod_extra_equipments_enable -> `_物品_双甲列表`   (物品ID)
+#     _itemmod_extract_enchant         -> `_物品_附魔提取与覆盖` (序位 19 用)
+#     ItemMod 的 17 张 _itemmod_* 表   -> `_物品_*` / `_模板_附魔组` (序位 20 用, 映射见 CONVENTIONS §4.1)
+# - 旧核心无中文名的表, 起中文名 + **在 CREATE TABLE 之前**写幂等迁移块:
+#     _gs                            -> `_装备_评分`    (世界库)
+#     _itemmod_set                   -> `_装备_套装`    (世界库)
+#     _itemmod_set_items             -> `_装备_套装部件` (世界库)
+#     custom_transmogrification      -> `_幻化`        (角色库)
+#     custom_transmogrification_sets -> `_幻化套装`     (角色库)
+#     characters_extra_equipments    -> `_双甲`        (角色库)
+# - 迁移块三要素(踩过的坑, 务必遵守):
+#     (1) 必须在 CREATE TABLE 之前 —— 否则中文表先被建出来, "新表不存在"守卫失效, 旧数据永远迁不过来;
+#     (2) 不用 DELIMITER / 存储过程 —— 运维可能用 GUI 客户端导入, GUI 不保证支持 DELIMITER;
+#         改用 SET @sql = IF(cond, 'DDL', 'DO 0') + PREPARE / EXECUTE / DEALLOCATE;
+#     (3) 按库分文件 —— 迁移用 DATABASE() 判定, 只对"连接默认库"生效。把世界库的迁移写进角色库
+#         脚本 = 跑完不报错但什么都没发生。世界库放 mod_zh_items_world.sql, 角色库放各自功能文件。
+# - 存量线上表(含玩家数据 / 运营手工配置)一律**不加 DROP TABLE**; 判据见 CONVENTIONS §3。
+#
+# 决策记录（2026-09-16 序位 19 RandomEnchant 落地, 影响后续序位）:
+# - 旧核心 RandomEnchant 的 7 个注册项里, 4 个依赖序位 20 (ItemMod/NoPatchItem)。处理方式:
+#     * sItemMod->AddItem / sItemMod->GenerateEnchantId —— 已作为"序位 20 前置最小实现"
+#       落地在 src/ItemMod/ (ItemMod.h / ItemMod.cpp), 只含 RandomEnchant 需要的两个函数 + 两张表。
+#       序位 20 在此基础上**扩展**, 不推翻签名。RandomEnchant 因此可逐行对应旧核心。
+#     * spell_np_to_level —— 函数体只有 sNoPatchItem->Compound(owner, targetItem) 一句,
+#       NoPatchItem 属序位 20(1930 行), 无法前置。**该项整体推迟到序位 20 注册**,
+#       不在 RandomEnchant.cpp 里留半截实现。
+#       ★ 2026-09-30 已兑现: NoPatchItem 服务端落地后, `spell_np_to_level` 已补进
+#         `src/RandomEnchant/RandomEnchant.cpp` 并 `RegisterSpellScript`。该函数体**除一行外
+#         全是死注释**(旧核心开发期残留), 只落地活着的那一行, 死注释不搬。
+# - 旧核心**死代码 / 死功能**一律原样保留, 不做"顺手修好":
+#     * RandomEnchant::OnCreate —— 全仓 grep 无调用点;
+#     * RandomEnchantVec —— Load() 里读 `_random_enchant` 的 SELECT 被整段注释, 恒为空,
+#       故 Enchant() 恒返回 false, spell_random_enchant 必然施放失败。
+#   保留这两处是为了"迁移前后玩家可感知行为完全一致"。启用方式写在 RandomEnchant.h 顶部。
+#   ⇒ 序位 19 真正生效的只有: 提取附魔(单/全部)、覆盖附魔、刷新自带附魔、禁用光环重算。
+# - 越界循环已修: EnchantSpellDisable 遍历 SpellItemEnchantmentEntry 改用
+#   MAX_SPELL_ITEM_ENCHANTMENT_EFFECTS(=3); 但同一函数里遍历 ItemRandomSuffixEntry
+#   仍用 MAX_ITEM_ENCHANTMENT_EFFECTS(=5) —— 该结构体的 Enchantment/AllocationPct 长度就是 5。
+#   **两处边界值不同, 不要统一**。
+# - ItemRandomSuffixEntry 字段在新核心改名为 Enchantment[] / AllocationPct[](旧: enchant_id[] / prefix[])。
+# - 旧核心 atoi(sSwitch->GetFlagByIndex(T,i).c_str()) 统一改写为 sSwitch->GetValueByIndex(T,i),
+#   B0 的 Switch::GetValueByIndex 实现就是前者, 完全等价。
+# - PlayerScript::OnUpdateZone -> OnPlayerUpdateZone(新核心钩子名)。
+# - 新核心 WorldSession 无 SendNotification, 一律用 ChatHandler(session).SendNotification(...);
+#   且**必须显式传 std::string_view**, 否则会命中模板重载走 fmt 解析, 中文文案含花括号时会抛异常。
+#
+# 决策记录（2026-09-16 序位 20 ItemMod 落地, B2 收尾, 影响所有后续批次）:
+# - ★★ 全项目级缺陷已修复: **脚本类 override 了钩子, 必须把钩子枚举逐条列进构造函数第二参数
+#   enabledHooks, 否则钩子静默失效**。AzerothCore 的 CALL_ENABLED_HOOKS /
+#   CALL_ENABLED_BOOLEAN_HOOKS / ..._WITH_DEFAULT_FALSE (ScriptMgrMacros.h:72-86) 只遍历
+#   ScriptRegistry<T>::EnabledHooks[hook], 而该表**仅**由
+#   ScriptRegistry<T>::AddScript(script, enabledHooks) (ScriptMgr.h:772-797) 的第二参数填充。
+#   ScriptObject 的构造函数没有钩子列表。不列 = 无编译错误、无运行时报错、行为全无。
+#   参考正确写法: mod-ale/src/ALE_SC.cpp:428 等, src/server/scripts/World/server_mail.cpp:26。
+#   本次已为 B0/B1/B2 的 23 个脚本类补齐并逐项校验(见下条)。
+#   无钩子枚举机制的基类(第二个参数是脚本名, 不参与校验): ItemScript / AllItemScript /
+#   AllCreatureScript / AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+# - 免编译校验脚本(建议每个批次收尾都跑一遍, 脚本在 /tmp, 可按需重建):
+#     * verify_hooks.py  —— 从 src/ 的 CALL_ENABLED_* 调用点反推"每个(基类,方法)应声明哪些钩子",
+#       再与模块里各类的 enabledHooks 求差。必须支持**多行声明拼接**, 否则 override 写在第二行的
+#       方法会被漏读并误报"多余声明"。
+#     * finalcheck.py    —— 先合并 C++ 相邻字符串字面量再抽 SQL, 比对"源码引用的表 / 中文列"与
+#       sql/base 的 CREATE TABLE。不合并字面量会漏检跨行拼接的 SELECT(本次就漏掉 4 张表)。
+#     * undef.py / globdef.py / apicheck.py / inccheck.py —— 依次检查: 头文件声明但未定义、
+#       extern 全局是否恰好一处定义、sXxx-> 调用点是否有对应声明、#include 是否存在。
+# - 脚本类收口惯例: 功能目录里的"核心钩子接入"单独放一个 <功能>Hooks.cpp
+#   (本次为 src/ItemMod/ItemModHooks.cpp), 文件头写一张"旧核心调用点 -> 新核心钩子"对照表,
+#   并逐条列出 [已知差异]。复盘时一眼能看出哪些是等价迁移、哪些是降级。
+# - ItemMod 的旧核心调用点共 21 处(去重), 全部有落点或已注明差异:
+#     已等价迁移: OnItemCreate / OnPlayerCanEquipItem / OnPlayerCanCastItemUseSpell /
+#                 AllItemScript::CanItemUse / OnPlayerCanSellItem /
+#                 OnPlayerBeforeBuyItemFromVendor / OnPlayerAfterStoreOrEquipNewItem /
+#                 OnPlayerLogout / OnPlayerEquip / OnPlayerUnequip /
+#                 OnAfterLootTemplateProcess / WorldScript::OnUpdate / OnLoadCustomDatabaseTable
+#     未迁移(逐条见 ItemModHooks.cpp 顶部 [A]-[H]): ~~NoPatchItem 全部~~(**2026-09-30 已落地,
+#                 仅剩 [A-1] 自动装备入口 + [A-2] 显示层**)、Item::SetEnchantment 的
+#                 幻化守卫、购买确认的两步交互、GetBuyMaxCount 的商人封包覆写。
+# - 用物品逻辑挂 **AllItemScript::CanItemUse**, 不要挂 PlayerScript::OnPlayerCanUseItem:
+#   Player::CanUseItem 还被装备/读信/装弹药路径调用(PlayerStorage.cpp:1947/2153/2556,
+#   ItemHandler.cpp:559), 在其中扣需求/发奖励会误触发。IsValidBoolScript 会遍历**全部**
+#   AllItemScript 并取第一个返回 true 的, 返回 false 不会短路其它脚本。
+# - 无"每日重置"钩子 ⇒ 每日上限重置改由 WorldScript::OnUpdate 监听
+#   sWorld->GetNextDailyQuestsResetTime() 的变化实现。依据: 该值只在 World::ResetDailyQuests()
+#   内改写, 且 World::Update 的重置判断(World.cpp:1157)早于 OnWorldUpdate(World.cpp:1332);
+#   首个 tick 只记基线不触发, 避免开服瞬间清空当天计数。
+# - `npc_vendor` 的 3 个自定义列(reqId/clientSlot/buyMaxCount)是旧核心对核心表的改动, 新架构
+#   不允许 ⇒ 改由模块自管世界库 `_物品_商人购买`(物品ID/需求模板ID/商人ID/客户端位/购买上限),
+#   并在 world SQL 里带一段"存量列搬迁"(有守卫, 只在源列存在且目标表为空时执行)。
+#   旧列**不删**(删核心表列属运维决策, 留着不影响新核心)。
+# - 解绑标记: 旧核心给 `item_instance` 加了一列 `unbind`; 新核心不能动核心表 ⇒ 改模块自管
+#   角色库 `_物品_解绑记录`(物品GUID/是否已解绑), 启动全量读进内存 + 写时同步落库;
+#   并有一次性迁移把旧 `item_instance.unbind = 1` 的行搬过来(守卫: 源列存在 + 目标表为空)。
+# - 每日上限: 旧 `character_day_item`(guid,entry,count) -> 角色库 `_物品_每日上限记录`
+#   (角色GUID/物品ID/今日已获得), 带表名 + 列名迁移块。
+# - 徽章类物品自动入包: 新核心 LootMgr.cpp:612-630 已有**原生**实现(按 item_template.bag_family
+#   的 CURRENCY_TOKENS 位), 与旧核心查 `_itemmod_currency_like` 表是两套开关。本模块已把旧路径
+#   接到 MiscScript::OnAfterLootTemplateProcess(位置与旧补丁一致, 早于 FillNotNormalLootFor),
+#   并**跳过**已被原生标记的物品, 避免同一件物品重复入包。
+# - 旧核心死代码一律不迁移(保持迁移前后玩家可感知行为一致), 本次确认的死代码:
+#     * ItemMod::UnApplyEquipments —— 唯一次调用被注释(旧 ItemMod.cpp:1716);
+#     * character_rune / RuneVec / AddEnchant / LoadEnchant / HasEnchant —— 整段在 /* */ 内
+#       (旧 ItemMod.cpp:2014-2048);
+#     * item_mod_playerscript::OnUpdateZone —— 函数体整体被注释。
+# - 旧核心给 Item 加的自定义字段在新核心的替代口径(完整对照表见 ItemModState.h 顶部):
+#     Item* playerItem / flag_i / rowId / pageId / PDayLimitItemMap / WeaponVec /
+#     isInLookupPermEnchant / lookupPermEnchantTimer -> ItemModPlayerState 的对应成员;
+#     Item::enchantMask -> 不缓存, ComputeEnchantMask() 现算(纯函数);
+#     Item::enchantType -> 移入 ItemModPlayerState(同一时刻只有一件物品在菜单里, 语义不变);
+#     Item::UnBinded     -> `_物品_解绑记录` 表。
+#   **跨 tick 持有物品一律存 ObjectGuid, 用时解析**(旧核心存 Item* 的做法在新核心会悬垂)。
+# - 旧核心覆写 Item::SetBinding 来"让已解绑物品不再绑定"的手法无法复刻(无钩子) ⇒
+#   改为 PlayerScript::OnPlayerEquip 里在装备后清掉灵魂绑定标志并 SetState(ITEM_CHANGED)。
+#   仅覆盖装备路径; 邮寄/交易/使用物品三条 SetBinding(true) 路径拦不到, 如实记为差异。
+# - ItemMod 的 gossip 分页: 旧核心用 flag_i/rowId/pageId 三个字段互相补偿(逻辑脆弱),
+#   统一改为 ItemModPlayerState::page 单个 0 基页码, 由 AddWeaponPermList 按
+#   [page*MAX_ROWS_COUNT, +MAX_ROWS_COUNT) 切片, 页码越界时回退到最后一页。
+#   gossip 能收到的前提是 SendGossipMenuFor 前显式 SetMenuId(MENU_ID):
+#   MiscHandler.cpp:147 要求"guid 为玩家自身时 menuId 必须等于 PlayerTalkClass 记录的 menuId"。
+# - 数据库侧新增: 世界库 mod_zh_items_world.sql (24 张表 / 16 段迁移), 角色库
+#   mod_zh_items_characters_itemmod.sql (2 张表 + 2 段迁移)。各文件导入命令见 mod_zh_items_world.sql 头部。
+# ==================================================================================================
+# ★ 2026-09-20 跨批清账 —— 三笔
+# ==================================================================================================
+# ① B2 不实注释**已更正**(`src/ItemMod/ItemMod.cpp` 的 UI 汇总表小节头):
+#   原文"旧核心该表**只写不读**(全工程无任何读取点), 属保留性死代码" —— **错**。
+#   旧核心 `GCAddon.cpp:1027 SendItemEntryData()` 就在读 `UIItemEntryMap`(`:1029`),
+#   并 `:1050` 下发 `GC_S_ITEMENTRY`(16 个 `^` 分隔字段, 含 `recoveryRewId`)。
+#   完整链路: 客户端上行 `GC_C_ITEMENTRY <entry>`(`GCAddon.cpp:370`) → 服务端 `:372` 调
+#   `SendItemEntryData` → 下行 `GC_S_ITEMENTRY`。
+#   ✅ 2026-09-20: 该链路**已整条迁回本模块**(原 `mod-zh-framework` 待办 ⑥-b) ——
+#      上行 handler 注册在 `ItemModHooks.cpp` 的 `AddSC_zh_items_itemmod()`;
+#      下行拼包在 `ItemMod::SendItemEntryData()`(`ItemMod.cpp`, 逐字复刻 16 个 `^` 分隔字段)。
+#      ⇒ 本表**不再是"只写不读"**。详见下方 ④。
+#   ✅ 影响面**已归零**(2026-09-20 同日第二段): 原为"`recoveryRewId` 这一位恒 0", 现已接线
+#      (走 base 接缝, 见下方 ④)。
+#
+# ② ⚠️ **已删除**该注入口(2026-09-20 同日第二段): `RegisterRecoveryEntries(std::vector<uint32> const&)`
+#   是 B2 预留的 **push** 形态(由经济域把 `RecoveryMap` 的 key 集合推过来)。它**从未有过调用方**,
+#   且已被 base 的**运行时现查**接缝取代 —— 经济域的 `Recovery` 注册
+#   `sCF->RegisterRecoveryRewIdProvider(...)`, 本模块在 `SendItemEntryData()` 里现查
+#   `sCF->GetRecoveryRewId(entry, rewid)`(说明见 `CommonFunc.h` 上方 **(9)**)。
+#   为什么废弃 push:
+#     a) 它要求经济域**先于**本模块装载(隐式顺序假设, 取决于 `modules/CMakeLists.txt` 的模块列表);
+#        运行时现查完全不依赖装载顺序(上行包必然发生在全部模块装载完之后)。
+#     b) 它的签名只带 entry、**带不了** `rewid` 值 ⇒ 无论如何都得改签名。
+#     c) 经济域 `Recovery::Load()` 现已可被 `.reload config` 重跑, 现查能自动跟上;
+#        装载期快照则会留陈旧值。
+#   ⇒ 一并删除: 该声明、成员 `m_recoveryEntries`、`InitUIItemEntryData()` 里的消费循环
+#     (`ItemMod.cpp` 里以注释留痕)、以及 `ItemMod::RegisterRecoveryEntries` 的定义。
+#   完整论证见 `mod-zh-economy/src/Recovery/Recovery.h` 的 [跨批发现] (1)。
+#
+# ③ ⚠️ **刻意不补** `OnAfterConfigLoad(bool reload)`(`ZhItemsItemMod_WorldScript`):
+#   本域相对旧核心少了 `.reload config` 重载(旧核心统一挂在 `DataLoader.cpp:281`), 但**不能**补 ——
+#   `mod-zh-items` 全域**零互斥量**(`src/` 内 `mutex` 命中 0 处), 而 `ItemMod::Load()`(`ItemMod.cpp:224`)
+#   会 `clear()` + 重填 `RateStoneVec` / `ItemUnbindCostInfo` / `RemoveGemInfo` / `ItemSaleVec`(`:169`),
+#   读者却在**地图线程**热路径上(物品创建 / 装备 / 用物品 / 拾取) ⇒ 运行期重载 = **UB(可能崩服)**。
+#   与 base 对 `Switch` 的决策**同源**(`mod-zh-base/features.txt` 序位 1 已知差异 ①)。
+#   另有**独立**理由: 同函数里的 `InitUIItemEntryData()` 属"只允许启动期执行一次"的注册类写入。
+#   判据与全域清单见 `MIGRATION_PROGRESS.md` §11.10(5)。改表后想生效请**重启世界服**。
+#
+# ④ ✅ **`GC_C_ITEMENTRY` / `GC_S_ITEMENTRY` 已补齐**(2026-09-20, 原 `mod-zh-framework` 待办 ⑥-b):
+#   落点: 上行 handler 注册在 `ItemModHooks.cpp` 的 `AddSC_zh_items_itemmod()`;
+#         下行拼包在 `ItemMod::SendItemEntryData()`(`ItemMod.cpp`)。
+#   ⚠️ **落点为什么在本模块**: 数据源 `UIItemEntryMap` 属本域(旧核心把数据放在 ItemMod、函数却
+#      放在 GCAddon) ⇒ 若把函数留在 framework, 就得 `#include "ItemMod.h"` = 新的"领域→领域"
+#      include(违红线)。由**数据持有者**实现, framework 只提供 `RegisterHandler` 接缝。
+#   ⚠️ **线程安全**: `UIItemEntryMap` 只在启动期 `InitUIItemEntryData()` 写一次, 之后只读; handler
+#      在**世界更新线程** ⇒ 无写者、无并发读者 ⇒ 无需加锁(与 ③ 的重载问题**无关**)。
+#   ⚠️ **客户端可控但无越界**: `SplitStr` 越界回落第 0 词 / 段数不足返回空串 ⇒ `atoi("") = 0`
+#      ⇒ 查不到条目 ⇒ **不发包**; 任意入参最多查一次 `unordered_map`。
+#   ✅ **`recoveryRewId` 已接线**(2026-09-20 同日第二段) —— 原来的两条遗留都已处置:
+#      (i) **接缝**: 走 base 的中立接缝(说明见 `CommonFunc.h` 上方 **(9)**)—— 经济域的 `Recovery`
+#          注册 `sCF->RegisterRecoveryRewIdProvider(...)`, 本模块在 `SendItemEntryData()` 里
+#          **运行时现查** `sCF->GetRecoveryRewId(entry, rewid)`。⚠️ 形态是**现查**而非 ② 那个
+#          push 注入口(它已删除), 三条理由见上方 ②。
+#      (ii) ★ **旧核心缺陷已修**: 旧核心填的是 `iter->first`(物品 entry 自身, 自引用), 现按
+#          `RecoveryTemplate::rewid`(=`_物品_回收` 第 6 列"奖励模板 ID")填。四条证据见
+#          `mod-zh-economy/src/Recovery/Recovery.h` 的 [跨批发现] (2)。代码标
+#          `★ 已修复的旧核心缺陷 (x)`。
+#      ⚠️ **行插入语义已保留**: 旧核心那两段循环的 `else` 分支会给"只在 `RecoveryMap` 里、不在
+#         `UIItemEntryMap` 任何其它数据源里"的 entry **插入**一条"其余字段全 0"的行再下发;
+#         本实现在 `SendItemEntryData()` 的**未命中路径**合成同款模板(用 `GetRecoveryRewId` 的
+#         返回值判"有没有", **不**用 `rewid == 0` —— 那是合法配置值)⇒ 下发的包**逐位相同**,
+#         且因为不落表, 重载经济域配置后无需重建本表。
+#      ⚠️ **本表里 `recoveryRewId` 恒为 0** —— 它是 16 个字段里唯一跨域的一个, 由下发路径补上;
+#         `UIItemEntryTemplate` 的该成员处已注明。
+#   ⚠️ **线程**: 现查的提供器写方(`Recovery::Load()`, 含 `.reload config` 重跑)与调用方(本模块的
+#      GCAddon 上行分发)同在**世界更新线程** ⇒ 与上面"无需加锁"的结论一致。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 2026-09-26 GM 命令批次 —— `._add items` 补回
+# ==================================================================================================
+# 旧行为: 旧核心 `CustomCommand.cpp:1033-1052 HandleAddItemsCommand`, 表项在
+#   `addCommandTable:144`(`{ "items", SEC_GAMEMASTER, false, &HandleAddItemsCommand, "" }`)。
+#   按分类把整组物品发给**选中玩家**:
+#       sItemMod->AddCategoryItem(handler->GetSession()->GetPlayer(), target, categoryId);
+#   ⇒ 第 1 参是**操作者**(用于取配置/日志), 第 2 参是**目标**(收货人), 两者不同。
+#
+# 缺陷: 无(旧实现逐行可用)。属**分批遗留** —— B1 迁移 framework 的命令集时, 这条命令被列进
+#   "依赖未迁移模块(ItemMod)"的 inactive 清单; B2 序位 20 ItemMod 落地后该前提已失效, 但清单
+#   一直没回来清账。判据换为"**值/数据的持有者在哪一层**"后: 数据在 `ItemMod`(本域) ⇒
+#   命令必须由**本域自己注册**(与 `.cdk` / `._blackmarket` 同款做法)。
+#
+# 修复: 新增 `src/Command/ItemsCommandScript.cpp`(独立编译单元, 与 ItemMod 同域, 故可直接
+#   `#include "ItemMod.h"` —— **不**违反"禁止领域→领域 include"), 注册 `{ "_add", { "items", … } }`。
+#   ⚠️ 它注册的是**同名分类节点** `{ "_add", … }` —— 这不是覆盖: 核心
+#      `ChatCommand.cpp:47-67 LoadCommandsIntoMap()` 用 `std::map::operator[]` 建节点(已存在就复用),
+#      子表是**并进去**的; framework 的 `token/xp/aura/gob/tps/cps/pos/inerpos` 原样保留。
+#      唯一硬约束是"同一个**叶子**键只能有一处注册"(`LoadFromBuilder` 对叶子有
+#      `ASSERT(!_invoker, …)`)—— `items` 键在全仓只有本文件注册。机制详见
+#      `mod-zh-chars/src/Command/CharsCommandScript.cpp` 文件头第二节。
+#   实现按"先校验 target 再校验 sender"的**旧核心顺序**取参(旧核心先 `getSelectedPlayer()`)。
+#   参数用类型化 `int32 categoryId` ⇒ 非法串由框架层报错(旧核心 `atoi` 会静默得到 0)。
+#   `ItemMod::AddCategoryItem(Player* player, Player* target, uint32 categoryId)` 为 **public**
+#   (声明见 `ItemMod.h:601`)⇒ 命令侧可直接调用, 无需任何新接缝。
+#
+# 影响面: 只新增一个命令键(`._add items`); 无 SQL、无外部依赖、无表结构改动。
+#   `AddCategoryItem` 的内部行为(发哪些物品 / 是否落库)**完全未改**。
+#
+# 回退: 删 `src/Command/ItemsCommandScript.cpp` + `ScriptLoader.cpp` 里的声明与调用
+#   (`AddSC_zh_items_command`)即可; 回退后 `._add items` 会打 `### USAGE: ._add ...` 提示, 不再静默。
+#
+# ⚠️ 命名陷阱(本批顺带记录): 新核心把旧的**分类** `._reward rewId/ip` 改名为 `._rew`, 而把
+#   `._reward` 复用成**另一个单条命令** ⇒ 旧运维脚本若还写 `._reward rewId` 会被解析成
+#   `._reward` + 参数 `"rewId"`。与 `._add items` 无关, 仅供运维迁移时留意。
+# ==================================================================================================
+
+SqlBootstrap|-|-|-|active
+GS|-|B2|15|active
+ItemSet|-|B2|16|active
+Transmogrification|ItemSet|B2|17|active
+ExtraEquipment|ItemMod,GS|B2|18|active
+RandomEnchant|ItemMod|B2|19|active
+ItemMod|GS|B2|20|active
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次: base 恢复 `DataLoader` 热重载 —— 本域 1 处**调用点适配**
+# --------------------------------------------------------------------------------------------------
+# 背景: base 的 `BuyTransItemMap` 已从 `extern` 裸全局改为 `DataLoader.cpp` 内的
+#   "原子换指针 + 旧表永不释放"双缓冲, 并新增静态访问器 `DataLoader::GetBuyTransItemMap()`
+#   (见 mod-zh-base/features.txt 的批次说明)。
+# 改动: `TransmogrificationItem.cpp` 的 `GetTransReqId()` 开头加**一行局部引用遮蔽**:
+#       `auto const& BuyTransItemMap = DataLoader::GetBuyTransItemMap();`
+#       ⇒ 函数体其余代码**零改动**。
+# 影响面: 返回**当前表**的 const 引用(零拷贝); 旧表永不释放 ⇒ 引用跨越 reload 依然有效。
+#       语义与改动前完全一致, 只是数据可随 `.reload config` 更新。
+# ⚠️ 注意: 本批次**不涉及** items 自管的 21 张表 —— 它们维持 `HOT_RELOAD_PLAN.md` §1 T10 的
+#   "刻意不补"(读者在 `ON_ITEM_CREATE`/`CAN_EQUIP_ITEM`/`ON_AFTER_LOOT_TEMPLATE_PROCESS` 等
+#   **地图线程热路径**)。此处改的是 base 的只读表, 与本域决策不冲突。
+# 回退: 删掉该行并恢复 `extern` 声明即可。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次(续 2): items 5 个装载体的**逐项处置**（先勘察后动手）
+# --------------------------------------------------------------------------------------------------
+# 【逐项勘察结论 —— ★ 两项是"零收益", 不是"难做"】
+#   序位 15 `GS`        ❌ **零收益 ⇒ 不补**: `GS::Load()`(`GS.cpp:23`) 里读 `_装备_评分` 的
+#                          **整段 SELECT 被注释掉**(表线上不存在, 只留骨架) ⇒ `GSVec` 恒为空
+#                          ⇒ 补 reload 是**空操作**。判据同 base"数据源本身被冻结 ⇒ 补了是空操作"。
+#                          ⚠️ 注意: 本序位的 `HiddenItemInfo` 虽然 `extern` 声明在 `GS.h`,
+#                          但**实际由序位 20 ItemMod 装载**(`ItemMod.cpp:397/405`) ⇒ 它的热重载
+#                          归 ItemMod 批次, 不归本序位。
+#   序位 16 `ItemSet`   ❌ **零收益 ⇒ 不补**: `ItemSet::Load()`(`ItemSet.cpp:20`) **首行即 `return;`**
+#                          (旧核心把"功能套装"整体停用, 迁移忠实保留) ⇒ 两张表恒空。
+#                          启用方式写在函数头注释里(删 `return` + 导入两张表)。
+#   序位 19 `RandomEnchant` ✅ **已补**(见下)
+#   序位 18 `ExtraEquipment` ✅ **已补**(见下)
+#   序位 20 `ItemMod`   ⏸ **待拍板**(规模: 23 张表 + 2 张 GUID 表, 跨 6 个文件, ~140 处引用,
+#                          5 个脚本类含地图线程钩子 ⇒ 不是"一次一个"能吞下的量, 见文末)
+#
+# 【序位 19 RandomEnchant —— ✅ 已补(双缓冲)】
+#   数据源: `_物品_附魔提取与覆盖` **真实装载** ⇒ 有收益。
+#   读者: `ExtractEnchantMap` 的 3 处都在 `SpellScript::CheckCast`(提取/全部提取/覆盖附魔),
+#         `RandomEnchantVec` 的在 `Enchant()` ← `spell_random_enchant::CheckCast`
+#         ⇒ **全部在地图线程的施法路径** ⇒ 必须双缓冲(否则 `.reload config` 的 `clear()`
+#         与施法路径并发 = UB, 且 `ExtractEnchantMap` 一空会让 3 个法术从"可用"变成
+#         恒返回 `SPELL_FAILED_BAD_TARGETS` = **可感知**的空表窗口)。
+#   改动: `RandomEnchant.cpp` 两张表移入匿名命名空间 → "原子换指针 + 旧表永不释放"双缓冲
+#         (`RandomEnchantTableRef()` / `ExtractEnchantTableRef()`); `Load()` 改"先填满 → store(release)";
+#         4 处读者各加 1 行局部名遮蔽; include 补 `<atomic>/<memory>/<mutex>/<log>`;
+#         `RandomEnchant.h` 删两条 `extern`; 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD` + 新增 `OnAfterConfigLoad`。
+#   ★ 两张表**都**转(尽管 `RandomEnchantVec` 当前恒空): 它们由同一 `Load()` 装载、被同一批施法路径读,
+#     保持成对可避免"一张原子、一张裸全局"的混乱; 且日后按 `.h` 写的"启用方式"打开被注释的查询时,
+#     重载**自动**安全。读者全部在本文件内 ⇒ 局部名遮蔽即可, 无需类静态访问器。
+#
+# 【序位 18 ExtraEquipment —— ✅ 已补(**无需双缓冲**)】
+#   数据源: `_物品_双甲` + `_物品_双甲列表` **真实装载** ⇒ 有收益。
+#   ★★ 但本序位**不做双缓冲** —— 因为**全部读者都在世界线程**, 与 `.reload config`(同线程)天然串行:
+#     · `Apply()`(`:193/:474/:624`) ← `LoadPlayerData`/`UnloadPlayerData` ← `PLAYERHOOK_ON_LOGIN/_LOGOUT`
+#       ⇒ `CharacterHandler.cpp:1121` / `WorldSession.cpp:822`(**世界线程**)
+#     · `GiveItemBack()`(`:789`) ← `Action()` ← `OnGossipSelect` ⇒ `MiscHandler.cpp:200`(**世界线程**)
+#     · `IsForSlot()`(`:324/:326`) ← `AddNextMenuList()` ← `OnGossipSelect`/`OnGossipHello`
+#       ⇒ `NPCHandler.cpp:188`(**世界线程**)
+#     本模块**没有**任何地图线程钩子; `sExtraEquipment->` 全部 8 个调用点都在 `ExtraEquipmentNpc.cpp`。
+#   ⇒ **新增判据(可复用)**: 补 reload 的安全性除了"双缓冲 / 纳入既有锁", 还有第三种、最省的形态 ——
+#     **"读者与 `.reload config` 同线程 ⇒ 就地重填即可"**。前提必须逐调用点核实, 且要在注释里写明
+#     **将来新增地图线程读者时必须改双缓冲**(否则后人会静默引入 UB)。
+#   改动: `ExtraEquipmentNpc.cpp` 钩子列表 + `OnAfterConfigLoad`; `Load()` 函数头写清判据与前提;
+#         `ExtraEquipment.h` 成员注释加指针。**容器与读者一行未改**。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0 / [2] include 212 条缺 0 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 **0 处**
+#    / [5] 声明↔定义缺 0); `RandomEnchantVec`/`ExtractEnchantMap` 的非注释引用只剩**局部遮蔽行**;
+#   括号配平 ✅; 红线 `find src data/sql` 空 ✅; SQL 不变量 26 == 26 ✅
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+#
+# 【★ 序位 20 ItemMod —— 待拍板, 勘察数据如下】
+#   表: 23 个 `extern` 裸全局(`ItemMod.h`) + `ItemModGUID.h` 的 2 个 = **25 张**。
+#   其中**恒空/未装载**的: `ItemAddVec`(旧核心注释掉)、`ItemModVec`(**全仓无 `clear()` ⇒ 从未装载**)、
+#   `ItemPointsMap`(仅定义+声明, 无读者)。
+#   读者分布: `ItemMod.cpp` / `ItemModMenu.cpp` / `ItemModMisc.cpp` / `ItemModHooks.cpp` /
+#   `ItemModGUID.cpp` + **跨目录** `RandomEnchant.cpp`(读 `CreateEnchantVec`) 与 `GS.cpp`(读/写 `HiddenItemInfo`)。
+#   ★ 跨文件读者多 ⇒ 除局部名遮蔽外, 还需给持有者类加**类静态公开访问器**(同 framework 的 `Req::GetTable()`)。
+#   地图线程钩子: `MISCHOOK_ON_ITEM_CREATE` / `MISCHOOK_ON_AFTER_LOOT_TEMPLATE_PROCESS`(序位 214)、
+#   `AllItemScript`、`SpellScript spell_item_mod`、以及 `PLAYERHOOK_CAN_EQUIP_ITEM` / `CAN_CAST_ITEM_USE_SPELL`
+#   等 ⇒ **不能**像 ExtraEquipment 那样靠"同线程"绕过。
+#   另有 `InitUIItemEntryData()`(`:1308`)属"只允许启动期执行一次"的注册项 ⇒ reload 分支必须**排除**它
+#   (同 `RegisterProviders()` 纪律)。
+#   ⇒ 这是全项目**最大的一次单点改动**, 需要用户决定范围(全量 / 只转有地图线程读者的表 / 维持不补)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次(续 5) —— 序位 20 `ItemMod` 热重载: 线程判定完成 + **批 1 已落地**
+#
+# 用户拍板: 选"**按线程最小化**"(= 只把"确有地图线程读者"的表转双缓冲; 读者全在世界线程的表
+# 只补钩子; 恒空的表跳过)。以下为那一轮线程判定的完整结论。
+#
+# 【★★★ 重大发现: `PROCESS_INPLACE` 的 opcode **两线程都可能**(修正了技能铁律 11 的半截判据)】
+#   注册格式 = `DEFINE_HANDLER(NAME, STATUS, PROCESSING, &Handler)`(`Opcodes.cpp`)。
+#   全体 CMSG 分布: `PROCESS_INPLACE` **323** / `PROCESS_THREADUNSAFE` **224** / `PROCESS_THREADSAFE` **70**。
+#   `MapSessionFilter::Process`(`WorldSession.cpp:65-83`, **地图线程**用)与
+#   `WorldSessionFilter::Process`(`:87-106`, **世界线程**用)**对 `PROCESS_INPLACE` 都 `return true`**;
+#   实例化点 = `Map.cpp:446-447`(`Map::Update`) / `WorldSessionMgr.cpp:132/167`(`UpdateSessions`);
+#   `_recvQueue` 是 `LockedQueue` ⇒ **同一个包"谁先取到谁处理"** ⇒ **线程不确定**。
+#   ⇒ 凡 `PROCESS_INPLACE` 的 opcode, 其钩子**一律按"两线程都可能"处理**。
+#   ⚠️ 此前技能写的是"`PROCESS_INPLACE` ⇒ 地图线程"(只写了一半, 漏了 `WorldSessionFilter`)⇒ 会**低估**风险。
+#   本仓常见 INPLACE: `CMSG_USE_ITEM` / `CMSG_BUY_ITEM(_IN_SLOT)` / `CMSG_SELL_ITEM` /
+#   `CMSG_AUTOEQUIP_ITEM` / `CMSG_SWAP_ITEM` / `CMSG_SWAP_INV_ITEM` / `CMSG_AUTOBANK_ITEM` /
+#   `CMSG_AUTOSTORE_BAG_ITEM` / `CMSG_GOSSIP_HELLO` / `CMSG_LIST_INVENTORY`。
+#   ★ **只有 `CMSG_GOSSIP_SELECT_OPTION` 是 `PROCESS_THREADUNSAFE`(只世界线程)** —— 全项目唯一能靠"同线程"省掉的地方。
+#   ★ 另: `Spell::prepare()`(`Spell.cpp:3438-3686`)在 `:3633` / `:3677` 有**同步 `cast(true)`**
+#     (触发法术 / 瞬发) ⇒ 瞬发法术的 `HandleAfterCast` 跑在 `prepare()` 调用者线程; 而
+#     `Unit::CastSpell`(`Unit.cpp:1374-1385`)**两线程都可达** ⇒ `spell_item_mod` 亦按"两线程"。
+#
+# 【判定结果: 25 张表 → 14 张要双缓冲 / 11 张可跳过】
+#   要双缓冲(14): `CreateEnchantVec` / `EnchantGroupVec` / `CurrencyLikeItemVec` / `ItemEquipMap` /
+#     `HiddenItemInfo` / `ItemUseVec` / `ItemBuyVec` / `ItemVendorBuyVec` / `ItemSaleVec` /
+#     `UpgradeVec` / `ItemExchangeInfo` / `RemoveGemInfo` / `ItemUnbindCostInfo` / `IdentifyVec`。
+#   ★ 关键: `AddCastMenu`(`ItemModMenu.cpp:183`, ← `spell_item_mod::HandleAfterCast`)**直接调用** 5 个
+#     菜单函数(`AddRemoveGemMenu` / `AddItemRemovBindMenu` / `AddItemEnchantMenu` /
+#     `AddItemExchangeMenu` / `AddIdentifyMenu`)⇒ 这 5 个函数读的表全部进"地图线程可达"。
+#   可跳过(11):
+#     · 死代码读者 4: `ItemDesMap`(`GetDes` 无调用者) / `GemCountLimitInfo`(`GetMaxGemDes`) /
+#       `GetmCountLimitMap`(`IsGemLimited`) / `DayLimitItemMap`(`GetDayLimitDes`)
+#     · 恒空/无读者 4: `ItemModVec` / `ItemAddVec` / `ItemPointsMap` / `GCAddonEnchantGroupVec`
+#     · ~~reload 不改 1~~ → ★★ **批 5 已改判**: `UIItemEntryMap` 由 `InitUIItemEntryData()` 写、
+#       由 `SendItemEntryData()`(宿主 opcode `CMSG_MESSAGECHAT` = `PROCESS_THREADUNSAFE`)**同线程**读
+#       ⇒ **不转双缓冲**, 但 reload 分支**要**重跑 `InitUIItemEntryData()`(形态①, 就地重建即安全)
+#     · 运行期缓存 1: `FilterVec`(`Load()` 不写)
+#     · 只 gossip 读 1: `RateStoneVec`(`GetRateAndDes` ← gossip 事务 = `CMSG_GOSSIP_SELECT_OPTION`)
+#   ★ **教训(可复用)**: 真正靠"线程最小化"省下来的**只有 1 张**; 其余 10 张是**本来就该跳过**
+#     (死代码 / 恒空 / reload 不改)⇒ "最小化"的收益主要来自"**先判有没有数据 / 有没有读者**",
+#     而不是"分线程"。**先做那两步, 往往能省掉一大半工作量。**
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# 【批 1 已落地 —— 6 张表】`ItemEquipMap` / `ItemSaleVec` / `ItemUseVec` / `ItemBuyVec` /
+#                          `ItemVendorBuyVec` / `CurrencyLikeItemVec`
+#   选批依据: 这 6 张表的**全部读者都在 `ItemMod.cpp` 内** ⇒ 单文件自洽, **不需要跨文件访问器**,
+#   也不会牵连 `ItemModMenu.cpp` / `ItemModMisc.cpp` / `RandomEnchant.cpp` / `GS.cpp`。
+#   改动(`ItemMod.cpp` + `ItemMod.h` 两个文件):
+#     · `ItemMod.h`: 删 6 条 `extern`, 各替换为"已改为 RCU-lite 双缓冲"的说明注释(保留 struct 定义)。
+#     · `ItemMod.cpp`: include 加 `<atomic>/<memory>/<mutex>`; 删 6 条全局定义;
+#       新增"配置表 —— RCU-lite 双缓冲"匿名命名空间块(6 组 atomic + graveyard + empty + `*TableRef()`)。
+#     · `LoadBuyEquipSaleUse()`: 5 张表改"先填满**私有表** → 全部填完后统一 `store(release)` + 交墓地"。
+#     · `Load()`: 开头加 `std::lock_guard<std::mutex> guard(g_itemModLoadMutex);`
+#       (★ `LoadBuyEquipSaleUse()` 在**本锁内**调用、它自己不取锁 —— `std::mutex` 不可重入);
+#       `CurrencyLikeItemVec` 同样改私有表 + 在函数末尾发布。
+#     · 读者: **9 个函数**各加局部名遮蔽(共 13 条遮蔽行) ——
+#       `GetUseDes` / `GetBuyDes` / `GetBuyReqId`(2 张) / `GetBuyMaxCount` / `GetEquipInfo` /
+#       `GetSaleInfo` / `GetUseInfo` / `IsCurrencyLike` / `InitUIItemEntryData`(4 张)。
+#   ★ `IsCurrencyLike` 的遮蔽行带特别注释: `find(begin, end)` 的 begin/end **必须来自同一张表**
+#     ⇒ 每个函数只取**一次**引用(这条对线性扫描尤其关键)。
+#   ★ `InitUIItemEntryData()` 虽被排除在 reload 分支外(不在本批), 但它读 4 张双缓冲表
+#     ⇒ **读者代码仍必须走访问器**, 否则编译不过。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0 / [2] include 212 条缺 0 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 0 处 /
+#    [5] **缺定义 0 / 缺声明 0** ⇒ 删掉的 6 条 `extern` 与 `.cpp` 完全对齐 / [6] SQL 29 表 0 问题 /
+#    [7] 类型 72 个 0 未找到定义)。
+#   另: 6 张表的**非注释引用 = 0 处未遮蔽**(Python 逐使用点回溯"所在函数内是否有遮蔽行" = 0 失败);
+#   括号配平 ✅; 红线 `find src data/sql -mmin -90` 空 ✅; SQL 不变量 `sql/base` = **26** ✅。
+# ⚠️ 本批**未加 reload 钩子**(必须等 14 张表全部改完再加)⇒ 本批是**安全的中间态**(不改变任何行为)。
+#   下一步 = 批 2(`CreateEnchantVec`/`EnchantGroupVec`, 需跨文件访问器) → 批 3(菜单 5 张) →
+#   批 4(`HiddenItemInfo`, 跨 GS 模块) → 批 5(加钩子 + 校验 + 打包)。
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# 【批 2 已落地 —— 2 张表】`CreateEnchantVec` / `EnchantGroupVec`(自带附魔 + 附魔组)
+#   选批依据: 这两张表的读者**跨文件** ⇒ 本批要**先建立"公开访问器"这条通道**, 后续批 3/批 4 直接复用。
+#   ★★★ **本批最重要的发现(纠正批 1 的分批清单): 读者有 **三个**文件, 不是两个。**
+#     批 1 末尾我记的是"`ItemModMisc.cpp`(4 处) + `RandomEnchant.cpp`(2 处)", **漏了第三个**:
+#       · `ItemModHooks.cpp:736` —— `ZhItemsItemMod_WorldScript::OnLoadCustomDatabaseTable()` 里的
+#         **装载日志**(`LOG_INFO(... EnchantGroupVec.size(), UpgradeVec.size(), CreateEnchantVec.size())`)。
+#     它读的是**裸全局名** ⇒ 一旦这两张表收进匿名命名空间就**编译不过**。
+#     ⇒ ★ **教训(与"跨模块≠跨文件"同源, 但方向相反)**: 分批前必须**按"表名"全仓 grep 一遍**,
+#       不能只按"我印象里的读者文件"列清单 —— **同一个模块的另一个 .cpp 也算跨文件**。
+#       本次靠"改完后按表名全量 grep 复核"才发现(`grep -rnE "CreateEnchantVec|EnchantGroupVec" modules/`)。
+#       该读者与世界线程装载**同线程**、且紧跟 `Load()` ⇒ **无竞争**, 只是编译口径问题(改走访问器即可)。
+#
+#   改动(5 个文件):
+#     · `ItemMod.h`: 删 2 条 `extern`, 各替换为说明注释; `GCAddonEnchantGroupVec` 的 `extern` **保留**
+#       并注明"⚠️ 维持不转: 全仓**零读者**(只写不读) ⇒ 不涉数据竞争"。
+#       在 `class ItemMod` 的 `RegisterRateProvider` 之后新增"跨文件读者访问口"节:
+#         `static std::vector<CreateEnchantTemplate> const& GetCreateEnchantTable();`
+#         `static std::vector<EnchantGroupTemplate>  const& GetEnchantGroupTable();`
+#       ★ 声明写在**头里**、定义在 `.cpp` 里转发 ⇒ 只需重编**引用了本头的 .cpp**
+#         (`ItemModMisc.cpp` / `RandomEnchant.cpp` / `ItemModHooks.cpp`), 不必重编 ItemMod 全部 6 个 `.cpp`。
+#     · `ItemMod.cpp`:
+#       - 删 2 条全局定义(替换为注释; `GCAddonEnchantGroupVec` 定义保留)。
+#       - 双缓冲块扩到 **8 张**: 新增 `CreateEnchantTable` / `EnchantGroupTable` 两个别名 +
+#         `g_createEnchantTable` / `g_enchantGroupTable` + 2 个 graveyard + 2 个 empty + 2 个 `*TableRef()`。
+#       - `Load()` 的装载段改"先填 `createEnchant` / `enchantGroup` 两个私有表 → 填完立即统一发布
+#         (`store(release)` + 交墓地)"; `GCAddonEnchantGroupVec` **维持就地 clear + 重填**(零读者)。
+#       - 新增两个访问器定义: `ItemMod::GetCreateEnchantTable()` → `return CreateEnchantTableRef();`
+#         (带 acquire load + 空表兜底)。
+#     · `ItemModMisc.cpp`: 3 个函数加 4 条遮蔽行 —— `GenerateEnchantId`(**2 条**: 两张表都读) /
+#       `GetIdentifyGroupId` / `GetIdentifyEnchantId`。
+#     · `RandomEnchant.cpp`: `spell_refresh_create_enchant::CheckCast()` 内**两处**读 `CreateEnchantVec`
+#       ⇒ **只取一次引用**(在 `bool exist = false;` 之前一行)。
+#     · `ItemModHooks.cpp`: 装载日志改走 `ItemMod::GetEnchantGroupTable().size()` /
+#       `ItemMod::GetCreateEnchantTable().size()`(`UpgradeVec` 仍是全局, 不动)。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0 / [2] include 212 条缺 0 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 0 处 /
+#    [5] **缺定义 0 / 缺声明 0**(两处访问器声明↔定义对齐) / [6] SQL 29 表 0 问题 / [7] 类型 74 个 0 未找到定义)。
+#   另: 两张表的**非注释引用 = 0 处未遮蔽**(逐使用点回溯 = 0 失败); 去注释后括号/方括号**全配平** ✅;
+#   红线 `find src data/sql -mmin -120` **空** ✅; SQL 不变量 `sql/base` = **26** ✅。
+# ⚠️ 本批**仍未加 reload 钩子**(必须等 14 张表全部改完再加)⇒ 仍是**安全中间态**(不改变任何行为)。
+#   下一步 = 批 3(菜单 5 张: `UpgradeVec` / `ItemExchangeInfo` / `RemoveGemInfo` / `ItemUnbindCostInfo` /
+#   `IdentifyVec`, 读者跨 `ItemModMenu.cpp` / `ItemModMisc.cpp`) → 批 4(`HiddenItemInfo`, 跨 GS 组件)
+#   → 批 5(加钩子 + 校验 + 打包)。
+#   ★ 批 3 起**直接复用本批建立的"公开访问器"通道**, 不再需要新机制。
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# 【批 3 已落地 —— 菜单 5 张里**转双缓冲的 4 张** + **1 张改判为跳过**】
+#   `UpgradeVec` / `ItemExchangeInfo` / `ItemUnbindCostInfo` / `IdentifyVec`  → 转双缓冲
+#   `RemoveGemInfo`                                                          → ★ **维持 extern(跳过)**
+#
+# ★★★ **本批最重要的产出: 修正了"要双缓冲 14 张"这个判定里的一个过度包含。**
+#   原判定的理由写作"`AddCastMenu`(`ItemModMenu.cpp:183`, ← `spell_item_mod::HandleAfterCast`)
+#   **直接调用** 5 个菜单函数 ⇒ 这 5 个函数读的表全部进地图线程可达", 于是把 `RemoveGemInfo`
+#   按"连带"算进了 14 张。**逐个读者核实后这是错的**:
+#     · `AddCastMenu` 调的是 `AddRemoveGemMenu`(移除宝石**入口**), 而它只查 `GetGemName(item, slot)`,
+#       **不读** `RemoveGemInfo`;
+#     · `RemoveGemInfo` 的真实读者只有两个 —— `AddGemList`(`ItemModMenu.cpp:603`)与
+#       `RemoveGem`(`:688`), 而二者**只能**由 `OnPlayerGossipSelect`(`ItemModHooks.cpp:481` / `:484`)
+#       到达 ⇒ `CMSG_GOSSIP_SELECT_OPTION` 是 **`PROCESS_THREADUNSAFE`(只世界线程)**;
+#     · `.reload config` 驱动 `Load()` 的线程**也是世界线程** ⇒ 就地 clear + 重填**安全**。
+#   ⇒ 与 `RateStoneVec`(只 gossip 读)完全同型。**判定修正: 14 → 13 张要双缓冲, 11 → 12 张可跳过。**
+#   ★ **可复用教训: "上游函数被调用" ≠ "该表被读"。** 判"某表有没有地图线程读者"必须**逐个读者函数
+#     打开看它**自身**读不读这张表**, 不能从"它所在的那条调用链进入了地图线程"反推 —— 那条链上的
+#     兄弟函数读的是**别的**表。批量判定时尤其容易按"函数簇"整片划进来。
+#
+#   改动(4 个文件; ★ 本批**不需要新机制**, 直接复用批 2 的访问器通道):
+#     · `ItemMod.h`: 删 4 条 `extern`(`ItemUnbindCostInfo` / `ItemExchangeInfo` / `UpgradeVec` /
+#       `IdentifyVec`), 各替换为说明注释; **`RemoveGemInfo` 的 `extern` 保留**并注明"维持不转"的
+#       完整前提(读者全在 gossip 路径 + 一旦新增地图线程读者必须改双缓冲)。
+#       在 `class ItemMod` 追加 **4 个访问器声明**(紧跟批 2 的 2 个)。
+#     · `ItemMod.cpp`: 删 4 条全局定义(`RemoveGemInfo` 定义保留); 双缓冲块 **8 张 → 12 张**
+#       (4 组 别名/atomic/graveyard/empty/`*TableRef()`); `Load()` 里 4 张表改"先填私有表 → 统一发布",
+#       `RemoveGemInfo` 维持就地重填; 追加 4 个访问器定义。
+#       `Load()` 内读者加遮蔽: `ComputeEnchantMask` / `hasEnchantByMask` / `IsUpgradeSetted`(3 处读同表 ⇒
+#       只取一次) / `GetItemEnchantDescription` / `GetExDes` / `GetUnbindDes` /
+#       `InitUIItemEntryData`(追加 2 条 ⇒ 该函数共 6 条)。
+#     · `ItemModMenu.cpp`: 7 个函数各加 1 条遮蔽 —— `AddItemRemovBindMenu` / `AddItemExchangeMenu` /
+#       `SetFilterVec` / `EnchantItem` / `RemoveBind` / `ExchangeItem` / `RemoveItemEnchant`。
+#       ⚠️ `AddGemList` / `RemoveGem` **不加**(它们读的 `RemoveGemInfo` 仍是 extern)。
+#     · `ItemModMisc.cpp`: `GetIdentifyGroupId` + `GetIdentifyInfo` 各加 1 条(`IdentifyVec`)。
+#     · `ItemModHooks.cpp`: 装载日志里的 `UpgradeVec.size()` 改走 `ItemMod::GetUpgradeTable().size()`。
+#
+# ★★ **本批又踩到一次"函数归属"陷阱(与批 2 的"漏读者"同源, 但方向不同)**: 我用脚本按"读点向上找
+#    最近的函数签名行"给读者归属, 第一次把 `IdentifyVec` 在 `ItemModMisc.cpp` 的第二个读者
+#    误判成 `GetIdentifyEnchantId` —— 真实归属是 **`GetIdentifyInfo`**(它俩是相邻函数)。
+#    根因: 归属脚本的签名正则只认"单行签名", 而 `GetIdentifyInfo` 的签名**跨两行**
+#    (`void ItemMod::GetIdentifyInfo(uint32 entry, EnchantmentSlot slot, uint32& reqId,` + 续行)
+#    ⇒ 续行没被认成签名 ⇒ 归属**滞留在上一个函数名**。修法 = 用"`{` 行向上回溯配平括号"重新归属。
+#    ⇒ 若按第一次的错误归属加遮蔽, 会**给一个不读该表的函数加一条未使用引用**(编译告警/`-Werror` 直接挂),
+#      而**真正需要遮蔽的 `GetIdentifyInfo` 反而漏掉**(编译不过)。**两个方向同时错。**
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0(曾因日志行 133 字符报 1 处, 折行后修好) / [2] include 212 条缺 0 / [3] 差集 0 /
+#    [4] 钩子登记缺 0 处 / [5] **缺定义 0 / 缺声明 0** ⇒ 6 个访问器声明↔定义一一对齐 /
+#    [6] SQL 29 表 0 问题 / [7] 类型 78 个 0 未找到定义)。
+#   另: 5 张表的**非注释引用 = 0 处未遮蔽**(`RemoveGemInfo` 按"维持 extern"豁免);
+#   去注释后括号/方括号**全配平** ✅; 双缓冲结构计数 atomic 12 / 墓地 12 / `*TableRef()` 12 /
+#   访问器定义 6 ✅; 红线 `find src data/sql -mmin -180` **空** ✅; SQL 不变量 `sql/base` = **26** ✅。
+# ⚠️ 本批**仍未加 reload 钩子**(必须等全部表改完再加)⇒ 仍是**安全中间态**(不改变任何行为)。
+#   下一步 = 批 4(`HiddenItemInfo`, 定义在 `GS.cpp:16`、由 `ItemMod::Load()` 装载 ⇒ 跨 `GS` 组件)
+#   → 批 5(加钩子 + 校验 + 打包)。★ 届时"要双缓冲"的权威口径 = **13 张**(不是 14)。
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# 【批 4 已落地 —— 1 张表】`HiddenItemInfo`（跨组件 `GS`；**归属改判**：声明在 GS、**归 ItemMod**）
+#   ★ **本批是全项目唯一一次"把表的归属从声明方搬到装载方"的改动**, 依据是既定判据
+#     "**归属按写点不按声明点**"(`ItemMod.h` 顶部旧注释也写着 GS 定义 ⇒ 那条注释已作废, 见下)。
+#
+#   为什么必须搬: 双缓冲的 `std::atomic<T*>` 与"墓地"**必须与写者同 TU** —— 写者是
+#     `ItemMod::Load()`(它在 `ItemMod.cpp` 里 SELECT `_物品_背包中获得属性`), 所以 atomic/墓地只能落在
+#     `ItemMod.cpp`。若反过来把 atomic 放 `GS.cpp`, 就得为装载方额外开一个 `GS::PublishHiddenItems(...)`
+#     接口(多一条跨组件缝, 且把"每个函数只取一次引用"的纪律拆到两个文件) —— 不划算。
+#
+#   线程判据(逐个调用点核实): `ApplyHiddenItem`(`ItemMod.cpp`) 的读者入口是
+#     `ItemModHooks.cpp:581` 的 `OnPlayerEquip` = **`PLAYERHOOK_ON_EQUIP`**, 而装备物品的
+#     `CMSG_AUTOEQUIP_ITEM` / `CMSG_SWAP_ITEM` **都是 `PROCESS_INPLACE`(两线程都可能)**
+#     ⇒ **地图线程可达** ⇒ 必须双缓冲。(另一路 `GS::UpdateGS(Player*)` ← `OnPlayerLogin` 只是世界线程,
+#     单看它本可跳过; 结论由地图线程那一路决定。)
+#
+#   改动(4 个文件):
+#     · `GS.h`: 删 `extern std::vector<HiddenItemTemplate> HiddenItemInfo;`(替换为说明注释);
+#       **`HiddenItemTemplate`(struct) 保留在本头** —— GS 算背包评分需要它。
+#     · `ItemMod.h`: **新增 `#include "GS.h"`**(取 `HiddenItemTemplate` 的完整类型);
+#       追加访问器声明 `static std::vector<HiddenItemTemplate> const& GetHiddenItemTable();`;
+#       改写原 `:301` 那段"由 GS 模块定义"的注释(它已与现状矛盾, 属"必须同步的已被推翻的注释")。
+#     · `GS.cpp`: 删定义; **新增 `#include "ItemMod.h"`**(取访问器); `GS::UpdateGS(Player*)` 开头加
+#       **1 条**遮蔽 —— 该函数内下方 **4 处**读同一张表(主背包/额外背包/银行/银行背包) ⇒ 只取一次引用。
+#     · `ItemMod.cpp`: 双缓冲块 **12 张 → 13 张**(别名/atomic/墓地/empty/`*TableRef()`);
+#       `Load()` 里 `HiddenItemInfo` 改"先填私有表 `hiddenItem` → 立即发布"; 追加访问器定义;
+#       `ApplyHiddenItem` 开头加 1 条遮蔽。
+#   ★ 本批**不需要新机制** —— 访问器通道(批 2 建)与"私有表+统一发布"(批 1 建)直接复用。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0 / [2] include **214** 条(+2 = 新增的两条 include) 缺 0 / [3] 差集 0 /
+#    [4] 钩子登记缺 0 处 / [5] **缺定义 0 / 缺声明 0** ⇒ 7 个访问器声明↔定义对齐, 且
+#    `HiddenItemInfo` 的 `extern` 与定义**两侧同时删除**、口径一致 / [6] SQL 29 表 0 问题 /
+#    [7] 类型 79 个 0 未找到定义)。
+#   另: **13 张已转表的非注释引用 = 0 处未遮蔽**(全量回溯, 不再只查本批);
+#   去注释后括号/方括号**全配平**; 结构计数 **atomic 13 / 墓地 13 / `*TableRef()` 13 / 访问器定义 7**;
+#   红线 `find src data/sql -mmin -240` **空** ✅; SQL 不变量 `sql/base` = **26** ✅。
+# ⚠️ 本批**仍未加 reload 钩子** ⇒ 仍是**安全中间态**(不改变任何行为)。
+#   ★ **13 张表已全部转完** ⇒ 批 5(加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD` 钩子)现在**已具备前提**,
+#     可以做了(在此之前加钩子 = 真的引入 UB)。
+#
+# -----------------------------------------------------------------------------------------------------
+# 【批 5 已落地 —— 加 reload 钩子 ⇒ ★ **序位 20 `ItemMod` 收官**】
+#   `ItemModHooks.cpp` / `ItemMod.cpp` / `ItemMod.h`(3 个文件, 0 张表)
+#
+# ★★★ 本批是**整个 items 热重载批次的最后一步** —— 必须在批 1–4 把 13/13 张表转成双缓冲**之后**
+#   才允许加钩子(顺序反了 = 只加钩子而表未改 = 真的引入 UB)。
+#
+# 【改动 3 处】
+#   · `ItemModHooks.cpp`: ① 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD`;
+#     ② 新增 `void OnAfterConfigLoad(bool reload) override { if (!reload) return;
+#        sItemMod->Load(); sItemMod->InitUIItemEntryData(); }`;
+#     ③ 删掉原 `:743-758` 的「★ 2026-09-20 跨批清账 —— **刻意不补**」整段, 改写为"已补 + 两条原有
+#        理由各自如何被处置"的说明(理由 ① 由批 1–4 的双缓冲消除; 理由 ② 见下方"复核推翻")。
+#   · `ItemMod.cpp`: ① `SendItemEntryData` 上方线程注释改写(写明 `UIItemEntryMap` 的写者现已含
+#     reload 路径, 但**同线程** ⇒ 仍无需加锁; 并留下"将来新增地图线程读者必须改双缓冲"的警示);
+#     ② `InitUIItemEntryData()` 头部注释改写(原文"**排除在 reload 分支外**"已失效)。
+#   · `ItemMod.h`: `extern UIItemEntryMap` 上方补 3 行说明(**维持裸全局、不转双缓冲**的理由 + 前提)。
+#
+# ★★★【本批最重要的产出: **推翻**一条既定的"不可重跑"判断】
+#   原定案(2026-09-20, 曾同时写进 `ItemModHooks.cpp` 注释 / `HOT_RELOAD_PLAN.md` §T10 /
+#   `MIGRATION_PROGRESS.md` §11.7 / 技能)把 `InitUIItemEntryData()` 归为"只允许启动期执行一次"的
+#   **注册类写入**(与紧邻的 `RegisterItemSaleInfoProvider` 同理) ⇒ reload 分支**绝不能**带上它。
+#   本轮**读函数体**复核后确认该判断**站不住**:
+#     · 它**不是**注册动作 —— 只是 `UIItemEntryMap.clear()` 后把 10 个只读数据源逐条聚合重建
+#       (`ensure(entry).xxx = ...`), **全程不碰任何单例注册表**;
+#     · **幂等** —— 重跑 = 用当前表重算一遍, 不累积、不泄漏;
+#     · **同线程** —— 该表的**唯一写者**是它、**唯一读者**是 `ItemMod::SendItemEntryData()`, 而后者
+#       只由上行 `GC_C_ITEMENTRY` 到达, 宿主 opcode `CMSG_MESSAGECHAT`(`Protocol/Opcodes.cpp:280`)
+#       是 **`PROCESS_THREADUNSAFE`(只世界线程)**; `.reload config` 亦在世界线程
+#       ⇒ 属"补 reload 四种形态"的**形态①(同线程, 最省)**, 就地 `clear()` + 重建即安全。
+#   ⇒ 已纳入 reload 分支(用户 2026-09-28 拍板), 重载后物品详情面板**立刻**反映新表。
+#   ⚠️ 真正"绝不能重跑"的**只有** `sCF->RegisterItemSaleInfoProvider(...)`(注册进 base 中立接缝)。
+#
+# ★★【新判据(可复用): "看着像注册动作" ≠ "是注册动作" —— 必须读函数体, 并按**读者所在 opcode**
+#     反查线程】
+#   · 判"某容器能不能进 reload 分支"的**唯一硬依据**是"写者线程 vs 读者线程"; 而"读者线程"对
+#     **网络上行**驱动的路径 = **宿主 opcode 的 `ProcessingPlace`**(查 `Protocol/Opcodes.cpp`),
+#     不是"这个函数看起来像不像装载期动作"。
+#   · ★ 本轮实测补充: **`CMSG_MESSAGECHAT` = `PROCESS_THREADUNSAFE`(只世界线程)** ——
+#     它是 addon 协议(GCAddon)的**唯一上行通道**(经 `PlayerScript::OnPlayerBeforeSendChatMessage`
+#     钩子), 所以 `GCAddon::OnRecv` 及其全部 handler **一律只世界线程**。
+#     ⇒ 凡"只被 GCAddon handler 读"的表/缓存, 天然与 `.reload config` 同线程。
+#   · ★ 反例警示: 同一个 `ItemMod` 里 **13 张表**的读者在 `MISCHOOK_ON_ITEM_CREATE` 等**地图线程**
+#     钩子上(必须双缓冲), 而 `UIItemEntryMap` 只在 GCAddon handler 里读(同线程即可)
+#     ⇒ **同一组件里两种结论并存**, 只能逐表逐读者判, 不能整组件一刀切。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-items` → **全部通过**
+#   ([1] 风格 0 / [2] include **214** 条 缺 0 / [3] 差集 0 / [4] **钩子登记缺 0 处**(显式列表类 14 个)
+#    / [5] 缺定义 0 / 缺声明 0 / [6] SQL 29 表 0 问题 / [7] 类型 79 个 0 未找到定义)。
+#   另: 去注释后括号/方括号**全配平**(Hooks 55 对 / ItemMod.cpp 159 对 / ItemMod.h 37 对);
+#   红线 `find src data/sql -mmin -720` **空** ✅; SQL 不变量 `sql/base` = **26** =
+#   `import_module_sql.sh` 挂载条数(15 world + 8 characters + 3 auth)✅。
+#
+# ★ 序位 20 `ItemMod` 热重载**至此收官** ⇒ 全项目"改完必须重启"清单再减 1 项。
+#   剩余仍须重启的: ① base 3 类 B; ② **新增/修改物品**本身(`item_template` 无重载入口, 见文末);
+#   ③ 命令表 / 模块结构 / DBC。
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+#   ★ 本批**首次把新代码放进 reload 运行路径** ⇒ 冒烟时**务必**实测一次 `.reload config`, 确认:
+#     (a) 无崩溃; (b) `LOG_INFO("modules.mod-zh-items", ...)` 的三项计数按新表变化;
+#     (c) 客户端物品详情面板(`GC_S_ITEMENTRY`)显示新值。
+# -----------------------------------------------------------------------------------------------------
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-30 批次: 序位 20 的 **NoPatchItem(无补丁物品)子项 —— 服务端落地**
+# --------------------------------------------------------------------------------------------------
+# 背景: `NoPatchItem` 从来**不是**独立序位, 它是序位 20 `ItemMod` 的子项(旧核心 1930 行)。
+#   此前一直被记为"差异 A / 整体未迁移"。本轮把**服务端**全部落地; 显示层单独一轮(见下)。
+#
+# 【交付物 6 个文件】
+#   新增(4): `src/ItemMod/NoPatchItem.h`(456 行) / `NoPatchItem.cpp`(2244 行)
+#            + SQL: `sql/base/mod_zh_items_world.sql` 第 12 节(15 张 `_物品_无补丁*` 建表 + 迁移块)
+#            + `sql/base/mod_zh_items_characters_itemmod.sql` 新增 `_物品_无补丁实例`
+#   改动(2): `ItemMod.cpp`(Load 尾部调用) / `ItemModMenu.cpp`(AddItemExchangeMenu 恢复 IsNoPatch 分支)
+#            `ItemModHooks.cpp`(gossip 两个 action + 4 个新钩子) / `RandomEnchant.cpp`(补 `spell_np_to_level`)
+#
+# ★★★【本轮勘明的两条决定性事实(推翻此前的迁移评估)】
+#   1) **状态必须落库, 而且旧核心早就落了**: 旧核心给**核心表 `item_instance` 加了 9 个自定义列**
+#      (`spells/stats/damages/name/leveldata/mapdata/delay/tempindex/unbind`,
+#       见旧核心 `CharacterDatabase.cpp:129-130` 的 `CHAR_REP/CHAR_UPD_ITEM_INSTANCE`)。
+#      `unbind` 已由序位 20 的 `_物品_解绑记录` 承接 ⇒ 其余 8 列归新表 `_物品_无补丁实例`。
+#      ⇒ 存量迁移是**纯列对列拷贝**(串格式一字不改, 见下), 不是"重新算一遍"。
+#   2) **旧核心这 15 张表硬编码英文表名/列名**: `NoPatchItem::Load()/LoadMap()` 里**没有**
+#      `CONFIG_ZHCN_DB` 三元分支(与 ItemMod 其它表不同) ⇒ 中文表名迁移必须靠
+#      `RENAME TABLE` + `CHANGE COLUMN`, 这是**必需**而非兜底。
+#
+# 【表名映射(15 张, 旧英文 -> 新中文)】
+#   `_itemmod_nopatch`                -> `_物品_无补丁主表`
+#   `_itemmod_nopatch_src`            -> `_物品_无补丁源物品`
+#   `_itemmod_nopatch_spell`          -> `_物品_无补丁技能`
+#   `_itemmod_nopatch_stat`           -> `_物品_无补丁属性`
+#   `_itemmod_nopatch_stat_prefix`    -> `_物品_无补丁属性前缀`
+#   `_itemmod_nopatch_level`          -> `_物品_无补丁等级`
+#   `_itemmod_nopatch_level_statmod`  -> `_物品_无补丁等级属性修正`
+#   `_itemmod_nopatch_aura`           -> `_物品_无补丁光环`
+#   `_itemmod_nopatch_tolevel`        -> `_物品_无补丁升级等级`
+#   `_itemmod_nopatch_compound`       -> `_物品_无补丁合成`
+#   `_itemmod_nopatch_map`            -> `_物品_无补丁地图`
+#   `_itemmod_nopatch_map_temp`       -> `_物品_无补丁地图模板`
+#   `_itemmod_nopatch_map_statmod`    -> `_物品_无补丁地图属性修正`
+#   `_itemmod_nopatch_map_enchant`    -> `_物品_无补丁地图附魔`
+#   `_itemmod_nopatch_map_weapon`     -> `_物品_无补丁地图武器`
+#   ★ 15 张表**一律 `KEY` 而非 `PRIMARY KEY`** —— 旧核心从未提供这 15 张表的 DDL(线上手工建),
+#     不凭空发明主键(判据见 `mod-zh-base/CONVENTIONS.md` §2.5)。
+#
+# ★★★【串格式**原样保留** —— 这是存量可迁移的前提】
+#   技能 = 5 组, 空格分隔; 每组 7 项逗号分隔: `类别,类别冷却,充能,冷却,技能ID,PPM,触发类型,`
+#   属性 = 10 组, 空格分隔; 每组 2 项: `类型,数值,`
+#   伤害 = 2 组, 空格分隔; 每组 3 项: `最大,最小,类型,`
+#   ⚠️ **每组末尾多一个逗号**是旧核心写出来的(`Item.cpp:400-430`), 反序列化时被 `atoi` 吃掉
+#      (空串 -> 0)。新实现**照写**, 否则存量串与新建串格式不一致。见 `Serialize*/Deserialize*`。
+#
+# ★★★【保留的"走私通道"—— 显示层的前提, 本轮未用但已确认成立】
+#   旧核心靠两个 `UF_FLAG_PUBLIC` 字段把数据递给客户端插件(GCAddon 的 Lua 侧):
+#       `ITEM_FIELD_PROPERTY_SEED`        <- `GetQueryId(item)` = 物品GUID低位 + 1000000
+#       `ITEM_FIELD_RANDOM_PROPERTIES_ID` <- `GetItemFlag(item)` = 9 位打包十进制 + 2000 哨兵
+#   新核心这两个字段**同样是 `UF_FLAG_PUBLIC`**(`UpdateFieldFlags.cpp:80-81`) ⇒ 机制成立。
+#
+# 【修旧核心缺陷 3 处(三段式留痕: 现象 / 依据 / 改法)】
+#   (a) 现象: `_物品_无补丁属性`.`概率` 旧代码 `GetUInt32()` 读进 `float` 字段(小数被截成整数);
+#       依据: 旧核心 `NoPatchItem.cpp` Load 段的 `Temp.StatChance = fields[4].GetUInt32();`;
+#       改法: 列类型定 `FLOAT` + 代码改 `Get<float>()`。同表 `最小值/最大值` 同理
+#             (旧 `GetUInt32()` 读进 `int32`, 负数溢出) ⇒ 列定 `INT` + `Get<int32>()`。
+#   (b) 现象: `_物品_无补丁等级` 的 `Level` 字段旧代码 `GetUInt8()` 读进 `uint32`(高位截断风险);
+#       依据: 旧核心同一段的 `Temp.Level = f[0].GetUInt8();`;
+#       改法: 保持与旧核心一致的读取宽度, 不改(列 `INT`)。⚠️ 这一条**不改**, 只登记。
+#   (c) 现象: `Load()` 里 **10 张表都 `clear()` 了, 唯独漏 `NpToLevelMap`**;
+#       依据: 旧核心 `Load()` 首段只有 9 个 `clear()`(`NoPatchItem.cpp:29-37`);
+#       改法: 补 `NpToLevelMap.clear()`。**这是真缺陷**: `.reload config` 时旧行残留,
+#             且同 key 的 `unordered_map::insert` **不覆盖** ⇒ 改过的升级等级永远不生效。
+#   (d) 现象: `GetPrefix()` 的 `max` 声明为 `uint32`, 与 `int32 ItemStatValue` 比较时负数转无符号;
+#       依据: 旧核心 `uint32 max = 0;` + `item->Stats[i].ItemStatValue > max`;
+#       改法: 改 `int32 max`。**在"属性值恒非负"的正常数据下结果相同**(已如实记录为差异 D7)。
+#   (e) 现象: `GetCreateEnchantId` / `GetRandomTempIndex` 的权重比较器是返回 `int` 的内联 lambda;
+#       改法: 统一用具名 `PairWeightSort`(返回 `bool`), 语义相同(差异 D9)。
+#
+# 【已知差异 D1–D9 —— 逐条写在 `NoPatchItem.cpp` 文件头, 此处只列标题】
+#   D1 状态载体改模块自管(物品销毁才清); D2 旧 `ItemQueryMap`(裸 Item*)不沿用;
+#   D3 `urand/frand` 加 min>max 兜底(新核心 Release 下是 UB); D4 `sItemMod->AddItem` 背包满发提示;
+#   D5 `ItemQuery()` 暂为占位; D6 `UpdateAuras` 光环 0 值守卫; D7 见 (d); D8 见 (c); D9 见 (e)。
+#
+# ★★★【本轮移植时自己写错、体检时抓回的真 bug 2 个(不是旧核心的问题)】
+#   1) 全部 `WorldDatabase.PQuery` -> `Query`。新核心**全仓零 `PQuery`**(只剩其它模块注释里出现过)
+#      ⇒ 原样会直接编译失败。同类改名还有: `Tokenizer` -> `Acore::Tokenize`(返回 `string_view`,
+#      不是 null-terminated, 故加了 `NpAtoi`/`NpAtof` 助手);
+#      `Database::EscapeString` 是**原地改写** `void EscapeString(std::string&)`, 不返回字符串。
+#   2) `LevelUp()` 里两处 `sReq->Check` 改回 `sReq->Des`。旧核心失败分支与成功分支**都要扣材料**
+#      (`sReq->Des`), 误用 `Check` = "升级不消耗材料"(白嫖)。
+#      另: 失败分支旧核心**只**提示"升级失败"一行, 移植时多写了一行 `GetDescription` 提示, 已删回原样。
+#   ★ 教训: `Req::Check`(只校验) 与 `Req::Des`(扣减) 在新核心**都存在**, 长得像但语义相反 ——
+#     移植时凡见"旧核心调了某个 sXxx 方法", 必须回旧核心读**同一行的原方法名**, 不能凭函数名猜。
+#
+# 【接线清单(旧核心调用点 -> 新核心落点)】
+#   DataLoader.cpp:260  `Load()`            -> `ItemMod::Load()` 尾部(`sNoPatchItem->Load()` + `LoadStateAll()`)
+#   Player.cpp:26330    `Create(map, item)` -> `PlayerScript::OnPlayerLootItem`(Player.cpp:13917)
+#   Group.cpp:1392/1460 `Create(map, item)` -> `PlayerScript::OnPlayerGroupRollRewardItem`(Group.cpp:1584/1668)
+#   SpellHandler.cpp:335 `CanOpenItem`      -> `PlayerScript::OnPlayerBeforeOpenItem`(SpellHandler.cpp:271)
+#   Player.cpp:13678/13704/13826 `UpdateAuras` -> `OnPlayerEquip` / `OnPlayerUnequip` / `OnPlayerLogin`
+#   ItemMod.cpp:723-757 `GetExchange/CanCompound` -> `AddItemExchangeMenu` 的 IsNoPatch 分支
+#   ItemMod.cpp:1644-1653 `LevelUp/Compound` -> gossip `ACTION_ITEM_EXCHANGE` / `ACTION_ITEM_NO_PATCH_COMPOUND`
+#   RandomEnchant.cpp:512 `Compound`        -> `spell_np_to_level`(本轮补进 RandomEnchant.cpp)
+#   ★ 判据: 新核心里 `item->IsNoPatch()` 的等价物 = `sNoPatchItem->GetState(item) != nullptr`。
+#
+# 【★ 仍未落地 2 项 —— 不要误以为本序位已收官】
+#   [A-1] `Create(Player*, Item*)`(自动装备路径, 旧 `ItemHandler.cpp:227`):
+#         新核心 `HandleAutoEquipItemOpcode`(ItemHandler.cpp:153-215) **前置无任何脚本钩子**。
+#         唯一能插的 `OnPlayerCanEquipItem` 是从 `Player::CanEquipItem` 内部调的
+#         (PlayerStorage.cpp:1886), 在那里 `DestroyItem(源物品)` 会让调用方随后
+#         `SendEquipError(msg, pSrcItem, pDstItem)` 拿到**悬空指针** ⇒ 不能这么接。
+#         待定方案: ①`OnPlayerCanEquipItem` 返回 false + 下一拍再 Create; ②只保留掉落入口。
+#         **需真机确认"源物品"是装备类还是可使用类** —— 若是可使用类, 改挂
+#         `AllItemScript::CanItemUse` 即可绕开。
+#   [A-2] 显示层(用户已同意单独一轮):
+#         * `ItemQuery`(旧 ItemHandler.cpp:502) —— 新核心无物品查询钩子, 且 `ItemTemplate` **没有**
+#           fork 加的 `InitializeQueryData()` ⇒ 必须手拼 `SMSG_ITEM_QUERY_SINGLE_RESPONSE`。
+#         * `Item.cpp:637/823` 的 `ITEM_FIELD_PROPERTY_SEED` / `ITEM_FIELD_RANDOM_PROPERTIES_ID` 写入
+#           —— 新核心 `Item` 这两个方法无钩子。`Create/LevelUp/Compound` 内部已各写过一次,
+#           但**重启后从 DB 载入的物品不会被重写**。方案: `OnPlayerLogin` 遍历补写。
+#
+# 【跨域缺口 1 项(不在本域可解)】
+#   `SellReward::Reward/CanRefund`(旧 `SellReward.cpp:12/33`)读 `sNoPatchItem->GetSellRewId(pItem)`。
+#   SellReward 在 **mod-zh-economy**(B6 序位 48), 而**禁止领域→领域 include**(economy → items 无例外)
+#   ⇒ 该分支在 economy 侧保持"不落地"。NoPatchItem 落地后, 这条分支从"恒不成立"变成**真实缺口**:
+#   无补丁物品出售时**不会**发放 `_物品_无补丁地图模板`.`出售奖励ID`。
+#   三条出路(需用户拍板): ①给 include 规则加第三对例外(需成对); ②在 mod-zh-items 侧另挂一个
+#   `OnPlayerCanSellItem` 覆盖该分支(两域各自实现同一钩子, 核心会全部调用);
+#   ③保持不落地并如实记录。
+#
+# 【风格欠账】新增 0(base 17 / framework 83 基线未变)。`GetInsert()` 是旧核心死代码,
+#   原样保留但把裸 `Flags & ITEM_FLAG_*` 换成新核心类型化 `HasFlag(ITEM_FLAG_*)`(AGENTS.md 硬规则)。
+#   日志类别统一 `"modules.mod-zh-items"`(与 ItemMod.cpp / ItemModHooks.cpp 一致)。
+# ==================================================================================================

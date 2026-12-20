@@ -1,0 +1,868 @@
+# mod-zh-framework 领域功能清单 (B1)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active -> 源码已迁移并纳入编译; inactive -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数, 否则未定义符号导致链接失败
+#       (见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表/绝不 DROP)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#   ★ 本域是 CONVENTIONS §4.0「猜表名/猜列名」坑的**重灾区**, 见下方"修复 (a)(b)(c)"。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#   无钩子枚举机制的基类(第二参数是脚本名): ItemScript / AllItemScript / AllCreatureScript /
+#   AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+#   ⇒ 本域**没有任何脚本类显式列出钩子**(verify_module.py 第 [4] 项: 显式列出 0 个 /
+#     12 个类未传第二参数 ⇒ 基类启用全部钩子, 安全)。
+#
+# ★ 占位符红线(全项目级): 本仓两套占位符体系并存 —— 核心 ChatHandler 系
+#   (PSendSysMessage / SendNotification / SendAreaTriggerMessage …)走 `Acore::StringFormat` ⇒ `{}`;
+#   而 mod-zh-base 的 `CoreString::Format(const char*, ...)`(vsnprintf)走 `%`。
+#   ⇒ **本域所有 PSendSysMessage 必须用 `{}`**; 而喂给 `sString->Format` 的玩家数值文案必须用 `%`。
+#     两类在同一个文件里并存(Requirement.cpp / Reward.cpp 都有), 改文案时先看清接收者是谁。
+#
+# ★ B1 总纲: 本域是「**菜单 / 需求 / 奖励 / 命令 / 协议**」的中枢, 本身不含玩法
+#   六个组件全是"被各领域模块调用的底座":
+#     ① Requirement  需求模板(校验 + 扣除 + 描述)      —— 玩法模块消费
+#     ② Reward       奖励模板(在线发奖 / 离线邮件发奖)  —— 玩法模块消费
+#     ③ Command      `__命令` 表驱动的命令引擎 + GM 命令集
+#     ④ Scripts      `_自定义AI_*` 表驱动的事件脚本引擎(物体点击 / 生物事件)
+#     ⑤ MainFunc     `__主功能配置` 菜单枢纽(所有玩法入口的挂载点)
+#     ⑥ GCAddon      GC 客户端协议枢纽(LANG_ADDON 上行 / 下行数据段)
+#   ⇒ 后续每个批次都直接依赖这六个。**改接口签名会影响全仓**, 动手前先全仓 grep。
+#   旧核心规模: Requirement 1209 / Reward 668 / Command 2177 / Scripts 2264(含 SpellScripts 1373)
+#               / MainFunc 847 / GCAddon 1282 行(合计 8447);
+#   新模块:      Requirement 1076 / Reward 711 / Command 1456 / Scripts 948 / MainFunc 998
+#                (Command 由 1001 → 1456: 2026-09-26 GM 命令批次)
+#               / GCAddon 669 行(合计 5403)。
+#   ⚠️ 体积差的主要来源**不是精简**, 而是 Scripts 域的 `SpellScripts.cpp`(1373 行)**整块未迁**
+#      —— 见"待办 / 欠账"④。
+#
+# ⚠️ 本文件 2026-09-18 由 10 行清单表补齐到与 B4 同详略度。内容以**源码为准**(逐函数 / 逐列核对过),
+#   不是抄 MIGRATION_PROGRESS.md; 两者如有出入, 以本文件 + 源码为准。
+
+# ---- 清单(机器可读, 勿改格式) -------------------------------------------------------------------
+Requirement|-|B1|9|active
+Reward|Requirement|B1|10|active
+Command|Requirement|B1|11|active
+Scripts|Requirement|B1|12|active
+MainFunc|Requirement,Reward,Command,Scripts|B1|13|active
+GCAddon|Requirement,Reward,Command,Scripts,MainFunc|B1|14|active
+
+# ==================================================================================================
+# ★ 跨模块侵入面总表 —— 旧核心在 **src/server/game/** 里对 B1 六组件的直调(26 处)
+#
+#   统计方法: 在旧核心 `src/server/game/**` 里搜 `sReq->` / `sRew->` / `sCustomCommand->` /
+#   `sCustomScript->` / `sGCAddon->` / `sMF->`(结果: `sMF->` **0 处**)。
+#   这是本域"零核心改动"改造的真实工作量清单, 也是判断某个功能是否真的迁完的依据。
+#
+#   旧调用点                                        新落点                                       分级
+#   --------------------------------------------------------------------------------------------------
+#   Handlers/ItemHandler.cpp:943/978   sReq->IsExist        ItemModHooks.cpp:312 等(由 B2 承接)     (A)
+#   Handlers/ItemHandler.cpp:948/983   sReq->Notice         ItemModMenu.cpp:129 等(由 B2 承接)      (A)
+#   Handlers/SpellHandler.cpp:202      sReq->Check          ItemModHooks.cpp:614(由 B2 承接)        (A)
+#   Handlers/SpellHandler.cpp:254      sReq->Des            ItemModHooks.cpp:348(由 B2 承接)        (A)
+#   Handlers/SpellHandler.cpp:259      sRew->Rew            ItemModHooks.cpp:354(由 B2 承接)        (A)
+#   Handlers/SpellHandler.cpp:263      sCustomCommand->DoCommand  ItemModHooks.cpp:358(由 B2 承接)  (A)
+#   Entities/Player/Player.cpp:2230    sRew->Rew(泡点)      VIP 域(序位 41)                         (B)
+#   Entities/Player/Player.cpp:4658/4680 sCustomCommand->DoCommand  由 gossip 调用方自管            (A)
+#   Entities/Player/Player.cpp:12702/12705 sReq->Check / Des  由各玩法模块自管                  (A)
+#   Entities/Unit/Unit.cpp:876         sRew->FindCreatureDamageSend  未迁(见待办 ⑤)            (C)
+#   Entities/Creature/Creature.cpp:2972 sRew->FindCreatureDamageSend 未迁(见待办 ⑤)            (C)
+#   Entities/Creature/Creature.cpp:710  sCustomScript->CastRandSpell  未迁(见待办 ③)            (C)
+#   DungeonFinding/LFGMgr.cpp:2116     sRew->Rew            **未迁**(见待办 ⑤)                      (C)
+#   Battlegrounds/Battleground.cpp:1018/1020/1023 sRew->Rew  **未迁**(见待办 ⑤)                      (C)
+#   Handlers/ChatHandler.cpp:366       sGCAddon->OnRecv     GCAddon.cpp:560 PlayerScript 钩子        (A)★
+#   World/World.cpp:3600               sGCAddon->SendPacketTo("GC_S_NAME_UPDATE")  未迁(见待办 ⑥) (C)
+#   Entities/Player/Player.cpp:2359/2368/2397 sGCAddon->SendPacketTo("GC_S_LUCKDRAW*") 未迁(待办 ⑥)(C)
+#   Entities/Player/Player.cpp:29077   sGCAddon->SendPacketTo("GC_S_DAYLIMIT")     未迁(待办 ⑥) (C)
+#
+#   分级: (A)=已在新架构落地, 有对应钩子/落点;  (B)=归属其它批次, 由该批次承接;
+#         (C)=**当前无落点**, 属欠账(逐条见"待办 / 欠账")。
+#   ⚠️ `sMF->` 在旧核心 game 目录里 0 处 —— 旧 MainFunc 走的是 **DB `ScriptName` 具名挂载**
+#      (`class Func_ItemScript : public ItemScript` / `Func_CreatureScript` / `Func_GameObjectScript`),
+#      见序位 13 的"刻意偏离 (e)"。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 9 Requirement —— 需求模板   ✅ active
+#
+# 文件: src/Requirement/Requirement.{h,cpp}(124+952) / SQL: sql/base/mod_zh_framework_world_requirement.sql(表 `_模板_需求` 40 列)
+#
+# 旧核心侵入面 -> 落点:
+#   Requirement.cpp:23-37  双表名分支 `CONFIG_ZHCN_DB ? "…FROM _模板_需求" : "…FROM _req"`  (A) 固定取中文分支
+#   DataLoader.cpp:217     sReq->Load()            (A) ZhFrameworkRequirement_WorldScript::OnLoadCustomDatabaseTable
+#   ItemHandler / SpellHandler / Player.cpp 的 7 处直调   (A) 由各玩法模块(主要 B2)承接
+#
+# ★ 依赖注入(本序位最核心的架构改造): 旧核心 `Req::Check` 直接读
+#   `sHR->GetHrRank(player)` / `sVIP->GetVIPLevel(player)` / `sRank->GetRankLevel(player)` /
+#   `sFaction->GetFaction(player)` / `sSpiritPower->GetSpiritPower(player)` / `player->GetTokenAmount()`
+#   —— 全是"领域直调领域" + 自定义 Player 字段。新架构禁止领域互 `#include`
+#   ⇒ 改为 9 个注册接口, 由持有该状态的模块在自身 `Load()` 后注册:
+#       RegisterVipLevelReader(读等级, 读名称)      —— VIP 域(序位 41)
+#       RegisterHrLevelReader(读等级)               —— 军衔域(序位 39)
+#       RegisterRankLevelReader(读等级, 读名称)     —— 自定义等级(序位 40)
+#       RegisterFactionReader(读阵营, 读名称)       —— 自定义阵营
+#       RegisterReincarnationReader(读等级)         —— 转生(序位 29)
+#       RegisterSpiritPowerReader(读值, 扣值)       —— 灵力(序位 28)
+#       RegisterTokenReader(读值, 扣值)             —— 积分/经济域
+#       RegisterCmdRunner(执行命令组)               —— Command(序位 11)
+#       RegisterRateReader(VIP 加成率, 军衔加成率)  —— VIP / 军衔域
+#   ⚠️ **未注册项的语义 = "读值 0 / 不展示", 按"不满足"处理**(与旧核心"模块必然存在"不同)。
+#      这是刻意的降级设计: 模块可被 `-DDISABLED_AC_MODULES` 单独禁用, 不能假设回调非空。
+#      运维表现: 某个领域模块没编译进来时, 引用它的需求模板会**恒不满足**(而不是崩服)。
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - `会员等级` / `军衔等级` / `自定义等级` / `自定义阵营ID` / `转生等级` 是 **int32 且带符号语义**:
+#     正数 = "大于等于", 负数 = "必须等于"(旧核心如此, 逐字保留);
+#   - `是否在副本` 为 1 时要求 `map->IsDungeon()`;
+#   - `地图组` / `技能或光环组` / `任务组` / `成就组` 的 `#` 分段与"正负号表正反"约定;
+#   - `GM命令组` 的 `命令$图标$备注` 三段格式(`$` 分隔);
+#   - `Check()` 的 `notice` 参数默认 true —— 不满足时**默认会发提示**, 调用方要静默需显式传 false;
+#   - 表查不到时**静默返回**(旧核心 `if (!result) return;`), 不报错、不崩服。
+#
+# 数据表: 世界库 `_模板_需求`(40 列) —— 旧核心**双分支的中文侧** ⇒ 线上真实表名/列名,
+#   沿用、零迁移、不 DROP。英文侧 `_req` 不迁移。
+#   ⚠️ 第 7 列线上列名是 `竞技点数`(**不是** `竞技场点数`) —— 见修复 (a)。
+#
+# ---- 修复的旧核心缺陷(三段式: 旧行为 -> 修复 -> 影响面 + 回退) ----
+#   (a) **列名写错导致开服即 `Unknown column`**:
+#       旧行为: 旧核心 `Requirement.cpp:26` 中文分支第 7 列写的是 `竞技点数`(与 `_模板_奖励` 第 5 列同名)。
+#       缺陷  : 本模块迁移时把该列误写成 `竞技场点数`(SQL 建表 + `.cpp` SELECT 两处)。
+#               线上 `_模板_需求` 表已存在 ⇒ `CREATE TABLE IF NOT EXISTS` 是**空操作**、列名不会变
+#               ⇒ 开服 `Load()` 直接 `Unknown column '竞技场点数' in 'field list'`,
+#               **整个需求体系(所有玩法模块的前置校验)加载失败**。
+#       修复  : 代码与建表统一回到 `竞技点数`(Requirement.cpp:38 + SQL 第 19 行)。
+#       影响面: 修正后才与线上一致; 对"从零新建表"的场景无差别(两边都改成同一个名字)。
+#       回退  : 把两处改回 `竞技场点数`(会重新读不到线上表)。
+#   ⚠️ 这条是 CONVENTIONS §4.0「猜表名/猜列名」的**列名版**: 表名对了、列名错了, 一样全盘失败。
+#
+# ⚠️ 已知差异 ①: `Load()` 挂 `OnLoadCustomDatabaseTable`(启动期一次), 旧核心挂 `OnAfterConfigLoad`
+#   (DataLoader.cpp:217, 启动 + `.reload config` 都跑) ⇒ **`.reload config` 不再重载需求模板**。
+#   这是 B0/B1 的统一选择(见 mod-zh-base/features.txt 已知差异 ① 的完整论证: 裸全局容器的并发读)。
+#   运维对策: 改 `_模板_需求` 后重启世界服。
+#
+# ✅ 2026-09-26: 本表 `GM命令组` 列(**消费时**执行)依赖的"执行器"已由 Command(序位 11) 注册
+#    (`AddSC_zh_framework_commandscript()` 里的 `sReq->RegisterCmdRunner(…)`)。
+#    此前**全仓无注册方** ⇒ `m_cmdRunner` 恒空 ⇒ 本列**配了也不执行且静默**(无日志无提示);
+#    完整三段式留痕见序位 11 的"★ 2026-09-26 补注册'GM 命令组'执行器"条。
+
+# ==================================================================================================
+# 序位 10 Reward —— 奖励模板   ✅ active
+#
+# 文件: src/Reward/Reward.{h,cpp}(115+596) / SQL: sql/base/mod_zh_framework_world_reward.sql(表 `_模板_奖励` 29 列)
+#
+# 旧核心侵入面 -> 落点:
+#   Reward.cpp:17-25  双表名分支 `CONFIG_ZHCN_DB ? "…FROM _模板_奖励" : "…FROM _rew"`  (A) 固定取中文分支
+#   DataLoader.cpp:222 sRew->Load()          (A) ZhFrameworkReward_WorldScript::OnLoadCustomDatabaseTable
+#   LFGMgr.cpp:2116 / Battleground.cpp:1018/1020/1023 / Player.cpp:2230   (C) **未迁**, 见待办 ⑤
+#
+# 四个公开入口(全部完整迁移, 签名未变):
+#   `Rew(Player*, rewId, mult = 1)`      在线发奖: 金币 / 积分 / 荣誉 / 竞技点 / 斗气点 / 经验 /
+#                                        物品(`RewItem`) / 技能或光环组 / 命令组
+#   `RewItem(Player*, itemId, count)`    单物品发放, **背包满则补发邮件**(旧核心行为)
+#   `MailRew(sender, receiverGuidLow, rewId, title, content)`  在线/离线都走邮件(离线用 guidLow 直发)
+#   `GetDescription` / `IsExist` / `GetAnounceText`  客户端展示与公告
+#
+# ★ 依赖注入(5 个): `RegisterTokenRewarder` / `RegisterTokenRewarderOffline` /
+#   `RegisterStatPointsRewarder` / `RegisterStatPointsRewarderOffline` / `RegisterCmdRunner`。
+#   积分与斗气点的**离线**发放要按"账号 / 角色"落库, 由对应领域模块自管表 ⇒ 走离线回调。
+#   未注册时**降级**(不发放 + 记日志), 不崩服。
+#
+# ★ 击杀奖励回调(序位 36 引入, 本序位提供): `RegisterKillTalismanValueFn`(序位 36 已注册) /
+#   `RegisterKillRankValueFn`(**序位 40 待注册**), 调用侧 `AddKillTalismanValue` / `AddKillRankValue`。
+#   旧核心是 `UnitMod/CreatureMod.cpp` 直调 `sTalisman->AddTalismanValue` / `sRank->Update`
+#   ⇒ 改为回调后, CreatureMod 只负责"遍历队伍 + 判距离 + 判 IsDungeonBoss", 数值与落库交给回调。
+#   ⚠️ **未注册必须静默跳过**(模块可被单独禁用)。
+#
+# 保留的旧核心既有行为:
+#   - `金币数量` 列的单位是**金**, 读进来要 `* GOLD`(铜) —— 旧核心如此;
+#   - 奖励物品 10 组固定列(不是子表), 空位 itemId=0;
+#   - `技能或光环组`: **正数 = 学习技能, 负数 = 施放光环**;
+#   - `GM命令组` 的 `命令$图标$备注` 三段格式;
+#   - 表查不到时静默返回。
+#
+# 数据表: 世界库 `_模板_奖励`(29 列) —— 双分支中文侧 ⇒ 线上真实表名/列名, 沿用、零迁移、不 DROP。
+#   英文侧 `_rew` 不迁移。⚠️ 第 5 列线上列名是 `竞技点数`(与 `_模板_需求` 第 7 列同名, 但两表列序不同)。
+#   ✅ 2026-09-18 逐列比对: 29 列**全部与旧核心中文分支一致**(无需修复)。
+#
+# ⚠️ 已知差异 ①(同序位 9): `.reload config` 不重载 `_模板_奖励`。
+# ✅ 2026-09-26: 本表 `GM命令组` 列依赖的"执行器"已由 Command(序位 11) 注册
+#    (`AddSC_zh_framework_commandscript()` 里的 `sRew->RegisterCmdRunner(…)`)。
+#    此前**全仓无注册方** ⇒ `m_cmdRunner` 恒空 ⇒ 本列**配了也不执行且静默**(无日志无提示);
+#    完整三段式留痕见序位 11 的"★ 2026-09-26 补注册'GM 命令组'执行器"条。
+
+# ==================================================================================================
+# 序位 11 Command —— `__命令` 表驱动命令引擎 + GM 命令集   ✅ active
+#
+# 文件: src/Command/Command.{h,cpp}(42+1456) / SQL: sql/base/mod_zh_framework_world_command.sql(表 `__命令` 2 列)
+#   ⚠️ cpp 行数 2026-09-26 由 1001 增至 1456(GM 命令批次: 6 个 handler + `SendToTargetAndSelf`
+#      + 大幅扩写的"迁移状态说明"注释块)。
+#
+# 旧核心侵入面 -> 落点:
+#   CustomCommand.cpp:46   `WorldDatabase.PQuery("SELECT ID,command FROM _command")`  (A) 见修复 (c)
+#   CustomCommand.cpp:117  `class custom_commandscript : public CommandScript`  (A) ChatCommandTable 新语法
+#   CustomCommand.cpp:2151 `AddSC_custom_commandscript()`  (A) AddSC_zh_framework_commandscript()
+#   SpellHandler.cpp:263 / Player.cpp:4658/4680  sCustomCommand->DoCommand  (A) 由调用方改为 sCustomCommand
+#
+# 两个公开入口:
+#   `DoCommandByID(Player*, ID)`   按 `__命令`.`id` 取命令串执行
+#   `DoCommand(Player*, string)`   直接执行命令串
+#   命令串语法(逐字保留旧核心): `#` 分隔多条; 某条里出现 `&` 时, `&` 之前是"选中目标"、
+#   `&` 之后才是真正要执行的命令(**保留原始选中目标**); 执行前临时提升会话权限
+#   (`ChatHandler::ParseCommands`), 执行后还原。
+#
+# GM 命令集(ChatCommandTable 新语法, 已迁移):
+#   `._add token/xp/aura/gob` /
+#   `._add tps/cps/pos/inerpos`(2026-09-26 补回, 值在核心原生字段 / base / 本模块 `_模板_坐标`) /
+#   `._set faction/scale/duel/skill/display/npcflag/name/subname` /
+#   `._set acc`(2026-09-26 补回, 爆率) /
+#   `._reset daily/weekly` / `._rew rewId/ip` / `._go` / `._group summon/revive` / `._heal` /
+#   `._level` / `._summon` / `._morpet` / `._tele`(2026-09-26 补回) /
+#   `._enchanted` / `._emote` / `._clearbag` 等。
+#   ★ 另有 **mod-zh-chars / mod-zh-items 各自注册**的一批同名分类子命令(`._add sps/…` 等),
+#     它们**并进**本文件的 `_add` / `_set` / `_reset` 节点 —— 见下面"★ 2026-09-26 GM 命令批次"条。
+#   ⚠️ 旧核心是 `CommandScript` + `ChatCommand` 宏; 新核心改 `ChatCommandTable` —— 语法不同但
+#      命令名与参数**逐字保留**, 运维脚本不用改。
+#
+# ★ 2026-09-24 补回 `._add token`(积分) —— 三段式留痕
+#   旧行为: 旧核心 `CustomCommand.cpp:1297-1329 HandleAddTokenCommand`(表项 :133),
+#           `._add token <数量>` 对**选中玩家**按**正负号**增减, 备注 `[命令]获得` / `[命令]消耗`,
+#           先给目标发一条、操作者不同再给自己发一条(:1323-1327)。
+#   缺陷  : ① 旧实现是 `atoi(args)` ⇒ 非法串**静默得到 0**, 于是走 `else` 分支、以 0 的数量
+#             写一条 "[命令]消耗" 流水(与序位 53 的"已修复缺陷 (d)"同类);
+#           ② B1 迁移本文件时把 `._add token` 整条留在了 inactive 清单里(理由写的是"积分未迁移"),
+#              而 **economy 侧只提供了新入口 `.token`** ⇒ 线上习惯的 `._add token` 一直不可用。
+#              ⚠️ 当时还把"economy 的 `.token`"误当成**同名键冲突** —— 实际 `_add token` 与
+#              `token add` 是**两个不同的顶层键**, 本就可以并存(真正约束是"同一个键只能一处注册")。
+#   修复  : 在 `src/Command/Command.cpp` 的 `addCommandTable` 补 `{ "token", ... , Console::No }`
+#           + 实现 `HandleAddTokenCommand(ChatHandler*, int32)`。**不** include economy 的 `Token.h`
+#           (禁止"领域→领域"include), 只走 base 中立接缝 `sCF->HasTokenProvider()` /
+#           `GetPlayerToken()` / `UpdatePlayerToken()`(`CommonFunc.h:319-324`)。
+#           顺带修掉缺陷 ①: 改用**类型化参数** `int32` ⇒ 非法串由框架报错; `amount == 0` 直接拒绝。
+#           接缝的 setter 返回 `void` ⇒ 用前后两次读值相减拿到"实际生效的增量", 余额不足时
+#           回报"实际扣除 N(余额不足，已钳到 0)"。
+#   影响面: 只新增一个命令键; `HasTokenProvider()` 未注册时(域被 `-DDISABLED_AC_MODULES` 关掉)
+#           本命令**直接拒绝并提示**, 不会变成"扣不成功但照发"。
+#   回退  : 删掉表项与 `HandleAddTokenCommand` 即可(两边都无 SQL / 无外部依赖)。
+#   ⚠️ 2026-09-24 同日后续: economy 侧那套 `.token add|del|sub|set|query`(`TokenCommands.cpp`)
+#      **已删除** —— 它按**角色名**反查账号(`characters.name` 是 `utf8mb4_bin`, 逐字节比较),
+#      而积分是**账号级**数据 ⇒ 名字对不上就恒报"找不到角色", 且**没有角色的账号改不了**
+#      (详见 `mod-zh-economy/features.txt` 的删除留痕)。
+#      ⇒ **`._add token` 现在是改积分的唯一入口**; 上面 ② 里"与 `.token` 两个键并存"的说法已作废。
+#      ⚠️ 保留的差异(用户已知并接受): 本命令只能操作**在线**玩家(选中目标), 没有离线改值通道。
+#   ⚠️ 同时更正了本文档下面"留待领域模块(inactive)"里的**过时项**: `CDK` 与 `黑市` 早已分别随
+#      序位 53 / 57 落地(由 economy 自己注册), 一直挂在 inactive 清单里是文档滞后。
+#
+# 保留的旧核心既有行为:
+#   - 表查不到 / 为空时**不报错**, 只记一行 `LOG_INFO`(旧核心是 `if (!result) return;`);
+#   - `DoCommandByID` 找不到 ID 时静默;
+#   - `#` / `&` 的解析顺序与优先级;
+#   - 临时提权执行(旧核心为了跑 `.learn` 这类需要权限的命令)。
+#
+# 数据表: 世界库 `__命令`(id / 命令内容) —— **源表是旧核心的 `_command`**。
+#   ⚠️ 判据: 旧核心 `CustomCommand.cpp:46` 写的是 `FROM _command`, **没有** `CONFIG_ZHCN_DB` 双分支
+#      ⇒ `_command` 是"**只有英文名**"的表(线上真实表名 = 英文 `_command`)。
+#      本模块按 CONVENTIONS §4.0 决策流程的"存量表 + 可安全改名"路径: 自定框架级中文名 `__命令`
+#      (`__` = 框架级) + 幂等迁移块。**不是**"双分支取中文侧"型, 别与 `_模板_需求` 混为一谈。
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (c) **改名型迁移块缺失 ⇒ 线上数据永远迁不过来**:
+#       旧行为: 旧核心读 `_command`(线上有运营配置的 GM 命令表)。
+#       缺陷  : 本模块把表改名为 `__命令`、列改名为 `id` / `命令内容`, 却**只写了
+#               `CREATE TABLE IF NOT EXISTS` 而没有迁移块** ⇒ 线上库上 `__命令` 会被建成**空表**,
+#               引擎静默读到 0 条(只有一行 LOG_INFO, **不报错、不崩服**)。
+#               这正是 CONVENTIONS §2.4 / §6 第 4 条记录的事故类型。
+#       修复  : 在 `CREATE TABLE` **之前**补两段幂等迁移块(`SET @sql` + `PREPARE`, 不用 `DELIMITER`):
+#               ① 守卫 = "`_command` 在 + `__命令` 不在" ⇒ `RENAME TABLE`;
+#               ② 守卫 = "`__命令` 存在 + 仍是旧列名 `command`" ⇒ `ALTER TABLE … CHANGE COLUMN`。
+#       影响面: 迁移块是**幂等**的, 重复导入无副作用; 全新安装走 `CREATE`, 两种顺序都正确。
+#       回退  : 删掉两段迁移块(线上 `_command` 的数据会重新读不到)。
+#       ⚠️ 与 (a)/(b) 的区别: (a)(b) 是"表/列名写错", (c) 是"名字改对了但**没搬数据**"。
+#          三者合起来就是 CONVENTIONS §4.0 决策流程的三个失败姿势。
+#
+# ★ 2026-09-26 补注册"GM 命令组"执行器 —— 三段式留痕(同时修好序位 9 / 10 的静默缺口)
+#   旧行为: 旧核心业务侧**直调**命令引擎, 无接缝 ——
+#           `Reward.cpp:261`(在线发奖) / `:454`(邮件奖励) / `Requirement.cpp:700`(需求消费)
+#           都是 `sCustomCommand->DoCommand(player, itr->command);`
+#   缺陷  : 新架构把这三处改成"回调口 + 依赖注入"(使用点 `Reward.cpp:227-229` / `:411-413`、
+#           `Requirement.cpp:541-543`, 三处都是 `if (!cmd.command.empty() && m_cmdRunner) …`),
+#           但**全仓始终没有任何注册方** ⇒ `m_cmdRunner` 恒为空 ⇒ 三处条件全部短路 ⇒
+#           `_模板_奖励`.`GM命令组` 与 `_模板_需求`.`GM命令组` **配了也不执行, 无日志无提示**。
+#           本文件上方 Requirement 小节的接口清单里早就写了
+#           "`RegisterCmdRunner(执行命令组)` —— Command(序位 11)", 但代码里一直没补
+#           ⇒ 属"文档说该做、代码没做"的静默缺口(与序位 73 那条"接口在、注册方不在"同类)。
+#   修复  : 在 `AddSC_zh_framework_commandscript()` 里注册两个口(两处签名一致, 共用一个 lambda):
+#             `sRew->RegisterCmdRunner(…)` / `sReq->RegisterCmdRunner(…)`
+#           lambda 体 = `sCustomCommand->DoCommand(player, command);`(即"原样转发给命令引擎")。
+#           include 增补 `"Requirement.h"`(`"Reward.h"` 本就在)。
+#           注册点选 `AddSC_*()` 是 B4 起的既定做法(见 `Token.cpp:339-344` / `HonorRankHooks.cpp:81-99`):
+#           脚本装载早于世界初始化 ⇒ 保证任何 `sReq->Check` / `sRew->Rew` 之前执行器已就绪。
+#   影响面: 三个使用点都在"在线玩家 + 有 session"上下文里(`Reward.cpp:416` 的邮件奖励路径同样
+#           紧跟 `receiver->GetSession()->SendAreaTriggerMessage(…)`) ⇒ 不会踩 `DoCommand` 开头的
+#           `if (!player->GetSession()) return;`。
+#           `DoCommand` 内部临时提权 `SEC_CONSOLE` + 把选中目标锁到玩家自己, 执行后均恢复
+#           (`Command.cpp:94` / `:103` / `:122-124`) ⇒ "玩家身份执行 GM 命令"成立且不留副作用。
+#           两个单例都是**懒汉**(首次调用即构造) ⇒ 注册顺序无依赖。
+#   回退  : 删掉 `AddSC_*()` 里新增的三行(两处注册 + lambda)即可 —— 无 SQL、无外部依赖;
+#           回退后行为退回"命令组静默不执行"。
+#   ⚠️ 边界(别误解): 本次只接通**通道**, **不补命令** —— `._add tps` / `._add viptps` 等天赋点命令
+#      当时仍在本文件下面的 inactive 清单里(属 GM 命令批次)。⇒ 现在可用的只是**已迁移的命令**
+#      (`._add token/xp/aura/gob`、`._set …`、`._reset …`、`.learn` 等)。
+#      ★ 推论: 奖励/需求模板里配 `._add tps` 仍会失败(命令不存在) —— 但失败提示不再是静默,
+#      而是 `Command.cpp:118` 的 `SendNotification("命令配置出错:…")`。
+#      ✅ **2026-09-26 更新**: 上段"不补命令"的边界**已解除** —— GM 命令批次已全部落地,
+#         `._add tps` / `._add viptps` / `._set viplevel` 等现在**都存在**了。⇒ 奖励/需求模板里
+#         配这些命令**可以真正执行**; 通道(执行器)与命令(内容)两条线至此**都通**。
+#         详见下方"★ 2026-09-26 GM 命令批次"条。
+#
+# ⚠️ 已知差异 ①(同序位 9): `.reload config` 不重载 `__命令`。
+#
+# ★ 2026-09-19 补记(B5 内部跨模块待办): `._go` 的**第 6 个参数 challengelv 已恢复**。
+#   旧核心 `CustomCommand.cpp:248/292` 是 `char* s_challengelv = strtok(NULL, " ");` +
+#   `player->ChallengeLv = atoi(s_challengelv);`(在 `TeleportTo` **之前**), 而 B1 迁移本文件时
+#   只留到第 5 个参数 `s_diff` ⇒ 第 6 个参数被静默丢弃。
+#   修复: 补回 `s_challengelv = strtok(nullptr, " ")` 并调 base 的中立写入口
+#   `sCF->SetPlayerChallengeLevel(player, uint32(atoi(s_challengelv)))` —— 值的持有者是
+#   mod-zh-instance 的 Challenge(`_pendingLv`), 未注册时**静默跳过**(instance 域被
+#   `-DDISABLED_AC_MODULES` 关掉 = 旧核心"写进一个没人读的字段", 效果同样是空操作)。
+#   ⚠️ 旧核心不判空(`atoi(nullptr)` 是 UB); 这里按本函数既有的 `s_diff` 风格加空值守卫,
+#      少写一个参数 = "不改挑战等级", 与旧核心的意图一致。
+#   影响面: 只有 GM 调试通道; 回退 = 删掉那一行 `if (s_challengelv)` 与 strtok。
+#
+# ==================================================================================================
+# ★ 2026-09-26 GM 命令批次 —— inactive 清单里的 GM 命令**已全部处置完毕** —— 三段式留痕
+# ==================================================================================================
+#   起因: 用户要求"查看 inactive 清单里(属 GM 命令批次)把没有迁移的命令给补上"。
+#
+#   ⚠️ 先纠正清单本身的**过时前提**: 旧清单给这些命令挂的理由是"依赖未迁移模块, 待其迁移后回归"。
+#      B1~B7 收官后该前提**已失效**(被依赖的模块都已 active) ⇒ 真正判据换成
+#      "**值 / 数据的持有者在哪一层**"(即铁律"函数跟着**数据**走")。逐条判定结果如下。
+#
+#   旧行为(旧核心统一形态): 全部 GM 命令挤在**一个**编译单元 `Custom/Command/CustomCommand.cpp`
+#      (表 `:122-235`, handler `:236-2100`), 业务侧直接 `sStatPoints->…` / `sTalisman->…` /
+#      `sVIP->…` —— 跨模块调用靠"同一个 TU 里都能看见"。
+#
+#   缺陷(新架构下的三个不可行点, 不是旧代码的 bug):
+#     ① **分层倒置**: `mod-zh-framework` 比各领域**更低**(证据: 各领域 `#include "Reward.h"` /
+#        `"Requirement.h"`, 方向恒为 领域→framework) ⇒ framework 的 `Command.cpp` **不能**
+#        include `StatPoints.h` / `Talisman.h` / `VIP.h` …(违反"禁止领域→领域 include")。
+#     ② **base 接缝不足**: base(`CommonFunc`)只为**被跨模块读写的旧自定义字段**开了接缝
+#        (积分 / 掉落 / 挑战等级…), 而 `sps` / `rankvalue` / `talismanvalue` / `rune` /
+#        `spiritpower` / `viplevel` 这些**只被自己一个模块碰** ⇒ 给它们各开一条 base 接缝是
+#        净增 API 面、零收益。
+#     ③ **清单本身不全**: 旧 inactive 清单**漏登记**了 `._add skill` 与 `_tele`
+#        (两条在旧核心都存在且可用) —— 只按清单补会漏。
+#     ④ **清单对 `._enchantlua` 的定性是错的**(2026-09-27 复核): 说它"未实现", 实际
+#        旧核心有完整函数体且表项启用 ⇒ 它是**离线数据导出工具**(同 `dbc` / `sql` 类),
+#        不补的理由应是"离线工具 / 产物是客户端插件文件", 不是"没实现"。已在 (c) 段订正。
+#
+#   修复(按"数据持有者"三分):
+#     (a) 值/数据在**本层**(核心原生字段 / base / framework 自己的 `_模板_坐标`)⇒ 补在**本文件**:
+#           `._add tps` / `._add cps` / `._add pos` / `._add inerpos` / `._set acc` / `_tele`
+#         逐条机制说明见 `Command.cpp` 上方"迁移状态说明"与各 handler 注释块, 要点:
+#           * `._add tps`  —— 旧核心 `SetFreeTalentPoints(+n)` + 自加列 `account`/`characters`
+#                             `.extraTalentPoints`; 那两个列在新核心**零命中**。改用核心**原生**
+#                             `m_extraBonusTalentCount`(`AddBonusTalent` + `InitTalentForLevel`,
+#                             `CalculateTalentsPoints()` 已把它算进去 ⇒ 升级/洗点不丢)。
+#                             上限开关口径不变(仍 `ST_EXTRA_TPS`)。**顺带修掉旧缺陷 (a)**:
+#                             `ST_EXTRA_TPS == 0` 时旧代码不拦截 ⇒ `uint32(0 - 已有点数)` 回绕成
+#                             约 42 亿 ⇒ 玩家拿到天文数字天赋点; 现改为"未配上限即拒绝"。
+#           * `._add cps`  —— 同上, 旧自加列 `extraPrimaryTradeSkills` / 自加字段
+#                             `maxPrimaryTradeSkills` 在新核心**零命中**; 改用原生
+#                             `PLAYER_CHARACTER_POINTS2`(`GetFreePrimaryProfessionPoints` /
+#                             `SetFreePrimaryProfessions`), 上限开关仍 `ST_EXTRA_CPS_LIMIT`。
+#                             ⚠️ 见下方 [已知差异 ③]: 该原生字段**不落库** ⇒ 效果仅本会话有效。
+#           * `._add pos`  —— 写 framework 自持的 `_模板_坐标`; 旧核心取 `MAX(坐标ID)+1` 后
+#                             `sCustomCommand->DoCommand(player, ".rl all")` 重载 ⇒ 新核心
+#                             `.rl all` **不重载模块自管表**, 改为直调 `sCustomScript->LoadCoordinates()`。
+#                             ★ 唯一一处**主动加强**: 备注是玩家可控文本, 旧核心 `'%s'` 直拼(潜在注入)
+#                               ⇒ 现先 `WorldDatabase.EscapeString()` 再拼。
+#           * `._add inerpos` —— 旧实现真正干活那行**本来就是注释**(`sEvent->PrintPos`), 只剩
+#                             `.rl all` ⇒ 等价迁移; 三个参数**不再解析**(旧 `atoi(strtok(NULL," "))`
+#                             在参数不足时是 `atoi(nullptr)` = UB, 且结果无消费者)。
+#           * `_tele`      —— 读 framework 自持的坐标表, `sCustomScript->GetCoord` → `TeleportTo`。
+#           * `._set acc`  —— 两个调用点都在 base(`sDataLoader->AddLootPl` + `sCF->SetLootRate`),
+#                             无需新接缝; 旧核心只给**目标**发提示, 照抄。
+#     (b) 值/数据在**某领域** ⇒ 由**该领域自己新注册 CommandScript**(模块私有命令由模块注册,
+#         与 `.cdk` / `._blackmarket` / `.qd` 同款):
+#           `._add sps` / `._reset sps` / `._add rankvalue` / `._add spiritpower` /
+#           `._add maxspiritpower` / `._set maxspiritpower` / `._add talismanvalue` /
+#           `._add rune` / `._add skill` / `._add viptps` / `._set viplevel`
+#               → `mod-zh-chars/src/Command/CharsCommandScript.cpp`(新文件)
+#           `._add items`
+#               → `mod-zh-items/src/Command/ItemsCommandScript.cpp`(新文件)
+#         ★ **关键前提(已逐行核实)**: 这些模块注册的是**同名分类节点** `{ "_add", … }` /
+#           `{ "_set", … }` / `{ "_reset", … }`, 与 framework 的同名节点**不冲突** ——
+#           核心 `ChatCommand.cpp:47-67 ChatCommandNode::LoadCommandsIntoMap()` 用
+#           `std::map::operator[]` 建节点(**已存在就复用**), 而
+#           `ScriptDefines/CommandScript.cpp:22-33 GetChatCommands()` 把各 CommandScript 的表
+#           **顺序拼成一个 vector** ⇒ 子表是**并进去**的, framework 的 `token/xp/aura/gob` 原样保留。
+#           ⚠️ 唯一硬约束: 同一个**叶子**键只能有一处注册 —— `LoadFromBuilder()` 对叶子有
+#              `ASSERT(!_invoker, "Duplicate blank sub-command.")` ⇒ 新增子命令前先全仓 grep
+#              `ChatCommandTable`。本批三张表的键位**互不重叠**(framework: token/xp/aura/gob/
+#              tps/cps/pos/inerpos; chars: sps/rankvalue/spiritpower/…; items: items)。
+#     (c) **不补回**(逐条给了不可表达的理由, 不是"忘了"; 完整清单见 `Command.cpp` 上方 (c) 段):
+#           `._add faker`         —— 假人系统(序位 76)未迁移, 用户明确指示跳过。
+#           `._set prefix/suffix` —— 名字前后缀一族已整体定案"数据照读保留, 永不显示";
+#                                    base 的 `RegisterNameDecorator` 是**零注册方**的假命题。
+#           `dbc` / `sql`         —— 旧核心的**两套离线生成工具**(不是运行时功能):
+#                                    `dbc`(8 子命令)调 `sDBCCreate->Generate*DBC()` 写客户端 `.dbc`;
+#                                    `sql`(7 子命令)调 `sDBCCreate->Generate*Sql()`。
+#                                    属 `MIGRATION_FINAL.md` §6.4 决策点, 且 `sDBCCreate` 不在本批范围。
+#                                    ⚠️ 旧清单写"`._dbc`"是**笔误**, 真实顶层键是 `dbc`(无前缀)。
+#           `_db_clear`           —— 旧实现(`CustomCommand.cpp:665-751`)= `AccountMgr::DeleteAccount`
+#                                    删光**全部账号** + **24 条 `TRUNCATE`**(2 登录库表 + 22 角色库表,
+#                                    含 `challenge` / `character_talisman` / `character_lottery` /
+#                                    `guild*` 等归属尚未在新架构定案的表) ⇒ 既不可表达, 也不该
+#                                    做成一条能被误触的命令。⚠️ 旧清单写"`_dbc_clear`"是**笔误**,
+#                                    真实键是 `_db_clear`(handler 名才叫 `HandleDBClearCommand`)。
+#           `_loot`               —— 依赖旧核心私有自由函数 `AoeLoot(player, 1000.0f)`。
+#           `_vendor`             —— 依赖旧核心自加的 `WorldSession::SendCommandListInventory`
+#                                    (新核心 `grep -rn SendCommandListInventory src/` 零命中)。
+#           `outpos`              —— 依赖 base 已删除的 `OutPos()`(base features.txt:169 定案改用 `LOG_*`)。
+#           `._set morph`         —— 旧实现里 `sMorph->SetMorphId/SetMorphDuration` **本来就是注释**,
+#                                    真正变形逻辑归 `mod-zh-misc`(序位 67)自己那套。
+#           `._enchantlua`        —— ⚠️ **更正(2026-09-27)**: 旧核心**有完整实现且表项启用**
+#                                    (`CustomCommand.cpp:299-326`, 表项 `:230` 未注释) ——
+#                                    把 `SpellItemEnchantment` 全表导出成客户端插件 `GhostPanel` 用的
+#                                    `GhostEnchantData.lua`。属**离线数据导出工具**(与 `dbc` / `sql` 同类),
+#                                    产物是客户端插件文件 ⇒ 本批不补。
+#                                    ⛔ 原写"旧 handler 从未实现"是**错误判断**, 已订正;
+#                                       `Command.cpp` 表里那行 TODO 注释同步加了更正说明。
+#
+#   影响面:
+#     * **无新增 SQL 表**; 唯一 DDL 改动 = `_模板_坐标` 补 `备注` 列(见下方序位 12 小节)。
+#     * 18 条可补命令全部落地; 8 条不补(理由如上)。
+#     * 旧运维脚本**命令名与参数逐字保留**, 不用改。
+#     * ⚠️ 命名陷阱(本次顺带记录): 新核心把旧的**分类** `._reward rewId/ip` 改名为 `._rew`,
+#       而把 `._reward` 复用成**另一个单条命令**(见 `commandTable` 里的 `{ "_reward", … }`)
+#       ⇒ 旧脚本若还写 `._reward rewId`, 会被解析成 `._reward` + 参数 `"rewId"`(atoi → 0)。
+#       本批**不动**该历史命名, 只登记, 供运维迁移时留意。
+#     * ★ 线上/仓库内 SQL 与文档实测引用: 18 条里只有 6 条被引用过
+#       (`._add sps`×8 / `._reset sps`×3 / `._add rankvalue`×2 / `._add tps`×2 /
+#        `._add viptps`×1 / `._set viplevel`×1, 见 `vip_test_seed.sql:143` 等) ⇒ 补齐有实际收益。
+#
+#   回退:
+#     * framework 侧 = 删 `Command.cpp` 里 6 个表项 + 6 个 handler + `SendToTargetAndSelf`。
+#     * chars/items 侧 = 删两个新文件 + 两处 `ScriptLoader.cpp` 的声明与调用。
+#     * SQL 侧 = `_模板_坐标.备注` 列可保留(无害); 若要回退到"6 列"版本则删 CREATE 里的列
+#       与那段幂等 `ALTER`(⚠️ 但 `._add pos` 的 INSERT 依赖它, 回退需同步)。
+#     * 两侧都**无外部依赖**, 回退后行为退回"命令不存在"(打 `### USAGE` 提示, 不再静默)。
+#
+#   ✅ 2026-09-24 更正(沿用): 原文把 `积分(._add token)` / `CDK` / `黑市(._blackmarket)` 列在
+#      inactive 里, 三项都是**文档滞后** —— `._add token` 于 2026-09-24 补回(见上); CDK 随序位 53、
+#      `._blackmarket` 随序位 57 早已由 `mod-zh-economy` **自己注册**(模块私有命令由模块注册)。
+#   ✅ 2026-09-26 起: 本清单**已清空** —— 上列 18 条全部落地(或按 (c) 给出不补理由),
+#      不再有"留待领域模块"的挂起项。若将来再见到本域 inactive 命令, 说明是**新增**的漏项。
+#
+# ⚠️ [已知差异 ③](本次新增, 唯一的"机制不可等价迁移"项):
+#   `._add cps` 的原生字段 `PLAYER_CHARACTER_POINTS2` **不落库** —— 核心在**每次登录**都调
+#   `InitPrimaryProfessions()`(`PlayerStorage.cpp:5150`)把它重置回 `CONFIG_MAX_PRIMARY_TRADE_SKILL`,
+#   全仓对该字段只有 `Player.h:1793-1794` 两个读写口。⇒ 本命令效果**只在本次会话内有效, 重登后消失**。
+#   旧核心因为多了一列 `extraPrimaryTradeSkills` 所以能持久化。**用户已知并接受**该差异
+#   (若要恢复持久化, 需给 chars 域加一列并接管 `InitPrimaryProfessions` —— 属新功能, 不在本批范围)。
+
+# ==================================================================================================
+# 序位 12 Scripts —— `_自定义AI_*` 表驱动事件脚本引擎   ✅ active
+#
+# 文件: src/Scripts/Scripts.{h,cpp}(154+794) / SQL: sql/base/mod_zh_framework_world_scripts.sql(3 表)
+#
+# 旧核心侵入面 -> 落点:
+#   GameObjectScripts.cpp:10  `SELECT … FROM _自定义AI_物体`   (A) ZhFrameworkCustomGameObjectScript::OnGossipHello
+#   GameObjectScripts.cpp:43  `class CustomGameObject : PlayerScript`  (A) 拆入 AllGameObjectScript / 各模块自管
+#   GameObjectScripts.cpp:173 `class KeyStone : public GameObjectScript`  (A) 并入物体动作表
+#   CreatureScripts.cpp:23    `SELECT … FROM _自定义AI_生物`   (A) ZhCustomCreatureScript(AllCreatureScript)
+#   CreatureScripts.cpp:110   `SELECT … FROM _模板_随机技能组`  (C) **未迁**, 见待办 ③
+#   Creature.cpp:710          `sCustomScript->CastRandSpell(this, diff)`(核心文件)  (C) 同上
+#   Event.cpp:467-469         `SELECT … FROM _模板_坐标`        (A) CustomScript::LoadCoordinates
+#   DataLoader.cpp:231        sCustomScript->Load()            (A) ZhFrameworkScripts_WorldScript
+#
+# 挂载方式的**刻意偏离**: 旧核心用 DB `ScriptName` 具名挂载
+#   (`creature_template.ScriptName = 'CustomCreatureScript'` 等), 新架构改为
+#   `AllCreatureScript` / `AllGameObjectScript` **全局子类 + 表里有配置就接管**
+#   ⇒ **不需要** 在 DB 里给生物/物体挂 ScriptName, 老库里的 ScriptName 值会成为
+#      "assigned in the database, but there is no script registered" 的启动警告(见待办 ⑧)。
+#
+# 物体动作(`_自定义AI_物体`): 传送玩家 / 激活或失活 / 释放技能 / 说话 / 召唤。
+#   ⚠️ `物体ID` **负数表示按 GUID 匹配**(取绝对值) —— 兼容旧库, 逐字保留。
+#   ⚠️ `动作参数2` 在"说话"动作里是**说话类型**(1 区域消息 2 区域弹窗 3 两者 4 中央刷屏)。
+#
+# 生物事件(`_自定义AI_生物`): 进入战斗(首次触发延时) / 杀死玩家 / 血量低于 90·75·50·25·10% /
+#   死亡 / 重置 AI; 动作: 释放技能(随机二选一) / 说话(7 种类型) / 激活或失活 / 召唤 /
+#   设定阶段 / 打开或关闭物体 / 随机移动。时间列单位是**秒**(入内存后换算成毫秒)。
+#
+# 共享传送点(`_模板_坐标`): 供"传送 / 召唤"动作复用, 也是 MainFunc 的
+#   `联盟传送坐标ID` / `部落传送坐标ID` 与后续 CustomEvent 的坐标源。
+#   ✅ 2026-09-26: 线上该表**有 7 列**(第 7 列 `备注`, 旧核心 `CustomCommand.cpp:942` 的 `.pos`
+#      命令会 INSERT 它)。本模块原先建表只写 6 列 ⇒ **全新安装缺 `备注`**。
+#      因为本批补回了 `._add pos`(INSERT 里带 `备注`), 若列不存在会触发 `[1054]`
+#      (`ER_BAD_FIELD_ERROR`) ⇒ 核心 `MySQLConnection.cpp:628-635` 直接 `LOG_FATAL` + **`ABORT()`**
+#      ⇒ **开不了服**(不是"优雅降级")。故本批在建表 SQL 里补上该列 + 一段**幂等 `ALTER`**
+#      (`SET @sql = IF(@has_col = 0, 'ALTER TABLE … ADD COLUMN 备注 …', 'DO 0')` + `PREPARE`)。
+#      ⇒ 线上(已有 7 列)走 `DO 0` 空操作, 全新安装走 `ADD COLUMN`, 两种顺序都正确。
+#      ⚠️ SELECT 仍只读 6 列(`Scripts.cpp` 的 `LoadCoordinates`), 与旧核心 `Event.cpp:467` 口径一致。
+#
+# 数据表(世界库, 全部是双分支中文侧 ⇒ 线上真实表名/列名, 沿用、零迁移、不 DROP):
+#   `_自定义AI_物体`(4 列) / `_自定义AI_生物`(10 列) / `_模板_坐标`(7 列, 2026-09-26 起补全)。
+#   英文侧 `_ai_gameobject` / `_ai_creature` / `_position` 不迁移。
+#   ✅ 2026-09-18 逐列比对: 三张表列名**全部与旧核心中文分支一致**(无需修复)。
+#   ❌ `_模板_随机技能组`(旧英文名 `_ai_random_spell_group`)**未建表、未迁移** —— 见待办 ③。
+#
+# ⚠️ 已知差异 ①(同序位 9): `.reload config` 不重载本域三表。
+# ⚠️ 已知差异 ②: 物体/生物脚本不再需要 DB `ScriptName` 具名挂载(见上"刻意偏离")。
+
+# ==================================================================================================
+# 序位 13 MainFunc —— `__主功能配置` 菜单枢纽   ✅ active
+#
+# 文件: src/MainFunc/MainFunc.{h,cpp}(181+817) / SQL: sql/base/mod_zh_framework_world_mainfunc.sql(表 `__主功能配置` 15 列)
+#
+# 旧核心侵入面 -> 落点:
+#   MainFunc.cpp:44-48  双表名分支 `CONFIG_ZHCN_DB ? "…FROM __主功能配置" : "…FROM _function"`  (A) 固定取中文分支
+#   MainFunc.cpp:613    `class Func_ItemScript : public ItemScript`        (A)(e) AllItemScript 全局接管
+#   MainFunc.cpp:651    `class Func_CreatureScript : public CreatureScript`(A)(e) AllCreatureScript 全局接管
+#   MainFunc.cpp:692    `class Func_GameObjectScript : public GameObjectScript` (A)(e) AllGameObjectScript
+#   MainFunc.cpp:731    `class Func_PlayerScript : PlayerScript`           (A) 由 framework 侧自管
+#   MainFunc.cpp:741    `AddSC_MainFunc()`                                 (A) AddSC_zh_framework_mainfunc()
+#   DataLoader.cpp:236  sMF->Load()                                        (A) ZhFrameworkMainFunc_WorldScript
+#   ⚠️ 旧核心 `src/server/game/**` 里 `sMF->` **0 处** —— 菜单入口全部靠 DB `ScriptName` 挂载。
+#
+# 数据驱动: 单表查询 `__主功能配置`(15 列), 排序 `上级菜单ID` + `菜单ID` 升序。
+#
+# ★ 注册表(替代旧版 `switch` 直调 `sHR` / `sVIP` / `sQuestMod` / …):
+#   `RegisterHandler(MFTypes, MFHandler)`          —— 按"功能选择"分发(整功能接管)
+#   `RegisterSender(uint32 sender, MFSenderHandler)` —— 模块自建**子菜单**(如军衔升级树)的翻页/回执
+#   `RegisterCodeSender(uint32 sender, MFCodeHandler)` —— **输入框(code)分支**(序位 37 新增, 见下)
+#   `HasGossipData(Object*)`                       —— 供 All* 脚本判断"这个载体是否归我管"
+#
+# ★ 输入框(code)注册表(序位 37 引入, 跨模块改动): 旧核心的输入框回执是三个载体各写一遍
+#   `if (sRecruit->RecruitFriend(player, sender, code)) return;` 式直调; 新架构改为按 sender 注册。
+#   `DoActionCode` 与 `DoAction` 平级, 走独立的 `m_codeSenders` 表;
+#   **未注册的 sender 保持原行为**(三个 `All*Script::On*GossipSelectCode` 仍只 `ClearGossipMenuFor`)。
+#   ⇒ 对既有模块零影响(序位 37 落地时已回归: framework 校验结果与改动前完全相同)。
+#   MFTypes 里 `MF_RECRUIT` 已存在(`MainFunc.h:43`), `Load()` 里 `功能选择 == "招募"` 映射到它。
+#
+# 内建功能(无需注册, 框架内直接回归): 角色改名 / 改种族 / 改阵营 / 改外观 / 重置天赋 /
+#   武器技能全满 / 解锁副本 / 重置日常 / 绑定炉石点 / 传送炉石点 / 治疗 / 银行 / 邮箱 /
+#   脱战(**带开关与冷却**, 见 `m_stopCombatCooldown`)。
+#
+# 保留的旧核心既有行为:
+#   - 菜单**按 `上级菜单ID` 递归**, `0` = 顶层; 同一载体可有多个顶层菜单;
+#   - `类型` 空 = 按"全息判定"(Item / NPC / GameObject 都试), `阵营` 空 = 不限;
+#   - `需求模板ID` / `奖励模板ID` 为 0 表示无; 需求在**打开菜单时**校验, 奖励在**点击时**发放;
+#   - `GM命令组` 在**进入该菜单时**执行(`#` 分隔);
+#   - `弹窗文本` 非空则打开菜单时弹一次 box。
+#
+# 数据表: 世界库 `__主功能配置`(15 列) —— 双分支中文侧 ⇒ 线上真实表名/列名, 沿用、零迁移、不 DROP。
+#   英文侧 `_function` 不迁移。
+#
+# ---- 修复的旧核心缺陷(三段式) ----
+#   (b) **5 处列名写错 ⇒ 整个菜单体系开服即失效**:
+#       旧行为: 旧核心 `MainFunc.cpp:44-48` 中文分支的列名依次是
+#               `生物物品或物体ID` / `菜单ID` / `上级菜单ID` / `GM命令组` / `需求模板ID` /
+#               `奖励模板ID` / `小图标ID` / `大图标` / `菜单文本` / `联盟传送坐标ID` /
+#               `部落传送坐标ID` / `类型` / `阵营` / `功能选择` / `弹窗文本`。
+#       缺陷  : 本模块迁移时把其中 5 个"顺手改写"了:
+#                 生物物品或物体ID → 载体ID       GM命令组 → 命令组
+#                 小图标ID        → 小图标         联盟传送坐标ID → 联盟坐标ID
+#                 部落传送坐标ID  → 部落坐标ID
+#               线上 `__主功能配置` 已存在 ⇒ `CREATE TABLE IF NOT EXISTS` 是**空操作**、列名不会变
+#               ⇒ 开服 `Load()` 直接 `Unknown column '载体ID' in 'field list'`,
+#               **所有玩法的菜单入口(整条 MainFunc 体系)全部加载失败**。
+#       修复  : 代码与建表统一回到旧核心中文分支的**原列名**(MainFunc.cpp:100-101 + SQL)。
+#               C++ 侧结构体成员名(`Entry` / `Command` / `SmallIcon` / `PosA` / `PosH`)保持不变。
+#       影响面: 修正后才与线上一致; 对"从零新建表"的场景无差别。
+#       回退  : 把 5 个列名改回简写(会重新读不到线上表)。
+#       ⚠️ 与 (a) 是同一类错误(猜列名), 只是 (b) 的影响面是**全站级**。
+#
+# ⚠️ 刻意偏离 (e): 旧核心按 DB `ScriptName` 具名挂载(`Func_ItemScript` / `Func_CreatureScript` /
+#   `Func_GameObjectScript`), 新架构改为 `AllItemScript` / `AllCreatureScript` / `AllGameObjectScript`
+#   全局子类 + `HasGossipData()` 自动判定 ⇒ 配置过 `__主功能配置` 的实体**自动接管**。
+#   影响面: 不需要在 DB 里挂 ScriptName; 老库里的 `Func_*` ScriptName 会成为启动警告(见待办 ⑧)。
+#
+# ⚠️ 已知差异 ①(同序位 9): `.reload config` 不重载 `__主功能配置`。
+
+# ==================================================================================================
+# 序位 14 GCAddon —— GC 客户端协议枢纽   ✅ active
+#
+# 文件: src/GCAddon/GCAddon.{h,cpp}(95+574) / **无自管表**(纯协议)
+#
+# 旧核心侵入面 -> 落点:
+#   ChatHandler.cpp:366(核心文件) `if (lang == LANG_ADDON && sGCAddon->OnRecv(sender, msg))`  (A)★
+#       新落点: `PlayerScript::OnPlayerBeforeSendChatMessage(Player*, uint32& type, uint32& lang,
+#                std::string& msg)`(GCAddon.cpp:560, 核心触发点 ChatHandler.cpp:364)
+#       `msg` 是**非 const 引用** ⇒ 命中已注册 opcode 时 `msg.clear()` 把消息消费掉,
+#       与旧核心"直接 return、不进聊天广播"语义一致。
+#   GCAddon.cpp:672 `class GCAddonPlayerScript : PlayerScript`  (A) GCAddonPlayerScript
+#   GCAddon.cpp:683 `AddSC_GCAddon()`                            (A) AddSC_zh_framework_gcaddon()
+#   另有 4 处**核心文件里的下行包**(未迁, 见待办 ⑥):
+#       World.cpp:3600  `GC_S_NAME_UPDATE`      Player.cpp:2359/2368/2397 `GC_S_LUCKDRAW*`
+#       Player.cpp:29077 `GC_S_DAYLIMIT`
+#   ⚠️ 2026-09-20 跨批清账**补记**(性质与上面 4 处不同, 见待办 ⑥ 末):
+#      本模块自身还**漏迁了 2 个 opcode** —— 旧 `GCAddon.cpp:370-372` 的上行 `GC_C_ITEMENTRY`
+#      与 `:1027-1052` 的下行 `GC_S_ITEMENTRY`(物品详情面板)。它们**不在核心文件里**,
+#      是 GCAddon 自己的函数(`SendItemEntryData`)没搬过来 ⇒ 不属"核心改动", 属**漏迁**。
+#
+# 协议格式(逐字保留): 客户端以 `LANG_ADDON` 聊天上行, 首词是 opcode
+#   (`"GC_C_TRANSMOG"` 之类), 后续按空格/`\t` 分段; 服务端以 LANG_ADDON whisper 下行
+#   `"opcode\t数据"`(`SendPacketTo`)。
+#
+# ★ 注册表(三张):
+#   `RegisterHandler(opcode, GCAddonHandler)`    上行: 按 opcode 分发, 返回 true = 已消费
+#   `RegisterDataSender(name, GCDataSender)`     下行: 客户端 `GC_C_RELOAD` 时**逐段补发全量**
+#   `RegisterTokenDataSender(GCDataSender)`      积分段(经济模块注册后可用)
+#   框架内置: 3 个 opcode(`GC_C_RELOAD` / `GC_C_CHECK_REQ_POP` / `GC_C_CHECK_REQ_PANEL`)
+#   + 2 个内置数据段(Req / Rew, 数据源在本模块的 `sReq` / `sRew`)。
+#   ⚠️ `GC_C_RELOAD` 的**全量刷新**是各领域模块的落点: 序位 41 VIP 负责统一注册 `GC_S_CHAR` 数据段。
+#
+# 工具函数(供各模块解析/构造协议串): `SplitStr` / `GetStrByIndex` / `GetItemEntry` /
+#   `GetItemLink` / `GetItemIcon`。
+#   ⚠️ **客户端可控下标越界读的红线**(全项目级教训): 协议串 `SplitStr` 后直接取第 N 段,
+#      段数不足即越界读 `std::string` 内部指针 ⇒ **玩家可主动触发的崩服**。
+#      调用方必须用"越界返回空串/0"的取值助手, 不要裸 `vec[N]`。
+#
+# 保留的旧核心既有行为:
+#   - 只处理 `lang == LANG_ADDON`, 其它语言通道一律不动(与 mod-zh-base 的聊天屏蔽词
+#     "只处理非 addon"正好互补);
+#   - opcode 未命中时**返回 false**, 消息继续走正常聊天广播(旧核心行为);
+#   - `SendPacketTo` 用 whisper 形式而非自定义 opcode(不改核心)。
+#
+# ⚠️ 已知差异 ③: 旧核心把 4 处**下行包**直接写在核心文件里(`World.cpp` / `Player.cpp`),
+#   属"核心改动"。新架构下这些包必须由**持有该状态的领域模块**在合适的钩子里自行发送
+#   ⇒ 在对应模块迁移前, 这 4 个包**不会下发**(客户端表现为对应 UI 不刷新)。
+#   逐条见待办 ⑥。**这是本域最大的已知缺口。**
+#   ⚠️ 2026-09-20 追加: 除上面这 4 处, 本模块**自身**还漏迁了上行 `GC_C_ITEMENTRY` /
+#   下行 `GC_S_ITEMENTRY`(旧 `GCAddon.cpp:370-372` + `:1027-1052`, 函数 `SendItemEntryData`)。
+#   性质**不同**(不是"核心改动", 而是漏搬自己的函数), 但后果同类: 客户端收不到包。
+#   一并见待办 ⑥ 末。
+#
+# ⚠️ 已知差异 ④: 无自管表 ⇒ 无 `.reload config` 差异(本序位不受已知差异 ① 影响)。
+
+# ==================================================================================================
+# 待办 / 欠账(2026-09-18)
+# ==================================================================================================
+#
+# ① ✅ 已处理: 14 处 `DROP TABLE IF EXISTS` —— 全部在 B0(7)+B1(7) 的 8 份 SQL 里, 已**全部移除**。
+#      判据(CONVENTIONS §3): 这些表全是**线上存量表**(中文表名 = 线上真实表名, 有运营数据),
+#      运维若按"先导 dump、后跑模块 SQL"的顺序执行, DROP 会把配置**整表抹掉**。
+#      留痕: 每份 SQL 头部加了说明块。影响面: 全新安装 / 线上已存在两种情况行为**完全不变**。
+#
+# ② ✅ 已处理(2026-09-18): **3 处"猜列名 / 漏迁移块"缺陷** —— 修复 (a) `_模板_需求`.`竞技场点数`、
+#      修复 (b) `__主功能配置` 的 5 个列名、修复 (c) `__命令` 缺失的改名型迁移块。
+#      三者都会导致**开服即功能全失**(前两条报 `Unknown column`、第三条静默读空)。
+#      ⚠️ 这三条都是"文档核对时顺手发现的", 说明**B0/B1 落地时没有做 CONVENTIONS §4.0 的
+#         "回旧核心源码逐字核对列名"这一步**。后续批次(B5~B9)收尾必须补上这一步:
+#         `python3 apps/verify_module.py <模块>` 只核对"C++ SELECT 列序 ↔ **本模块建表**列序",
+#         **不核对"本模块建表列名 ↔ 线上真实列名"** —— 两者不一致时它检测不出来。
+#
+# ③ ❌ **`_模板_随机技能组`(随机技能组)整块未迁** —— 旧核心 `Scripts/CreatureScripts.cpp:110`
+#      读该表(旧英文名 `_ai_random_spell_group`), 配合 `Creature.cpp:710` 的
+#      `sCustomScript->CastRandSpell(this, diff)`(核心文件)。
+#      未迁的原因(已记在 `Scripts.h:17-22`): 依赖旧核心在 `Creature` 上自定义的
+#      `RandSpellGroupId` / `RandSpellTimer` 字段, 新核心无对应成员。
+#      落点建议: 用"AI 内存成员"方式(模块自管 `unordered_map<ObjectGuid, RandSpellState>` +
+#      `AllCreatureScript` 的 `OnCreatureEnterCombat` / `OnCreatureUpdate` 钩子)补回。
+#      ⚠️ 这是**功能缺失**而非行为差异: 线上所有配了随机技能组的怪会**不再随机放技能**。
+#      **需运营确认线上该表是否有数据**; 有数据则必须补。
+#
+# ④ ❌ **`Scripts/SpellScripts.cpp`(1373 行)整块未迁** —— 旧核心 `ScriptLoader.cpp:936`
+#      有 `AddSC_SpellScripts()`, 即**旧核心是编译并注册的**。文件里有 14+ 个脚本:
+#        法术脚本: `spell_dmg_target` / `spell_dmg_maxhealth_pct` / `spell_dmg_health_pct` /
+#                  `spell_dmg_los_health_pct` / `spell_heal_maxhealth_pct` / `spell_heal_health_pct` /
+#                  `spell_heal_los_health_pct` / `spell_dest_dest` / `spell_liangqiping` /
+#                  `spell_liangyihuan` / `spell_leihuogong` / `spell_item_socket`(×2 同名类)
+#        光环脚本: `spell_speed_des` / `spell_absorb_max_hp_pct_damage`
+#        生物脚本: `zhenfa_leiyun_trigger` / `zhenfa_xuanguang_trigger` / `CircleTrigger`(阵法触发)
+#      ⚠️ **本仓(新核心 `data/` 与 `xiaohuaiazcore/data/`)里搜不到这些名字的任何引用**,
+#         即 `spell_script_names` 的挂载行**只存在于线上库**、未进版本库 ⇒ **无法从仓库判断
+#         线上是否真在用**。
+#      落点建议: 按 `RegisterSpellScript(类名)` 新语法迁入 `src/Scripts/`, **类名必须保持不变**
+#         (`RegisterSpellScript` 用类名字符串作注册名, DB `spell_script_names` 才不用改)。
+#      **需运营确认**; 若线上在用, 这一条与 ③ 合起来就是 Scripts 域最重的欠账。
+#
+# ⑤ ❌ **需求/奖励的 4 类核心调用点未迁**(侵入面总表里标 (C) 的条目):
+#        `DungeonFinding/LFGMgr.cpp:2116`  随机副本打完发奖 `sRew->Rew(player, rewId)`
+#        `Battlegrounds/Battleground.cpp:1018/1020/1023`  战场结束发奖(`sSwitch->GetValueByIndex(sT_BG_REW, n)`)
+#        `Entities/Player/Player.cpp:2230`  泡点(在线时长奖励)
+#        `Entities/Unit/Unit.cpp:876` + `Entities/Creature/Creature.cpp:2972`  `sRew->FindCreatureDamageSend(entry)`
+#      性质: 这些都是"**核心文件里直调框架**"的位置, 零核心改动下必须找钩子接。
+#      前两条候选钩子: 战场/副本结算钩子(B3 已用过 `BattlegroundScript` 一族, 可复用);
+#      泡点属 VIP 域(序位 41); `FindCreatureDamageSend` 需要先确认对应玩法模块是否已迁。
+#      ⚠️ 在补齐前, **战场/随机副本的结束奖励不会发放** —— 这是玩家可感知的缺失, 优先级高。
+#
+# ⑥ ❌ **GCAddon 的 4 处核心文件下行包未迁**(见序位 14 已知差异 ③):
+#        `World.cpp:3600`  `GC_S_NAME_UPDATE`(角色名更新) —— ✅ **已关闭**(2026-09-21):
+#          该包的**唯一发送方**是 `World::UpdateNamePrefixSuffix()`(旧 `World.cpp:3593-3601`),
+#          调用方只有 CharNameMod / PvP / Rank 三处; 而"名字前后缀"机制在新核心**不可表达**
+#          (字段/方法/两列全无, 名字查询无钩子), 其持有者 B8 序位 73 `CharNameMod` 已
+#          **定案不迁移**(见 MIGRATION_PROGRESS.md §11.32) ⇒ **没有发送方, 就没有要补发的包**。
+#          不要再去找落点。
+#        `Player.cpp:2359/2368/2397` `GC_S_LUCKDRAW_V3` / `GC_S_LUCKDRAW_STOP`(幸运抽奖)
+#        `Player.cpp:29077` `GC_S_DAYLIMIT`(每日上限 → 疑似序位 20 ItemMod)
+#      落点: 由持有该状态的领域模块在合适钩子里 `sGCAddon->SendPacketTo(...)`。
+#      ⚠️ 在补齐前, 对应客户端 UI **不会刷新**(数据本身可能已正确)。
+#   ⑥-b ✅ **本模块自身漏迁的 2 个 opcode —— 已补齐**(2026-09-20 补录 / 同日落地):
+#        上行 `GC_C_ITEMENTRY` —— 旧 `GCAddon.cpp:370-373`(收到后转 `SendItemEntryData`)。
+#        下行 `GC_S_ITEMENTRY` —— 旧 `GCAddon.cpp:1027-1052 SendItemEntryData()`, 读
+#          `UIItemEntryMap`(`:1029`)拼 16 个 `^` 分隔字段下发(含 `recoveryRewId`)。
+#        ✅ 落点: `mod-zh-items` 的 `AddSC_zh_items_itemmod()` 里
+#          `sGCAddon->RegisterHandler("GC_C_ITEMENTRY", …)` + 新增
+#          `ItemMod::SendItemEntryData(player, entry)`(逐字复刻那 16 个字段, 未命中则不发包)。
+#        ⚠️ **落点为什么在 mod-zh-items 而不在本模块**: 数据源 `UIItemEntryMap` 属该域(旧核心
+#          把数据放在 ItemMod、函数却放在 GCAddon)。若把函数留在 GCAddon, 就得
+#          `#include "ItemMod.h"` = 新的"领域→领域"include(违红线) ⇒ 由**数据持有者**实现,
+#          本模块只提供 `RegisterHandler` 接缝。同理, 上行分发由 `m_handlers.find(opcode)`
+#          精确匹配(旧 `IsOpcode` 本身就是 `strcmp == 0`) ⇒ 与旧 if/else 链语义等价。
+#        ✅ `recoveryRewId` 那一位**已接线**(2026-09-20 同日第二段): 走 base 的中立接缝
+#          **(9)**(`sCF->RegisterRecoveryRewIdProvider` / `sCF->GetRecoveryRewId`, 见
+#          `mod-zh-base/src/CommonFunc/CommonFunc.h` 上方 (9)) —— 经济域的 `Recovery` 注册实现,
+#          `mod-zh-items` 的 `ItemMod::SendItemEntryData()` **运行时现查**。
+#          ⇒ **16 段全部有值**。⚠️ 顺带修掉一处旧核心缺陷(`recoveryRewId = iter->first` 自引用
+#          ⇒ 改为 `RecoveryTemplate::rewid`); B2 预留的 push 注入口 `RegisterRecoveryEntries`
+#          **已删除**。逐条见 `mod-zh-items/features.txt` 的 [跨批清账] ②④。
+#        ⚠️ 原不实注释: `mod-zh-items/src/ItemMod/ItemMod.cpp` 曾写"旧核心该表只写不读, 属保留性
+#          死代码" —— **已于 2026-09-20 更正**。**正是这句不实注释导致本项没被列进"未迁清单"。**
+#        ⚠️ 定性(不变): 上面 4 处是"旧核心把包写进了核心文件"(迁移时无处安放); 本项是**漏搬
+#          自己的函数** —— 不属核心改动, 纯粹是漏了。二者后果同类: 客户端收不到包。
+#
+# ⑦ 旧 Command 的命令集里**留待领域模块补回**的部分(不算缺陷, 属分批): VIP / 斗气 /
+#      灵力 / 法宝 / 符文 / 排行相关 `._add sps/tps/...`、DBC 动态扩表(`._dbc`)、
+#      `_dbc_clear` / `_loot`。对应模块迁移后按 `ChatCommandTable` 语法补。
+#      ✅ 2026-09-24: `积分(._add token)` 已补回(见序位 11 的三段式留痕); `CDK` / `黑市`
+#         已随序位 53 / 57 由 economy 注册 —— 本项此前把这三者一并列为"待补", 是文档滞后。
+#      ✅ 2026-09-26 **本项已清账**: GM 命令批次(inactive 清单)全部处置完毕 ——
+#         18 条补回(6 条在 framework `Command.cpp`, 12 条由 chars/items 各自注册),
+#         8 条按"不可表达"给出理由(`._add faker` / `._set prefix/suffix` / `._dbc <8>` /
+#         `_dbc_clear` / `_loot` / `_vendor` / `outpos` / `._set morph` / `._enchantlua`)。
+#         完整三段式见序位 11 的"★ 2026-09-26 GM 命令批次"条。⇒ 本域**不再有**挂起命令项。
+#
+# ⑧ ⚠️ **运维注意: DB 里的旧 `ScriptName` 需要清理**。序位 12/13 的"刻意偏离"把具名挂载改成了
+#      全局 `All*Script` 自动接管 ⇒ 老库 `creature_template.ScriptName` / `gameobject_template`
+#      / `item_template` 里残留的 `Func_CreatureScript` / `CustomCreatureScript` / `Func_ItemScript`
+#      等值, 在新核心里**找不到同名脚本**, 开服会打一批
+#      "Script named '...' is assigned in the database, but there is no script registered for it"。
+#      不影响功能(新机制不看 ScriptName), 但**会淹没启动日志**。建议运营一次性清掉。
+#
+# ⑨ 风格欠账(verify_module.py 第 [1] 项, 2026-09-18 实测 **85 处**):
+#      `Reward.h` 6 行长行 + `Reward.cpp` 7 行长行 + `Command.cpp` 9 行长行 + `Command.h` 等
+#      多文件"末尾缺换行"。⚠️ **CI 不检查这两项** —— `.github/workflows/codestyle.yml` 只跑
+#      `apps/codestyle/codestyle-cpp.py`, 该脚本实测通过。120 列与"末尾换行"是
+#      `apps/verify_module.py` 的**自加检查**; B2/B3/B4 已全部满足 ⇒ 本域属**一致性问题**而非阻塞。
+#      修法: 纯机械(逗号处折行 + 补 `\n`), 无编译风险, 建议与"开服冒烟"同批做。
+#      ✅ 2026-09-26 复核: 本批新增的 6 个 handler + `SendToTargetAndSelf` **未新增任何长行**
+#         (已逐行核对, `Command.cpp` 那 9 行长行全部落在既有代码区, 与本次改动无关)。
+#         ⚠️ 当前实测为 **84 处**(2026-09-26; 2026-09-18 时为 85) —— 差额 1 处来自**本次改动之前**
+#         的某次修正, 与本批无关; 本批的净贡献 = **0**。
+#
+# ⑩ 未编译验证 / 未开服冒烟(全批次共性欠账)。
+#
+# ⑪ 已知差异汇总: ①`.reload config` 不重载本域 6 张表(全序位) ③GCAddon 4 处下行包未迁(序位 14)
+#      ④GCAddon 无自管表(序位 14)。另有 2 条**刻意偏离**: Scripts/MainFunc 改为全局 All* 自动挂载
+#      (序位 12/13)、输入框回执改为 `RegisterCodeSender` 注册(序位 13, 序位 37 引入)。
+#      其中**只有 ① 与 ③ 会影响线上可感知行为**(改配置需重启 / 对应 UI 不刷新)。
+#      ✅ ⑥-b(`GC_C_ITEMENTRY` / `GC_S_ITEMENTRY` 漏迁)已于 2026-09-20 补齐 ⇒ 已从本表移除。
+#      ⚠️ 关于 ①(2026-09-28 更新): 本域**已恢复** `.reload config` 热重载 —— 见文末
+#      "★★ 2026-09-28 批次"。(原理由"`SwitchVec` 是裸全局、被地图线程读"已由 base 的双缓冲方案解决。)
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次: 零核心改动恢复热重载 + **装载时机严重 bug 修复**
+# --------------------------------------------------------------------------------------------------
+# 勘察报告: 仓库根 `HOT_RELOAD_PLAN.md`(§2 为时序 bug)。统一方案同 base —— "原子换指针 +
+#   旧表永不释放"的 RCU-lite 双缓冲(读者零阻塞、零调用方改动), 见 base/features.txt 批次说明。
+# --------------------------------------------------------------------------------------------------
+# 【★★ 序位 9 / 10 装载时机 bug —— 此前全项目无人察觉】
+#   旧行为: `Req::Load()` / `Reward::Load()` 挂 `OnLoadCustomDatabaseTable`(World.cpp:376),
+#           而二者的**装载循环内就有依赖过滤**:
+#             Requirement.cpp:113 `GetSpellInfo()`       → SpellDataVec  (SpellInfo    在 :402 才就绪)
+#             Requirement.cpp:121 `GetQuestTemplate()`   → QuestDataVec  (Quest        在 :609 才就绪)
+#             Requirement.cpp:129 `sAchievementStore`    → AchieveDataVec(DBC          在 :380 才就绪)
+#             Reward.cpp:66       `GetSpellInfo()`       → SpellDataVec
+#             Reward.cpp:89       `GetItemTemplate()`   → ItemDataVec   (ItemTemplate 在 :525 才就绪)
+#           ⇒ 在 :376 时刻上述 API **全部返回 nullptr** ⇒ 五个 vector **恒为空**。
+#   后果(静默失效, 不崩服):
+#     ① 技能/任务/成就三类前置条件**完全失效** —— `CheckSpell`/`CheckQuest`/`CheckAchieve`
+#        开头都是 `if (vec.empty()) return true;`(Requirement.cpp:805/848/889) ⇒ **空 = 恒"满足"**;
+#     ② 奖励**不发物品、不学技能** —— `Reward::Rew()` 遍历 `ItemDataVec`/`SpellDataVec`
+#        (Reward.cpp:197/201) ⇒ 空则静默跳过; 而 Reward 是**全部玩法模块的发奖中枢**。
+#   修复: 装载体**移动**到 `WORLDHOOK_ON_BEFORE_WORLD_INITIALIZED`(World.cpp:1018, 晚于全部依赖)。
+#         与序位 36 Talisman 是**同一个 bug 的另外两处**(见 TalismanHooks.cpp「刻意偏离 (a)」),
+#         只是当年迁移时未察觉 —— 它挂在 :376, 比 Talisman 的 :297 晚, 但仍早于全部依赖。
+#   影响面: 从"这三类前置条件与全部发奖都是死的"变为**正常工作**。**本批次最重要的一项。**
+#   回退: 改回 `OnLoadCustomDatabaseTable`(不推荐 —— 会复现静默失效)。
+#   ⚠️ 纪律: **不能两个钩子都实现**(会双跑); 装载体是"移动", 不是"新增"。
+#   ⚠️ 只移 Req / Reward 两个: `Command` / `Scripts` / `MainFunc` 的 `Load()` 只读各自表的配置列,
+#      **无任何核心依赖过滤** ⇒ 保持 `:376` 的常规落点。
+# --------------------------------------------------------------------------------------------------
+# 【热重载: 五个装载体全部补齐】(逐项: 旧行为 → 改动 → 影响面 + 回退)
+#   (1) 序位 9 Requirement(`_模板_需求`)
+#       旧行为: `.reload config` 不刷新; `ReqMap` 是文件级裸全局(且以 `extern` 导出)。
+#       改动: ① `ReqMap` 收为 `Requirement.cpp` 匿名命名空间的 `std::atomic<ReqTable*>` + 墓地,
+#                `.h` 的 `extern` 声明删除;
+#             ② **11 个读者函数各加一行局部遮蔽** `ReqTable const& ReqMap = ReqTableRef();`
+#                —— 函数体其余代码**零改动**; "每函数只取一次引用"保证 `find`/`end` 指向同一张表;
+#             ③ 主路径 `OnBeforeWorldInitialized` + 手工重载 `OnAfterConfigLoad(reload)`。
+#       影响面: 运行期 reload 时依赖早已就绪 ⇒ 与主路径同样的过滤结果, **不会空载**。
+#               读者含**地图线程**(CreatureMod/AntiFarm/Gift/SpellMod/CharMod), 双缓冲下零阻塞;
+#               旧表永不释放 ⇒ 读者手上的 `iter` 跨越 swap 依然有效。
+#       回退: 去掉 `OnAfterConfigLoad` 分支。
+#   (2) 序位 10 Reward(`_模板_奖励`)—— 同 (1), 5 个读者函数; 另把 2 处
+#       `::iterator` 修正为 `::const_iterator`(读者本就只读, 而现表是 const 引用)。
+#   (3) 序位 11 Command(`__命令`)
+#       旧行为: `.reload config` 不刷新; `m_commands` 是类私有成员(无同步)。
+#       改动: `m_commands` 加 `std::mutex _commandMutex`; `Load()` 加锁; `DoCommandByID()`
+#             改为"**锁内只查 ID + 拷一条命令字符串, 锁外执行**" —— 因为 `DoCommand()` 会回调
+#             核心(CastStop / 聊天派发 / 掉落), 持锁执行会把 reload 与整条命令链串在一起。
+#       影响面: 读者仅 2 处, 均世界线程。行为与旧写法等价(旧代码把空串也交给 `DoCommand`,
+#               由其内部 `if (command.empty()) return;` 兜住; 新写法提前 return, 效果相同)。
+#       回退: 去掉 `OnAfterConfigLoad` 分支。
+#   (4) 序位 12 Scripts(`_自定义AI_物体` / `_自定义AI_生物` / `_模板_坐标`)—— 一次重载三张表
+#       旧行为: `.reload config` 不刷新; 三个容器均为类私有成员(无同步)。
+#       改动: ① `_模板_坐标` → `coordMap` 加 `mutable std::mutex _coordMutex`
+#                (读者 `GetCoord()` 是 const 且**返回拷贝** `out = itr->second`,
+#                 临界区只有"查一次 + 拷一份", 调用点零改动);
+#             ② `_自定义AI_物体` / `_自定义AI_生物` → 各用"原子指针 + 墓地";
+#                **访问器保持返回 const 引用**(不是拷贝) —— 实测两个调用点
+#                (`Scripts.cpp:383` 物体 / `:540` 生物)**都只做"遍历 + 拷贝"**(生物侧拷进 AI
+#                自己的 `ActionView`), 不跨语句持有引用 ⇒ 无需改成返回拷贝, 否则
+#                `GetCreatureAI` 每次刷怪都要拷贝整张表;
+#             ③ `HasCreatureScript()` 改走访问器;
+#             ④ `OnAfterConfigLoad(reload)` 分支。
+#       影响面: 三张表均可热重载。⚠️ 时机: 本表必须早于 `World.cpp:1020` 的网格预加载
+#               (它会经 `GetCreatureAI` 读 `_自定义AI_生物`) —— 主路径挂 `:376` ✅。
+#       回退: 去掉 `OnAfterConfigLoad` 分支。
+#   (5) 序位 13 MainFunc(`__主功能配置`)
+#       旧行为: `.reload config` 不刷新; `MainFuncVec` 是 `extern` 裸全局。
+#       改动: ① 用**文件级** `std::mutex g_mainFuncMutex`(而非类私有成员 —— 因为
+#                `GetPreMenu` / `HasNextMenu` 是本文件 static 自由函数, 访问不到私有成员);
+#             ② `Load()` / `GetPreMenu()` / `HasNextMenu()` / `GetExtraData()` / `HasGossipData()`
+#                各自加锁(这 4 个读者只读遍历、**不回调核心** ⇒ 可持锁);
+#             ③ `AddGossip()` 改为"**锁内快照本载体本上级菜单的条目 → 锁外遍历**"
+#                —— 循环体会回调核心(`AddGossipItemFor` / `sReq->Notice` / `sReq->Golds`);
+#             ④ `OnAfterConfigLoad(reload)` 分支。
+#       影响面: 实测 `MainFuncVec` **无本模块之外的读者**; 锁序纪律 —— 本锁只保护
+#               `MainFuncVec`, 且所有回调都在锁外 ⇒ 不与其它模块的锁嵌套, **无死锁风险**。
+#               已核实 `AddGossip` 体内**不调用** `GetPreMenu`/`HasNextMenu`/`GetExtraData`/
+#               `HasGossipData` ⇒ 无递归取锁。
+#       回退: 去掉 `OnAfterConfigLoad` 分支。
+# --------------------------------------------------------------------------------------------------
+# ⚠️ 纪律(本批次遵守): reload 分支**只重跑 `Load()`**, 绝不重跑 `RegisterProviders()` /
+#    `RegisterHandler` —— 那些注册进的是单例注册表, 重跑 = 重复注册。
+# ==================================================================================================
+
+# --------------------------------------------------------------------------------------------------
+# ★ 2026-09-28 收尾复测(本批次改动全部完成后)
+# --------------------------------------------------------------------------------------------------
+#   `verify_module.py modules/mod-zh-framework` 七项结果:
+#     [2] include 可解析 / [3] ScriptLoader 三方一致 / [4] 钩子 enabledHooks /
+#     [5] 头文件声明<->定义 / [6] SQL 列序 / [7] 类型 —— **全部 0 问题**。
+#     [1] 风格: **83 处**(上方 ⑨ 记为 84 —— 复测少 1, 仍为**零新增**)。
+#   ★ 逐条核过: 83 处**无一**含本批次新增的标识符(`std::atomic` / `g_reqTable` / `ReqTableRef` /
+#     `_scriptLoadMutex` / `_coordMutex` / `_commandMutex` / `g_mainFuncMutex` /
+#     `OnBeforeWorldInitialized` 等) ⇒ 全部是既有代码的欠账, 非本批引入。
+#   ★ 另: 本批次新增的头部注释/代码**无一行超 120 列**(`ScriptLoader.cpp` 未出现在 [1] 的"行长"项里)。
+# --------------------------------------------------------------------------------------------------
+# ⚠️ 仍未编译 / 未开服冒烟(本机无工具链) —— 全批次共性欠账。改动文件含多处新增
+#    `#include <atomic|memory|mutex>`、类型别名(`ReqTable`/`RewTable`/`GobTable`/`CreatureTable`/
+#    `SwitchTable`)与 `std::atomic` 隐式转换用法 ⇒ 这些**只能靠编译器确认**。上测前应先构建。
+# ==================================================================================================

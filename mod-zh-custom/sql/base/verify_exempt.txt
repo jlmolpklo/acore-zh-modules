@@ -1,0 +1,8 @@
+# mod-zh-custom 的校验豁免清单(apps/verify_module.py 读取)
+# 格式: 表名|理由
+# 用途: 说明"C++ 里会读到、但本模块**故意不建表**的表"。
+
+# `__通用配置`: 表由 mod-zh-base 建(mod_zh_base_world_switch.sql), 本模块不建表;
+#   SqlBootstrap 只在启动时自检并**补插自己段位 400~404 的缺失行**(缺了才补, 绝不覆盖
+#   已有值, 表不存在时只报错引导导 base, 不代建别人的表)。
+__通用配置|mod-zh-base 建表(mod_zh_base_world_switch.sql); 本模块仅 SqlBootstrap 补插自己段位(400~404)缺失行, 不建表不改结构

@@ -1,0 +1,1912 @@
+# mod-zh-chars 领域功能清单 (B4 玩家养成)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#   参考: modules/mod-zh-items/src/ItemMod/ItemModHooks.cpp, src/server/scripts/World/server_mail.cpp:26。
+#   无钩子枚举机制的基类(第二参数是脚本名): ItemScript / AllItemScript / AllCreatureScript /
+#   AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+#
+# ★ 并发红线(全项目级): 玩家登录/登出钩子跑在世界会话线程上, PlayerScript 的其余钩子跑在
+#   玩家所在地图的更新线程上(MapUpdater 多线程并行) ⇒ 模块自管的"按 GUID 索引"容器
+#   必须用 std::mutex 保护, 临界区只放读改写。B4 的每个序位都要遵守。
+
+# ==================================================================================================
+# ★ B4 总纲: 本域的共性 —— "旧核心把玩家状态加在 Player 字段 + characters 列上"
+#
+# 旧核心给 Player 加的自定义字段(本域相关的部分, 旧 Player.h 行号):
+#   SpiritPower / MaxSpiritPower / SpiritPowerTimer / SpiritPowerInterval   1401-1404
+#   BuyTalentVec / buy_talentSpell / buy_talentId / buy_talentRank          1371-1374
+#   signinTime / signinDays                                                 1463-1464
+#   reincarnationLv                                                         1539
+#   (后续序位还有 stat_points / vipLevel / rankValue / faction / spirit 等)
+# 以及给角色库表 characters 加的同名列。
+#
+# 新核心(零核心改动)的统一替代(见 MIGRATION_FINAL.md §6 附表 "Player::vipLevel/stat_points/...") :
+#   1) 玩家状态  -> 本模块自管 `std::unordered_map<ObjectGuid, XxxState>`:
+#        登录钩子写入、登出钩子 erase、`std::mutex` 保护;
+#        **不放裸 Player* / Item***, 只存值;
+#   2) characters 的列 -> 模块自管角色库表(见 sql/base/mod_zh_chars_characters.sql):
+#        新表 + "从别处搬数据进来"型迁移块(守卫 = 源存在 + 目标表为空 ⇒ 迁移块放在 CREATE 之后);
+#        旧列**不 DROP**(不碰核心表), 只读出来搬走;
+#   3) 旧核心在核心函数里插的直调 -> 优先找核心自带钩子; 找不到才退化为"定期幂等覆写"(见 B3 §6.4)。
+#
+# 本域表名规则(角色库): 单概念状态表用 `_名称`(`_灵力` / `_转生`),
+#   记录型表用 `_类别_名称`(`_天赋_天赋加点记录`) —— 与 B2 的 `_物品_解绑记录` 同风格。
+#   ⚠️ 这条规则 2026-09-17 曾因 `CONVENTIONS.md` 缺失而从既有 SQL 归纳;
+#      2026-09-18 该文档已重建(modules/mod-zh-base/CONVENTIONS.md), §4.5 的 98 组中英对照为权威
+#      (已反向校验 98/98)。
+#      本域规则与之一致; 若与运维的既有习惯冲突, 改名的成本只是 SQL + 少量 .cpp 字符串。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 28 SpiritPower —— 灵力   ✅ active
+#
+# 旧核心 3 处侵入 -> 落点(全部 (A) 级精确等价):
+#   SpiritPower.cpp:92   OnLogin -> GetDBValue + SendPacket   (A) PlayerScript::OnPlayerLogin
+#   SpiritPower.cpp:97   OnLogout -> SaveToDB                 (A) PlayerScript::OnPlayerLogout
+#   Player.cpp:2258-2263 SpiritPowerTimer(2000ms) -> Update   (A) PlayerScript::OnPlayerUpdate
+#                         核心调用点 PlayerUpdates.cpp:310, 即旧核心 Player::Update 的同一位置
+#   GCAddon.cpp:695      SendAllData 里下发灵力               (A) sGCAddon->RegisterDataSender("SPIRITPOWER")
+#   Requirement.cpp:713  扣灵力 / 读灵力                       (A) sReq->RegisterSpiritPowerReader
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - `Update()` **不落库**, 只有 `UpdateMax()` 立即落库, 登出时才写当前灵力;
+#   - `UpdateMax` 的 `if (maxValue <= 0)` 在 uint32 下等价于 `== 0`;
+#   - `Update` 里 `if (player->SpiritPower > player->MaxSpiritPower)` 是 int32 与 uint32 比较,
+#     负数会被隐式转成巨大的 uint32 从而必然命中夹取;
+#   - 计时器判据是 `timer > INTERVAL`(不是 `>=`)。
+#
+# ✅ 命令批次(2026-09-26 已落地): 旧核心三条灵力 GM 命令已由本模块自己注册
+#   (`src/Command/CharsCommandScript.cpp`, 与 framework 的 `_add` / `_set` 节点**合并**):
+#     * `._add spiritpower <正/负数>`(旧 `CustomCommand.cpp:1244-1267`)—— 正数 `Update(t, v, true)`,
+#       负数 `Update(t, abs(v), false)`; `SpiritPower::Update(Player*, uint32, bool ins, bool notice)`
+#       的签名与旧核心**逐字一致**, 第 4 参取默认值。
+#     * `._add maxspiritpower <正/负数>`(旧 `CustomCommand.cpp:1269-1295`)—— 旧核心读自定义字段
+#       `player->MaxSpiritPower`; 新架构走公开读取口 `sSpiritPower->GetMaxValue()`, 算完 `<= 0` 钳 0
+#       后调 `UpdateMax`。
+#     * `._set maxspiritpower <数值>`(旧 `CustomCommand.cpp:1785-1802`)—— 旧核心**无任何校验**,
+#       直接 `int32` → `uint32`(负数变巨大值); 该口径**照抄**(属既有行为, 不"顺手修正")。
+#   ⚠️ 本序位原先**没有**登记这三条命令(旧 inactive 清单也漏了它们) ⇒ 本次一并补齐留痕。
+#
+# 数据表: 角色库 `_灵力`(角色GUID / 灵力 / 最大灵力), 迁移自 characters 的
+#   SpiritPower / MaxSpiritPower 两列。
+#
+# ✅ 已落地(2026-09-18, 序位 41): 旧 GCAddon::SendCharData(GCAddon.cpp:1063) 的 `GC_S_CHAR` 段
+#   (含 reincarnationLv / vipLevel / 军衔 / 自定义阵营 / 自定义等级, 跨 5 个序位)已由
+#   **序位 41 VIP 统一注册**为 "CHAR" 数据段, 换区补发走 PlayerScript::OnPlayerUpdateZone。
+#   原安排: 等 VIP(序位 41, 本域最后一个)落地后, 由最后落地的那个序位统一注册
+#     (GCAddon 的同名数据段是"后注册覆盖先注册")。详见下方序位 41 节。
+
+# ==================================================================================================
+# 序位 29 Reincarnation —— 转生   ✅ active
+#
+# 旧核心 3 处侵入 -> 落点(全部 (A) 级):
+#   DataLoader.cpp:262    sReincarnation->Load()        WorldScript::OnLoadCustomDatabaseTable
+#   Reincarnation.cpp:133 OnLogin -> Load(player)       PlayerScript::OnPlayerLogin
+#   MainFunc.cpp:526      case MF_REINCARNATION         sMF->RegisterHandler(MF_REINCARNATION, ...)
+#   MainFunc.cpp:335      case SENDER_REINCARNATION     sMF->RegisterSender(4001, ...)
+#   Requirement.cpp:538   读 player->reincarnationLv    sReq->RegisterReincarnationReader
+#
+#   ⇒ 新 MainFunc::DoAction 先查 sender 注册表(对应旧 SENDER_* 那个 switch)、再按 FuncType
+#     兜底分发(对应旧 MF_* 那个 switch), 与旧核心两个 switch 的先后顺序一致。
+#
+# 保留的旧核心既有行为:
+#   - `AddGossip` 里 `等级已满` 与 `未满` 两个分支加的是**同一个** gossip 条目
+#     (等级满时只少加"点击转生"那条), 看起来冗余但属既有行为, 逐字保留;
+#   - `GetGossipText` 用的是"当前等级"对应的文本(不是下一级);
+#   - 广播用 `CHAT_MSG_RAID_BOSS_EMOTE` + 空发送者 + 全服(SendGlobalMessage),
+#     等价复刻旧 World::SendScreenMessage(旧 World.cpp:2451)。
+#
+# 数据表:
+#   世界库 `__转生`(转生等级 / 需求模板ID / 奖励模板ID / 菜单文本) —— 旧核心已有中文名,
+#     线上真实表名, 零迁移;
+#   角色库 `_转生`(角色GUID / 转生等级), 迁移自 characters.reincarnationLv。
+
+# ==================================================================================================
+# 序位 30 TalentReq —— 天赋加点需求   ✅ active
+#
+# 旧核心 3 处侵入 -> 落点:
+#   DataLoader.cpp:263   sTalentReq->Load()              (A) WorldScript::OnLoadCustomDatabaseTable
+#   TalentReq.cpp:75     OnLogin 载入 BuyTalentVec        (A) PlayerScript::OnPlayerLogin
+#   Player.cpp:26761     LearnTalent 内 SendAcceptOrCancel (A) PlayerScript::OnPlayerCanLearnTalent
+#                         核心调用点 Player.cpp:14279, 就在 Player::LearnTalent 内部
+#   TalentReq.cpp:49     DoAction(确认后学习)             (A) PlayerScript::OnPlayerLearnTalents
+#                         核心调用点 Player.cpp:14390, 天赋**真正学会之后**
+#
+#   ⇒ 需求只在"确实学会"之后才扣, 比旧核心更严格(旧核心 DoAction 里 LearnTalentCustom
+#     提前 return 时, 后面的 sReq->Des 仍会执行)。
+#
+# [已知差异] 两步确认折叠为一次即时校验(与 B2 序位 20 ItemMod 的 [已知差异 C] 同一手法):
+#   旧核心靠 CommonFunc::SendAcceptOrCancel 的 menuId 分派弹确认框, 并需要改核心 MiscHandler
+#   接回执 —— 属迁移铁律 4 明令不复用的机制。新核心改为"前置校验 + 学会后扣需求",
+#   玩家可感知差异仅有"不再弹确认框", 条件不满足时改为聊天提示(内容 = 旧弹框文本)。
+#
+# 保留的旧核心既有行为: `SpellName[4]` 写死 LOCALE_zhCN; 未配置需求/已解锁过的天赋
+#   一律走原生学习路径(等价旧 SendAcceptOrCancel 返回 false)。
+#
+# 数据表:
+#   世界库 `_技能_天赋加点需求`(天赋技能ID / 需求模板ID) —— 线上真实表名(中文分支),
+#     零迁移; ⚠️ `_技能_` 前缀本属 B3 SpellMod 域, 但线上真实表名如此, **不要改名**;
+#   角色库 `_天赋_天赋加点记录`(角色GUID / 技能ID), 迁移自旧表 characters_talent_req;
+#     ⚠️ 新表**故意加了主键**(旧表无主键 ⇒ 旧核心的 REPLACE INTO 退化为 INSERT, 累积重复行)。
+
+# ==================================================================================================
+# 序位 31 SignIn —— 每日签到   ✅ active(**整体停用态**, 与旧核心一致)
+#
+# 旧核心该功能是**整体停用**的, 本模块按"原样保留停用态"迁移(约定见 B2 的 GS/ItemSet、
+# B3 的 FixtimeBG):
+#   a) SignIn::Load() 的查询体整段被注释(旧 SignIn.cpp:17-31) ⇒ SignInMap 恒空、GetRewId 恒返回 0;
+#   b) AddSC_SignIn() 函数体为空(旧 SignIn.cpp:168-171) ⇒ SignInPlayerScript 从未注册;
+#   c) SendPacket() 的下发语句也被注释(旧 SignIn.cpp:76);
+#   d) 两个入口调用点(旧 FunctionCollection.cpp:222 / :231)都在注释块里 ⇒ DoAction/OpenPanel 无调用点。
+#
+# ⇒ 本模块的处理:
+#   - 代码整体搬入并适配新 API(模块自管 _states 取代 Player 字段), 但
+#     **AddSC_zh_chars_signin() 是空函数**(与旧 AddSC_SignIn 逐字一致), 不注册任何脚本;
+#   - `SignIn::Load()` 保留停用注释, 启用方式写在函数体注释 + SignInHooks.cpp 文件头;
+#   - **不建表**: characters 的 signin_time / signin_days 从未被写过(唯一写入路径 DoAction
+#     无调用点), 没有需要保全的玩家数据; 旧核心该功能只有英文表名 `_signin`、无中文分支
+#     ⇒ 不能凭空发明中文名(参见 CONVENTIONS.md §4 的"猜表名"坑)。
+
+# ==================================================================================================
+# 序位 32 Skill —— 自定义商业技能   ✅ active(**半停用态**, 与旧核心一致)
+#
+# ★ 与序位 31 SignIn 的"整体停用"不同, 本序位是**半停用**, 必须区别对待:
+#   a) CustomSkill::Load() 的两段查询体**整段被注释**(旧 Skill.cpp:17-28 / :31-45)
+#      ⇒ CustomSkillVec / CustomSkillCategoryVec 恒为空;
+#   b) 但 AddSC_CUSTOM_SKILL() **确实注册了** custom_skill_char(旧 Skill.cpp:265-268)
+#      ⇒ 登录钩子是活的;
+#   c) MainFunc 的两个 case 也是活的(旧 MainFunc.cpp:531 的 MF_CUSTOM_SKILL /
+#      :345 的 SENDER_CUSTOM_SKILL=7777);
+#   d) DataLoader.cpp:248 的 sCustomSkill->Load() 也是活的 —— 只是空转。
+#   ⇒ 线上可观测行为: 主菜单里"自定义商业技能"这一项**存在**, 点进去是**空菜单**。
+#
+# 旧核心 3 处侵入 -> 落点(全部 (A) 级精确等价):
+#   DataLoader.cpp:248      sCustomSkill->Load()       WorldScript::OnLoadCustomDatabaseTable
+#   Skill.cpp:259           OnLogin -> CharLoadSkill   PlayerScript::OnPlayerLogin
+#   MainFunc.cpp:531        case MF_CUSTOM_SKILL       sMF->RegisterHandler(MF_CUSTOM_SKILL, ...)
+#   MainFunc.cpp:345        case SENDER_CUSTOM_SKILL   sMF->RegisterSender(7777, ...)
+#   Player.h 的 PCustomSkillVec(旧 Player.h:1375 附近) -> 模块自管 _skills(GUID -> 技能ID 列表)
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - Load() 只清空两个 vector, 不查表(查询体在旧核心就是注释掉的) —— 停用态原样保留;
+#   - CharLoadSkill() **保留那次登录 SELECT**(旧 :159): 结果是"因 vec 空而被全部丢弃",
+#     去掉它虽无可观测差异, 但会让将来启用时多改一处 ⇒ 保留;
+#   - Action() 里 250/251/252 三个分支的完整逻辑全部照抄, 其中 251 分支(点击学习)因菜单
+#     恒空而**实际不可达**, 但属既有代码, 不删;
+#   - Action() 的 251 分支里 CLOSE_GOSSIP_MENU 在旧核心就是注释掉的, 直接重开菜单 —— 原样保留。
+#
+# ✅ 命令批次(2026-09-26 已落地): 旧核心 `._add skill <技能ID> [unlearn]`(旧
+#   `CustomCommand.cpp:976-998 HandleAddSkillCommand`, 表项在 `addCommandTable:140`)
+#   已由本模块的 `src/Command/CharsCommandScript.cpp` 注册。
+#   ⚠️ 这条命令**旧 inactive 清单从未登记过**(属**漏项**) —— 本次勘察逐条比对旧命令表时才发现。
+#   判据逐字保留: 第 2 参为 `-1` ⇒ `LearnSkill(target, skillId, false)`(**忘掉**该技能),
+#   其它值(含未填 ⇒ `atoi(nullptr)` 的 0)⇒ `LearnSkill(target, skillId)`(**学习**)。
+#   因带两个参数, handler 保持 `char const*` 形态(旧核心用 `strtok` 切), 与其它单参数命令不同。
+#   ⚠️ 与上面的"半停用态"合看: 命令本身**能跑且会落库**(`LearnSkill` 会写 `_skills` 与
+#      `character_custom_skill`), 但主菜单恒空 ⇒ 玩家**看不到任何效果** —— 与旧核心一致,
+#      不是本次引入的差异。
+#
+# ⚠️ 线程安全: Action() 的 250 分支**不能**在持 _mutex 的临界区内调用 GetSkillIcon /
+#   GetSkillName / GetCategoryName —— 这些函数自己也会加 _mutex, std::mutex 不可重入 ⇒ 死锁。
+#   正确写法是"锁内只挑出技能ID列表, 锁外再取文案"。同一手法用于 AddGossip / Action 的
+#   分类遍历(锁内拷贝, 锁外发封包)。
+#
+# 数据表: **不建表、无迁移块**(决策与依据写在 src/Skill/Skill.cpp 文件尾):
+#   a) 世界库 `_skill` / `_skill_category` 只出现在被注释的查询里 ⇒ 线上大概率不存在,
+#      凭空 CREATE 等于发明数据 ⇒ 不建;
+#   b) 角色库 `character_custom_skill` 是旧核心遗留的**存量表**(线上真实存在: 旧
+#      CharacterDatabase.cpp:603 的 REPLACE INTO / CustomCommand.cpp:711 删角色时清理 /
+#      Skill.cpp:159 登录 SELECT) ⇒ 模块**不改名**, 沿用线上真实表名。
+#      ⚠️ **更正(2026-09-22)**: 原写"只读不建、已在 sql/base/verify_exempt.txt 登记豁免" ——
+#      现 DDL **已并入** `mod_zh_chars_characters.sql`(复合 PK), 豁免登记**已移除**。
+#      见本文件末尾「追加 3」。
+
+# ==================================================================================================
+# 序位 33 Rune(UI) —— 符文界面   ✅ active
+#
+# ★ 归属澄清: MIGRATION_FINAL 里 `Rune(UI)` 归 **chars**(本序位), 而 `BlackMarket` 归
+#   **economy**(B6 序位 57)。旧核心虽把两者放在同一个 `Custom/UI/` 目录下, 本模块**只迁 Rune** ——
+#   不要顺手把 BlackMarket 一起搬进来。
+#
+# 旧核心 3 处侵入 -> 落点(全部 (A) 级精确等价):
+#   DataLoader.cpp:267     sRune->Load()              WorldScript::OnLoadCustomDatabaseTable
+#   GCAddon.cpp:170-176    GC_C_BUY_RUNE 上行处理     sGCAddon->RegisterHandler("GC_C_BUY_RUNE")
+#   GCAddon.cpp:714        SendAllData 里 SendData    sGCAddon->RegisterDataSender("RUNE")
+#   全局 RuneVec / RuneCategoryMap(旧 Rune.cpp:5-6) -> 类内私有 _vec / _categories
+#   CustomCommand.cpp:1029 sRune->Add(target, ...)    (GM 命令, ✅ 2026-09-26 已由本模块注册
+#                                                      `._add rune`; 见 src/Command/CharsCommandScript.cpp)
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - SendData 里**两轮独立遍历** RuneVec(第一轮只发 classIndex == 0 的通用项, 第二轮只发
+#     == 玩家职业的专属项)。看似可合并成一轮, 但两者互不排斥 —— 照抄;
+#   - Update 里**两轮遍历、后一轮覆盖前一轮**的取值顺序(先取通用项, 再被职业专属项覆盖);
+#   - `if (spell == 0) return;` 同时覆盖"没找到配置"与"配置的 spellid 本来就是 0"两种情形;
+#   - Add() 在循环体内逐项判断 HasSpell 并 learnSpell(多个配置共用同一 spellid 时会重复调用,
+#     learnSpell 自身幂等)。新实现把"学一次"提到循环外 —— 因通知包内容与学习结果无关,
+#     顺序差异不可观测;
+#   - `_ui_rune_category` 的 SELECT 列名带空格(`page, title,tip,icon`) —— 照抄。
+#
+# ★ 本序位**没有 PlayerScript**: 旧核心的符文数据不走登录钩子, 而是由 GCAddon::SendAllData
+#   (GC_C_RELOAD 或登录补发时统一调用) 下发 ⇒ 只注册数据段即可。
+#   **不要**另加一个 OnPlayerLogin 去调 SendData —— 那会让登录时重复下发一遍。
+#
+# 数据表: 世界库 `_ui_rune` / `_ui_rune_category` —— 旧核心源码里**没有 CONFIG_ZHCN_DB 双分支**
+#   (旧 Rune.cpp:12 / :30 直接写英文表名) ⇒ 英文名就是线上真实表名, **沿用英文名、零迁移**,
+#   只补 `CREATE TABLE IF NOT EXISTS` 保证表存在(与 B0/B1 对存量表的做法一致)。
+#   主键取 `(page, id, classIndex)`: 同一 page+id 允许"通用项 + 职业专属项"两行共存,
+#   与 Update 的覆盖语义一致。
+#   ⚠️ 若运维确认要中文化(如 `_界面_符文`), 改动点是 Rune.cpp 的两条 SELECT + 本文件表名 +
+#     一段"从 `_ui_rune` 搬数据进来"的迁移块(守卫 = 源存在 + 目标表为空 ⇒ 放 CREATE 之后)。
+
+# ==================================================================================================
+# 序位 34 SoulStone(魂玉, 固定激活版) —— B4
+#
+# 旧核心: Custom/SoulStone/{SoulStone.h(155 行), SoulStone.cpp(1672 行)} —— B4 里最大的一块。
+# 交付物: src/SoulStone/{SoulStone.h, SoulStone.cpp, SoulStoneHooks.cpp} +
+#         sql/base/mod_zh_chars_world.sql 的"序位 34"节(3 张表) + verify_exempt.txt(`__通用配置`)。
+#
+# 归属澄清: 旧核心 Custom/UI/ 下另有 BlackMarket(黑市), 按 MIGRATION_FINAL 归 economy(B6 序位 57),
+#          本序位**没有**搬它。
+#
+# ---- 旧核心的 3 处"侵入" -> 本模块落点 --------------------------------------------------------
+#   旧位置                                    旧调用                        新落点
+#   ChatHandler.cpp:366  addon 消息拦截         sGCAddon->OnRecv(...)        B1 已在框架 GCAddon 落地
+#   GCAddon.cpp:375-425  5 个 SSC_* if-else 分支 (无 return true)           sSoulStone->RegisterToGCAddon()
+#   Player.cpp:20650     sSoulStone->SavePlayerAllDate(this)                PLAYERHOOK_ON_SAVE
+#   SoulStone.cpp:1666   AddSC_SoulStoneScripts()                           AddSC_zh_chars_soulstone()
+#
+# ---- ★ 刻意偏离旧核心的 2 处(加固类, 正常路径行为不变; 另有 5 条逻辑缺陷修复见下一节) ----------
+#   [1] SoulStoneSplitUInt(SoulStone.h) —— 客户端可控下标访问的越界读
+#       旧核心 5 处直接写 `vec[0]/vec[1]/vec[2]`, vec 来自**玩家可控**的 addon 消息文本。
+#       实测(用旧 split 算法复刻): 发一条**不带 '#'** 的 `SSC_ITEM_TO_SLOT`(就发这 16 个字符),
+#       split 返回长度 1 的 vector ⇒ `vec[1]`/`vec[2]` 越界读 ⇒ 紧接的 `.c_str()` 解引用野指针
+#       ⇒ **崩服**, 一条 addon 消息即可触发(旧核心的真实缺陷)。
+#       现在统一走 SoulStoneSplitUInt(越界返回 0)。gossip 侧(3 个分支)同样改掉 ——
+#       那里的 msg 可能是上一次交互留下的空串, 同样会越界。
+#   [2] 空指针解引用 —— `AddOrRemovePlayerBuff` 的**三个**分支在 `itemid`/`olditemid` 为 0 时
+#       会解引用空的 `ItemTemplate*`(旧核心只在"非 0 且查不到"时 return)。
+#       `SS_XQ` 分支靠 CastItemSpells(SoulStone.cpp) 内部的守卫;
+#       `SS_FG` / `SS_CX` 两个分支的守卫是 **2026-09-18 补的**(见"已修复的旧核心缺陷 (f)"),
+#       其中 `SS_CX` 那条**可达**(重放拆卸 gossip 包 ⇒ olditemid 变 0 ⇒ 崩服), 不是纯防御。
+#
+# ---- ★ 已修复的旧核心缺陷(5 条; 用户已授权"改变线上行为没关系, 只要不改核心") -----------------
+#   授权与判据: 本模块允许修复旧核心的**逻辑缺陷**(不只是崩溃/UB 加固), 因为红线只有
+#   "不改 src/ 核心"。每条都写明"旧行为 → 修复 → 影响面", 便于日后对照或回退。
+#   ⚠️ 本序位(34)与序位 35(SoulStoneEx)是**同一批代码的两份拷贝**, 下列 (b)(c)(d)(e)(f) 5 条
+#      在两份里逐字同源 ⇒ **两处都已修**。唯一不适用的是序位 35 的 (a) —— 基础版走表驱动的
+#      GetPageActi, 没有跨玩家的组合表, 不存在该缺陷。
+#   (b) UpdatePlayerDate(旧 :1304) —— 补页起点 `i = limitpageval - count` 算错。
+#       旧行为: 把**已有的页号重复插入**(limitpageval=5 / count=3 ⇒ 补 2,3,4,5 而不是 4,5)。
+#               线上表主键 `(玩家GUID, 页面)` + SavePlayerAllDate 的 REPLACE 把**库里的**重复行
+#               去重了 ⇒ 从外面看不出来; 但**内存 map 里留下同一页的多行**, 而
+#               CanInSetToSlot / CanRemoveSlot 是"遍历同一 guid+page 的所有行、后者覆盖前者"
+#               ⇒ 行数一旦翻倍, 这些函数的行为跟着漂移。
+#       修复:   起点改 `count + 1`(页号由 CreatePlayerDate 1..limitpageval 与 PlayerBuyPage
+#               maxpage+1 保证从 1 连续分配, 故 count 恰等于当前最大页号)。
+#       影响面: 新登录玩家补齐页数时不再插入重复页; 正常数据下 map 内容不变(只是不再有多余行)。
+#   (c) SendMutualData(旧 :133) —— 循环变量 `uint8 i`, 上界 `num + 1`。
+#       旧行为: 该玩家行数达到 255 时 `++i` 回绕成 0 ⇒ **死循环**(卡死跑这张地图的线程)。
+#       修复:   循环变量改 `uint32`。
+#       影响面: 行数 < 255 时完全一致(现实中恒成立); 只有极端数据下由"挂服"变成"正常下发"。
+#   (d) RemoveReq(旧 :1136) —— "先销毁 5 组物品、**最后**才 SetMoney(GetMoney() - money)"。
+#       旧行为: 1) 两边类型都是 uint32 ⇒ `money > GetMoney()` 时相减**回绕**成约 43 亿铜币
+#               (巨额收益); 2) 顺序上"物品已扣、钱不足" ⇒ 玩家白亏一组需求物品。
+#               旧路径上 IsBuyPageReq 会先校验钱, 但"看菜单时够钱、点确认时钱已被花掉"这个
+#               窗口是真实存在的(菜单展示与点击之间可以相隔任意久)⇒ 不能只依赖那一次校验。
+#       修复:   把钱的校验前移到**任何扣除之前**(钱不够就一件物品都不扣、直接返回)。
+#       影响面: 钱够的正常路径完全一致; 钱不够时由"扣物品 + 钱回绕"变成"什么都不发生"。
+#               物品侧仍由 IsBuyPageReq 的 HasItemCount 把关(它决定菜单是否展示), 本函数不重复。
+#   (e) PlayerBuyPage(旧 :399) —— 守卫 `page > GetPlayerMaxPage(player) + 1` 只挡住了**跳号**
+#       (page > maxpage + 1), **没挡住"重复购买已拥有的页"**(page <= maxpage)。
+#       判定依据(为什么是 bug): ① 守卫紧上面那句注释写的是"要按顺序购买页面" ⇒ 作者意图是
+#               "只能买下一页", 条件漏写了一半; ② page 由**客户端可控**的 gossip action 决定
+#               (`page = action - GOSSIP_ACTION_SS_BUY`, 服务端无二次校验)⇒ 可直接发 page = 1;
+#               ③ 作者在那段还留了"这个好像不能放到这里…"的 TODO ⇒ 半成品。
+#       旧行为: 再扣一次需求 + 插入同页的第二行(等于花钱买一个已有的空页)。不会破坏"页面激活"
+#               判定(CanSetActi 要求 6 格全非 0, 空行不满足), 属玩家自伤。
+#       修复:   条件改 `page != GetPlayerMaxPage(player) + 1`(只允许买下一个尚未拥有的页)。
+#       影响面: 正常路径(依次购买)完全一致; 只有"重复买旧页"这一畸形请求由"扣钱 + 插行"
+#               变成"什么都不做"。
+#       附带:   这也守住了 (b) 修复所依赖的不变量("页号从 1 连续分配、count 即最大页号")——
+#               PlayerBuyPage 正是维持该不变量的另一个入口(另一个是 CreatePlayerDate)。
+#   (f) AddOrRemovePlayerBuff(旧 :335) —— 三个分支都在 itemid / olditemid 为 0 时解引用空模板。
+#       旧行为: `SS_XQ` 分支在 itemid==0 时解引用空 pProto; `SS_FG` 分支在 itemid==0 时解引用
+#               空 pProto; `SS_CX` 分支在 olditemid==0 时解引用空 pProts。
+#               **可达**(不是纯理论): 核心 MiscHandler.cpp:100 只要求 gossipListId 仍在
+#               **服务端存储的菜单**里, 而本模块的 +3(拆卸)分支点击后**从不清菜单** ⇒ 同一个
+#               CMSG_GOSSIP_SELECT_OPTION 包可以**重放**; 第一次点击已把插槽清空, 重放时
+#               GetOldItemId 返回 0 ⇒ olditemid == 0 ⇒ 空指针解引用 ⇒ **崩服**
+#               (装了插件/能发包的玩家即可触发, 等于 DoS)。
+#       修复:   `SS_XQ` 走 CastItemSpells 内部的 `if (!proto) return;`(本次未改);
+#               `SS_FG` 补 `if (!pProto || !pProts) return;`; `SS_CX` 补 `if (!pProts) return;`。
+#       影响面: 正常路径(itemid / olditemid 都非 0 且都查得到)零影响 —— 那时两个指针本来就非空。
+#               只有"重放拆卸包 / 参数为 0"这两类畸形输入由"崩服"变成"什么都不做"。
+#       注:     序位 35 的同名分支上一轮补了 XQ/FG, 但 **CX 同样漏着**; 本次两版一起补齐。
+#
+# ---- 死代码(旧核心里存在但从未生效; 如实保留实现, 既不注册也不调用) ---------------------------
+#   1) SoulStonePlayerScript::OnPlayerChatAddon(旧 :1366) —— 旧核心全仓只有 2 处定义、
+#      **无任何声明与调用点**, 新核心也没有该钩子 ⇒ **不迁移**。真正生效的 SSC_* 逻辑在
+#      GCAddon::OnRecv(旧 :375-425), 已由 RegisterToGCAddon() 接回。
+#   2) SoulStone::ReLoad()(旧 :121) —— 全仓无调用点(唯一相近的是 WorldScript 的 OnAfterConfigLoad
+#      直接调 Load())。保留实现, 不注册钩子/命令。
+#   3) SoulStone::SavePlayerSlotToBase()(旧 :288) —— 唯一调用点(旧 :284)被注释。保留实现。
+#      ⚠️ 它是 6 条"按插槽 REPLACE"的唯一出处, 而那 6 条只列 3 列 ⇒ 会把同行其它列重置为
+#      默认值。这大概率正是旧作者注释掉它的原因。照抄列清单, **不要**"顺手补全"。
+#   4) SoulStone::AgainAddLoseBuff()(旧 :1185) —— 全仓无调用点。保留实现。
+#      旧代码取了 maxpage 却从未使用 ⇒ 新实现加 [[maybe_unused]](CI 带 -Werror)。
+#   5) 旧头文件声明的 GetExActiId()(旧 .h:136) —— **从未定义、从未调用**(4 处调用点全在
+#      注释里)。本模块不声明它, 否则 apps/verify_module.py 第 [5] 项会报"声明了但没有定义"。
+#
+# ---- 保留的旧核心既有行为(不要"顺手修正") ----------------------------------------------------
+#   - 5 个 SSC_* handler **一律返回 false**(旧代码这 5 个分支都没有 `return true`, 一律落到
+#     OnRecv 末尾的 `return false`)。旧 ChatHandler 是
+#     `if (lang == LANG_ADDON && sGCAddon->OnRecv(...)) return;` ⇒ 返回 false 时消息不被拦截,
+#     会继续按普通聊天消息走一遍(转发给公会/小队)。改成 true 会让这些消息不再被转发,
+#     属可观测的行为变化 ⇒ 如实保留。影响面: LANG_ADDON 客户端不显示, 仅"多转发一次"。
+#     (SSC_BUY_PAGE 里那句显式的 `return false` 与末尾同值, 照抄结构 + 注释说明。)
+#   - `IsActi` 在"一行都没匹配上"时返回 **true**(与"已激活"同值); `GetPlayerMaxPage` 数的是
+#     **行数**而不是最大页号; `GetOldItemId` 的 switch 在 `if (itr->first == guid)` 内、
+#     **不判 page**; `SetActiId` 不 break(同一 guid+page 的所有行都写)。
+#   - `CanInSetToSlot` 开头先 `page > GetPlayerMaxPage(player)` 再 `if (!player || ...)`
+#     (顺序即如此, player 为空时先崩 —— 调用点保证非空, 照抄)。
+#   - `IsBuyPageReq` 的 `VIP/军衔/转生/斗气值` 4 列读进来了但**从未参与判定**,
+#     只校验 5 组物品 + 金币 ⇒ 照抄(已在 SQL 注释里标明)。
+#   - `setPlayerDataForPage` 的 7 段重复代码(含 `HasAura` 跳过)与 `AgainAddLoseBuff` 的 7 段
+#     (**不含** `HasAura` 判断)—— 两者不同, 不要合并。已各提成一个局部函数, 按原顺序调用。
+#   - `GetPlayerMsg` 用 `operator[]` ⇒ 会插入空串条目且从不清理(内存缓慢增长), 照抄不改成 find。
+#   - `SavePlayerAllDate` 每次存档**全表扫描**(OnPlayerSave 对每个玩家跑一遍), 属继承的
+#     性能欠账; 本序位不擅自改成按 guid 索引。
+#
+# ---- 日志变更(旧 sLog->outString -> 新) ------------------------------------------------------
+#   4 条 Load 汇总          -> LOG_INFO("server.loading", ...)     保留
+#   SendMutualData 的 num/val -> LOG_DEBUG("modules.mod-zh-chars")   保留(原为无条件打印)
+#   OnGossipSelect 的 msg     -> LOG_DEBUG("modules.mod-zh-chars")   保留
+#   GCAddon 的"收到魂玉操作码N" -> LOG_DEBUG("modules.mod-zh-chars")   保留(含原始消息)
+#   GetPlayerMaxPage 循环内 "读取玩家页面数据 %d"  -> **删除**(每次调用按行刷屏)
+#   AddOrRemovePlayerBuff 的 "olditemid = %u"      -> **删除**
+#   CanRemoveSlot 的 " page = %d, slot = %d"       -> **删除**
+#
+# ---- 线程安全: 用 std::recursive_mutex(而非序位 32 Skill 的 std::mutex) ----------------------
+#   4 个 map 在旧核心是进程级全局且**无锁**, 但本模块的数据会被世界线程(OnAfterConfigLoad ->
+#   Load, 含 `.reload config`)与地图线程(登录/ gossip / GCAddon handler / OnPlayerSave)同时触碰。
+#   本类方法调用图高度互相嵌套(SendMutualData->GetPlayerMaxPage+SendPlayerDataForPage;
+#   CanInSetToSlot->GetPlayerMaxPage+GetItemType+GetItemPage+SetPlayerMsg;
+#   SetActi->GetPageActi+SetActiId+SendActiDataToClient; ...), 且 CastSpell/RemoveAura/SetMoney
+#   会触发 ScriptMgr 钩子、别的模块的钩子可能绕回本类 ⇒ 用非递归锁会在**同线程重入**时死锁
+#   且无编译期警告(序位 32 已踩过)。递归锁让"每个 public 方法入口加锁 + 内部自由互相调用"
+#   成为安全写法。临界区在 3 处刻意收窄(只取数据、锁外发包/施法):
+#   SendMutualData(只锁 limitpageval 读取) / SendPlayerDataForPage / setPlayerDataForPage。
+#
+# ---- 数据表决策(与 mod_zh_chars_world.sql 的"序位 34"节一一对应) -----------------------------
+#   A) `玩家魂玉记录表`(9 列) / `魂玉页面购买需求激活表`(17 列) / `魂玉类型表`(3 列)
+#      —— 全部**沿用中文表名 + 中文列名 = 线上真实表名, 零迁移、不 DROP**。
+#      依据: 旧 SoulStone.cpp 的 4 条 SELECT 与 7 条 REPLACE 直接写中文表名与列名, 源码里
+#      **没有 CONFIG_ZHCN_DB 双分支**; 且仓库里搜不到这三张表的任何 DDL/INSERT ⇒ 存量线上表。
+#      ⚠️ `玩家魂玉记录表` 存的是**玩家数据**却住在**世界库**(旧核心用 WorldDatabase)——
+#         这是旧核心的设计选择, 不要"顺手"挪到角色库。
+#      ⚠️ `td.itemid7` 读的**不是**"插槽7物品ID"(那张表没有这一列), 而是 SELECT 的第 9 列
+#         `是否激活页面属性` —— 该页激活时写入"激活给予BUFF的物品ID", 未激活为 0。
+#         IsActi / SetActiId / GetPageActi 全部围绕这一列工作。
+#   B) `__通用配置` —— **不建表**(mod-zh-base 的框架级表), 已登记进 verify_exempt.txt。
+#      为什么保留旧核心的裸 SQL 而不用 sSwitch->GetParam(ST_SS): mod-zh-base 的 Switch 只在
+#      WORLDHOOK_ON_LOAD_CUSTOM_DATABASE_TABLE 装载一次, 而本 Load 的钩子是
+#      WORLDHOOK_ON_AFTER_CONFIG_LOAD(启动 + `.reload config` 都跑)⇒ 用 sSwitch 会在
+#      `.reload config` 时读到上一次的旧值。
+#   C) 不做中文化改名: 收益只是命名美观, 代价是 11 条 SQL 同步改 + 跨表搬迁块 + 运维漏导风险。
+#
+# ---- 本序位**没有** GCAddon 数据段 -----------------------------------------------------------
+#   旧 GCAddon::SendAllData / SendDBData 里**没有** SoulStone(魂玉数据由客户端主动发
+#   SSC_LIMIT 索取)⇒ 只注册 5 个 handler, 不 RegisterDataSender。**不要**顺手加一个。
+#
+# ---- 待办 ------------------------------------------------------------------------------------
+#   - 未编译验证(本机无工具链); 未开服冒烟。
+#   - 建议实测: ①发一条不带 '#' 的 `SSC_ITEM_TO_SLOT` 确认不再崩服(加固点 [1]);
+#     ②镶嵌/替换/拆卸三条 gossip 流程; ③`.reload config` 后 limitpageval 是否刷新;
+#     ④钱不够时点买页, 确认"一件物品都不扣"(缺陷 (d) 的回归);
+#     ⑤连点两次"购买同一页"(或直接构造 `GOSSIP_ACTION_SS_BUY + 已有页号`),
+#       确认第二次什么都不发生、需求不再被扣(缺陷 (e) 的回归);
+#     ⑥**重放拆卸 gossip 包**(缺陷 (f) 的回归): 镶一个物品 -> 点"拆卸"成功清空插槽 ->
+#       **把同一个 CMSG_GOSSIP_SELECT_OPTION 包再发一次**(插件/发包工具即可)。
+#       修复前: 第二次 olditemid==0 ⇒ 空 pProts ⇒ **崩服**; 修复后: 什么都不发生、不崩。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 35 SoulStoneEx(魂玉扩展, 组合激活版) —— B4
+#
+# 旧核心: Custom/SoulStoneEx/{SoulStoneEx.h(153 行), SoulStoneEx.cpp(1609 行)} = 1762 行。
+# 交付物: src/SoulStoneEx/{SoulStoneEx.h, SoulStoneEx.cpp, SoulStoneExHooks.cpp} +
+#         sql/base/mod_zh_chars_world.sql 的"序位 35"节(3 张表) + verify_exempt.txt 补注。
+#
+# 与序位 34 的关系: **同一套协议的基础版 / 扩展版**。共用 gossip sender(107000 / 108000)、
+#   共用 `魂玉页面购买需求激活表`, 但各有独立的玩家数据表与 map。
+#   差异点: 扩展版多了 `魂玉组合配置表` —— 一页 6 个插槽的物品 ID 与配方**逐位相等**时,
+#   才给出"组合激活物品"(GetExActiId), 而不是像基础版那样直接读购买表的
+#   `激活给予BUFF的物品ID`(GetPageActi, 在扩展版里是死代码)。
+#
+# ---- 旧核心的"侵入" -> 本模块落点 -------------------------------------------------------------
+#   旧位置                                      旧调用                          新落点
+#   ChatHandler.cpp:366  addon 消息拦截          sGCAddon->OnRecv(...)           B1 已在框架 GCAddon 落地
+#   GCAddon.cpp:426-476  5 个 SSCEX_* 分支       (无 return true)                sSoulStoneEx->RegisterToGCAddon()
+#   Player.cpp:20651     sSoulStoneEx->SavePlayerAllDate(this)                   PLAYERHOOK_ON_SAVE
+#   SoulStoneEx.cpp:1592 SoulStoneExWorldScript::OnAfterConfigLoad -> Load()     WorldScript{ON_AFTER_CONFIG_LOAD}
+#   SoulStoneEx.cpp:1603 AddSC_SoulStoneExScripts()                             AddSC_zh_chars_soulstoneex()
+#
+#   与序位 34 的两处"少"(不要顺手补):
+#     - 旧核心**没有** DataLoader 里的 `sSoulStoneEx->Load()`(序位 34 有) ⇒ 不挂
+#       WORLDHOOK_ON_LOAD_CUSTOM_DATABASE_TABLE, 只有 OnAfterConfigLoad 一处;
+#     - 旧 GCAddon::SendAllData / SendDBData 里**没有**魂玉扩展数据段 ⇒ 不 RegisterDataSender。
+#
+# ---- ★ 刻意偏离旧核心的 4 类(前 3 类是加固, 第 4 类是逻辑缺陷修复) ----------------------------
+#   [1] 5 处客户端可控下标 -> SoulStoneSplitUInt(见 SoulStone.h)
+#       GCAddon 2 处(SSCEX_ITEM_TO_SLOT 取 vec[0..2] / SSCEX_REMOVE_SLOT_ITEM 取 vec[0..1])
+#       + gossip 3 处(SSEX+1 / SSEX+2 取 vec[0..2], SSEX+3 取 vec[0..1])。
+#       ⚠️ gossip 侧的风险与 GCAddon 侧**同级**: 存的 msg 是上一次交互留下的
+#       (`GetPlayerMsg` 用 operator[] 会插入空串), 点一个陈旧的 gossip 条目就可能拿到空 msg
+#       ⇒ 旧写法直接越界读。**这是本序位与序位 34 必须同时做的加固, 不要只做 GCAddon 侧。**
+#       实证方法与序位 34 相同(用旧 split 算法复刻, 发一条不带 '#' 的 `SSCEX_ITEM_TO_SLOT`
+#       ⇒ split 结果长度 1 ⇒ vec[1]/vec[2] 越界 ⇒ `.c_str()` 解引用野指针 ⇒ 崩服)。
+#   [2] AddOrRemovePlayerBuff 的空指针守卫(SoulStoneEx.cpp 的 CastItemSpells + 三个分支)
+#       旧写法三处都会在 itemid / olditemid 为 0 时解引用空 ItemTemplate:
+#         - SSEX_XQ: pProto 为空时解引用;
+#         - SSEX_FG: 只挡了 olditemid == 0, itemid == 0 时 pProto 为空;
+#         - SSEX_CX: 只挡了 `olditemid != 0 && !pProts`, olditemid == 0 时 pProts 为空
+#           (调用链: gossip SSEX+3 -> GetOldItemId 空槽返回 0 -> AddOrRemovePlayerBuff(0,0,CX))。
+#       ⚠️ **2026-09-18 更正**: 这里原先写的是"现有 gossip 路径被 CanRemoveSlot 的 `!pProt`
+#          提前挡掉、走不到, 守卫为纯防御" —— **这个结论是错的**; 而且当时**代码也只补了 XQ/FG
+#          两个分支, CX 分支漏着**(文档说三条、代码只两条)。真实可达路径:
+#            CanRemoveSlot 挡住的是"**建菜单那一刻**槽是空的", 但核心 MiscHandler.cpp:100 只要求
+#            gossipListId 仍在**服务端存储的菜单**里, 而 SSEX+3 分支点击后**从不清菜单**
+#            ⇒ 同一个 CMSG_GOSSIP_SELECT_OPTION 包可以**重放**; 第一次点击已把插槽清空,
+#            重放时 GetOldItemId 返回 0 ⇒ olditemid == 0 ⇒ pProts 为空 ⇒ **崩服**。
+#          ⇒ 教训: 判"走不到"必须把**状态会在两次事件之间变化**算进去, 不能只看单次调用链。
+#          现在三个分支的守卫都已补齐(见"★ 已修复的旧核心缺陷 (f)")。
+#          ⚠️ 另一条教训: **加固要逐分支回读代码确认**, 不要只看文档写了什么 —— 上一轮就是
+#             "文档说补了三条、代码只有两条", 而漏掉的那条(CX)恰好是**唯一可达**的。
+#   [3] 旧头文件 `uint32 limitpageval;` **未初始化**(读到脏值) ⇒ 这里补 `= 0`。
+#   [4] **6 条逻辑缺陷修复**(guid 过滤 / 补页起点 / uint8 死循环 / 先扣物品后扣钱 / 重复购买 /
+#       空指针守卫见 [2]) —— 见下一节。这类**会改变线上行为**, 已获用户明确授权。
+#
+# ---- 死代码(旧核心里存在但从未生效; 如实保留实现, 既不注册也不调用) ---------------------------
+#   1) SoulStoneExPlayerScript::OnPlayerChatAddon(旧 :1431) —— 全仓只有 2 处同名定义(另一处
+#      在序位 34)、**无任何声明与调用点**, 新核心也没有该钩子 ⇒ **不迁移**。真正生效的
+#      SSCEX_* 逻辑在 GCAddon::OnRecv(旧 :426-476), 已由 RegisterToGCAddon() 接回。
+#   2) SoulStoneEx::ReLoad()(旧 :150) —— 全仓无调用点。保留实现, 不注册钩子/命令。
+#   3) SoulStoneEx::SavePlayerSlotToBase()(旧 :317) —— 唯一调用点(旧 :313)被注释。保留实现。
+#      ⚠️ 它是 6 条"按插槽 REPLACE"的唯一出处, 而那 6 条只列 3 列 ⇒ 会把同行其它列重置为
+#      默认值。这大概率正是旧作者注释掉它的原因。照抄列清单, **不要**"顺手补全"。
+#   4) SoulStoneEx::AgainAddLoseBuff()(旧 :1207) —— 全仓无调用点。保留实现。
+#      旧代码取了 maxpage 却从未使用 ⇒ 新实现加 [[maybe_unused]](CI 带 -Werror)。
+#   5) SoulStoneEx::GetPageActi()(旧 :506) —— 全仓 4 处调用点**全在注释里**
+#      (旧 :571 / :595 / :620 / :634 都是 `//uint32 xxx = GetPageActi(page);`)。
+#      **保留实现**(它是"按购买表取激活物品"的唯一出处, 与 GetExActiId 的"按组合表取"互为
+#      对照), 但本模块不调用它 —— 不能因为"没人调用"就删掉, 否则以后想切回基础版激活方式时
+#      没有参照物。
+#
+# ---- ★ 已修复的旧核心缺陷(6 条; 用户已授权"改变线上行为没关系, 只要不改核心") -----------------
+#   授权与判据: 本模块允许修复旧核心的**逻辑缺陷**(不只是崩溃/UB 加固), 因为红线只有
+#   "不改 src/ 核心"。每条都写明"旧行为 → 修复 → 影响面", 便于日后对照或回退。
+#   ⚠️ (b)(c)(d)(e)(f) 这 5 条与序位 34(SoulStone, 基础版)是**同一批代码的两份拷贝**, 逐字同源
+#      ⇒ **两份都已修**; (a) 只存在于扩展版(基础版走表驱动的 GetPageActi, 无跨玩家组合表)。
+#   (a) GetExActiId(旧 :1363) —— 循环**只按 page 过滤, 不按 guid 过滤**, 开头算出的 `guid` 从未使用。
+#       旧行为: 只要**别的玩家**也有同一页且 6 个插槽全满, 本玩家就会拿到那个人的组合激活
+#               物品(遍历中后者覆盖前者)⇒ **跨玩家数据串味**。
+#       修复:   循环里加 `if (itr.first != guid) continue;`(去掉原先的 [[maybe_unused]])。
+#       影响面: 本玩家自己的行行为不变; 只有"同页存在别的玩家满格数据"这一异常场景变化。
+#   (b) UpdatePlayerDate(旧 :1326) —— 补页起点 `i = limitpageval - count` 算错。
+#       旧行为: 把**已有的页号重复插入**(limitpageval=5 / count=3 ⇒ 补 2,3,4,5 而不是 4,5)。
+#               线上表主键 `(玩家GUID, 页面)` + SavePlayerAllDate 的 REPLACE 把**库里的**重复行
+#               去重了 ⇒ 从外面看不出来; 但**内存 map 里留下同一页的多行**, 而
+#               CanInSetToSlot / CanRemoveSlot 是"遍历同一 guid+page 的所有行、后者覆盖前者"
+#               ⇒ 行数一旦翻倍, 这些函数的行为跟着漂移。
+#       修复:   起点改 `count + 1`(页号由 CreatePlayerDate 1..limitpageval 与 PlayerBuyPage
+#               maxpage+1 保证从 1 连续分配, 故 count 恰等于当前最大页号)。
+#       影响面: 新登录玩家补齐页数时不再插入重复页; 正常数据下 map 内容不变(只是不再有多余行)。
+#   (c) SendMutualData(旧 :181) —— 循环变量 `uint8 i`, 上界 `num + 1`。
+#       旧行为: 该玩家行数达到 255 时 `++i` 回绕成 0 ⇒ **死循环**(卡死跑这张地图的线程)。
+#       修复:   循环变量改 `uint32`。
+#       影响面: 行数 < 255 时完全一致(现实中恒成立); 只有极端数据下由"挂服"变成"正常下发"。
+#   (d) RemoveReq(旧 :1158) —— "先销毁 5 组物品、**最后**才 SetMoney(GetMoney() - money)"。
+#       旧行为: 1) 两边类型都是 uint32 ⇒ `money > GetMoney()` 时相减**回绕**成约 43 亿铜币
+#               (巨额收益); 2) 顺序上"物品已扣、钱不足" ⇒ 玩家白亏一组需求物品。
+#               旧路径上 IsBuyPageReq 会先校验钱, 但"看菜单时够钱、点确认时钱已被花掉"这个
+#               窗口是真实存在的(菜单展示与点击之间可相隔任意久)⇒ 不能只依赖那一次校验。
+#       修复:   把钱的校验前移到**任何扣除之前**(钱不够就一件物品都不扣、直接返回)。
+#       影响面: 钱够的正常路径完全一致; 钱不够时由"扣物品 + 钱回绕"变成"什么都不发生"。
+#               物品侧仍由 IsBuyPageReq 的 HasItemCount 把关(它决定菜单是否展示), 本函数不重复。
+#
+#   (e) PlayerBuyPage(旧 :428) —— 守卫 `page > GetPlayerMaxPage(player) + 1` 只挡住了**跳号**
+#       (page > maxpage + 1), **没挡住"重复购买已拥有的页"**(page <= maxpage)。
+#       判定依据(为什么是 bug): ① 守卫紧上面那句注释写的是"要按顺序购买页面" ⇒ 作者意图是
+#               "只能买下一页", 条件漏写了一半; ② page 由**客户端可控**的 gossip action 决定
+#               (SoulStoneExHooks.cpp: `page = action - GOSSIP_ACTION_SSEX_BUY`, 服务端无二次
+#               校验)⇒ 玩家可直接发 page = 1; ③ 作者在那段还留了"这个好像不能放到这里…"的
+#               TODO ⇒ 这段守卫是半成品。
+#       旧行为: 再扣一次需求 + 插入同页的第二行(等于花钱买一个已有的空页)。**不会破坏组合
+#               激活**(GetExActiId 取的是"最后一个 6 格全满的行", 空行不覆盖它), 属玩家自伤。
+#       修复:   条件改 `page != GetPlayerMaxPage(player) + 1`(只允许买下一个尚未拥有的页)。
+#       影响面: 正常路径(依次购买)完全一致; 只有"重复买旧页"这一客户端可控的畸形请求由
+#               "扣钱 + 插行"变成"什么都不做"。
+#       附带:   这也守住了 (b) 修复所依赖的不变量("页号从 1 连续分配、count 即最大页号")——
+#               PlayerBuyPage 正是维持该不变量的另一个入口(另一个是 CreatePlayerDate)。
+#   (f) AddOrRemovePlayerBuff(旧 :364) —— 三个分支都在 itemid / olditemid 为 0 时解引用空模板。
+#       旧行为: `SSEX_XQ` 分支在 itemid==0 时解引用空 pProto; `SSEX_FG` 分支在 itemid==0 时同上;
+#               `SSEX_CX` 分支在 olditemid==0 时解引用空 pProts。
+#               **可达**(不是纯理论): 核心 MiscHandler.cpp:100 只要求 gossipListId 仍在
+#               **服务端存储的菜单**里, 而本模块的 +3(拆卸)分支点击后**从不清菜单**
+#               (既不 ClearMenus 也不重发) ⇒ 同一个 CMSG_GOSSIP_SELECT_OPTION 包可以**重放**;
+#               第一次点击已把插槽清空, 重放时 GetOldItemId 返回 0 ⇒ olditemid == 0
+#               ⇒ 空指针解引用 ⇒ **崩服**(装了插件/能发包的玩家即可触发, 等于 DoS)。
+#       修复:   `SSEX_XQ` 走 CastItemSpells 内部的 `if (!proto) return;`(本次未改);
+#               `SSEX_FG` 补 `if (!pProto || !pProts) return;`(上一轮);
+#               `SSEX_CX` 补 `if (!pProts) return;`(**本轮** —— 上一轮加固只做了 XQ/FG, CX 漏了)。
+#       影响面: 正常路径(itemid / olditemid 都非 0 且都查得到)零影响 —— 那时两个指针本来就非空。
+#               只有"重放拆卸包 / 参数为 0"这两类畸形输入由"崩服"变成"什么都不做"。
+#       ⚠️ 教训: 上一轮本文件此处曾写"CX 走不到、守卫为纯防御"—— **那个结论是错的**。
+#          错因: 只看了"建菜单那一刻"的状态(CanRemoveSlot 靠 `!pProt` 让空槽不出现拆卸项),
+#          没算**两次事件之间状态会变化**(第一次点击把槽清空了, 第二次重放就落进空指针分支)。
+#          判"走不到"必须把**状态会在两次事件之间变化**算进去, 不能只看单次调用链。
+#
+# ---- 保留的旧核心既有行为(不要"顺手修正") ----------------------------------------------------
+#   - 5 个 SSCEX_* handler **一律返回 false**(旧代码这 5 个分支都没有 `return true`, 一律落到
+#     OnRecv 末尾的 `return false`)。旧 ChatHandler 是
+#     `if (lang == LANG_ADDON && sGCAddon->OnRecv(...)) return;` ⇒ 返回 false 时消息不被拦截,
+#     会继续按普通聊天消息走一遍(转发给公会/小队)。改成 true 会让这些消息不再被转发,
+#     属可观测的行为变化 ⇒ 如实保留。影响面: LANG_ADDON 客户端不显示, 仅"多转发一次"。
+#   - `IsActi` 在"一行都没匹配上"时返回 **true**(与"已激活"同值); `GetPlayerMaxPage` 数的是
+#     **行数**而不是最大页号; `IsData` 用的是 `itr->second.guid`(不是 `itr->first`);
+#     `SetActiId` 不 break(同一 guid+page 的所有行都写)。
+#   - `CanInSetToSlot` 开头先 `page > GetPlayerMaxPage(player)` 再 `if (!player || ...)`
+#     (顺序即如此, player 为空时先崩 —— 调用点保证非空, 照抄)。
+#   - `CanInSetToSlot` 的"同页同类型互斥"是 **6 段手写展开**(不是循环), 且**先 ClearMenus、
+#     后判 `!player || !pProto`**; `CanRemoveSlot` 在空槽时靠 `!pProt` 直接 return
+#     (⇒ 拆卸菜单只在插槽有物品时出现)。
+#   - `CanInSetToSlot` 存的是 `msg + "#" + 物品链接`; `CanRemoveSlot` 存的是
+#     `msg + "#" + std::to_string(olditemid)` —— **两者不同**, 不要统一。
+#   - `SendMutualData` 在 `limitpageval == 0` 时只发 "SSSEX_LIMIT_VAL"+"0" 就返回
+#     (不补发页数据、不提示); 且旧代码调了**两次** GetPlayerMaxPage(返回值必然相同,
+#     新实现合并为一次 —— 唯一一处"等价简化", 已在源码注释里标明)。
+#   - `IsBuyPageReq` 的 `VIP/军衔/转生/斗气值` 4 列读进来了但**从未参与判定**,
+#     只校验 5 组物品 + 金币 ⇒ 照抄(已在 SQL 注释里标明)。
+#   - gossip 的买页判断是 `action > GOSSIP_ACTION_SSEX_BUY`(**严格大于**, 不是 >=)。
+#   - `GetPlayerMsg` 用 `operator[]` ⇒ 会插入空串条目且从不清理(内存缓慢增长), 照抄不改成 find。
+#   - `SavePlayerAllDate` 每次存档**全表扫描**(OnPlayerSave 对每个玩家跑一遍), 属继承的
+#     性能欠账; 本序位不擅自改成按 guid 索引。
+#   - `SavePlayerSlotToSTL` **只改内存**不落库(旧 :313-314 两行调用被注释)⇒ 靠 OnPlayerSave 落库;
+#     `PlayerBuyPage` 里 `SavePlayerAllDate` 也被注释 ⇒ 同上。
+#
+# ---- ★ 与序位 34 的 gossip 交叉(旧核心就有, 如实保留) ----------------------------------------
+#   两个类都注册为 PlayerScript, 且**共用 sender 值**(107000 / 108000)⇒ 同一次点击会先后进入
+#   两个 handler。逐个核对只有一处串扰:
+#     扩展版的"买页"菜单 sender=108000 / action=111000+page; 基础版判的是
+#     `sender == 108000 && action > 108000`(基础版 GOSSIP_ACTION_SS_BUY = 108000)⇒ 也命中,
+#     并以 `page = action - 108000 = 3000 + page` 调 `sSoulStone->PlayerBuyPage`。
+#     而基础版 PlayerBuyPage 第一句是 `if (page != GetPlayerMaxPage(player) + 1) return;`
+#     (旧核心原为 `>`, 2026-09-18 修 (e) 时改的 —— 两种写法在这里都是"必然不相等")
+#     ⇒ 3000+page 必然越界, 直接返回, **无任何副作用**。
+#   反向不成立(基础版 action = 108000+page < 111000, 扩展版判的是 > 111000)。
+#   ⚠️ 另: 旧扩展版脚本名是 "SoulStonePlayerScript" —— 与基础版**同名**。新实现改用
+#      "ZhCharsSoulStoneEx_PlayerScript" 以避免重名(名字只用于日志/调试, 无功能影响)。
+#
+# ---- 日志变更(旧 sLog->outString -> 新) ------------------------------------------------------
+#   5 条 Load 汇总            -> LOG_INFO("server.loading", ...)       保留
+#   GCAddon 的"收到魂玉扩展操作码N" -> LOG_DEBUG("modules.mod-zh-chars")  保留(含原始消息)
+#   GCAddon 的 "page = %s, slot = %d, item = %d" -> LOG_DEBUG(...)     保留(改为打解析后的值)
+#   OnGossipSelect 的 msg     -> LOG_DEBUG("modules.mod-zh-chars")     保留
+#   AddOrRemovePlayerBuff 的 "olditemid = %u" -> LOG_DEBUG(...)        保留(降级, 原为无条件打印)
+#   (旧核心本序位**没有**像序位 34 那样按行刷屏的日志, 故无删除项。)
+#
+# ---- 线程安全: 同样用 std::recursive_mutex ----------------------------------------------------
+#   5 个 map 在旧核心是进程级全局且**无锁**, 但会被世界线程(OnAfterConfigLoad -> Load, 含
+#   `.reload config`)与地图线程(登录 / gossip / GCAddon handler / OnPlayerSave)同时触碰。
+#   ⚠️ **判据修正**: 本类的方法调用图其实是 **DAG(无环)** —— 但"无环"**不等于**"能用普通锁"。
+#      真正的判据是**有没有"持锁方法再进另一个加锁方法"这条边**: 本类有 9 条
+#      (SendMutualData->GetPlayerMaxPage、SendAllActiData->IsActi+SendActiDataToClient->GetExActiId、
+#      SetActi->GetExActiId+SetActiId、RemoveActi->GetExActiId+SetActiId、
+#      PlayerBuyPage->GetPlayerMaxPage+RemoveReq、CreatePlayerDate/UpdatePlayerDate->SavePlayerAllDate、
+#      CanInSetToSlot->GetPlayerMaxPage+GetItemType+GetItemPage、CanRemoveSlot->GetPlayerMaxPage)。
+#      每一条在 std::mutex 下都会**同线程死锁**(单线程也死、无编译警告)。
+#   ⇒ 用 recursive_mutex。SKILL 铁律 11 的判据表已按本序位的实测修正(原先写成"无环 ⇒ 普通锁",
+#     会把这种情况误导成死锁写法)。
+#   锁粒度收紧的地方: SendMutualData(只锁 limitpageval 读取) / SendPlayerDataForPage /
+#   CanInSetToSlot 的"收集 olditemid" / CanRemoveSlot 的"收集 olditemid"。
+#   刻意**保持同一临界区**的地方: PlayerBuyPage 的 `RemoveReq` + `insert`
+#   (否则别的线程可能在"已扣需求"与"已加页"之间插进来)。
+#
+# ---- 数据表决策(与 mod_zh_chars_world.sql 的"序位 35"节一一对应) -----------------------------
+#   A) `玩家魂玉扩展记录表`(9 列) / `魂玉扩展类型表`(3 列) / `魂玉组合配置表`(8 列)
+#      —— 全部**沿用中文表名 + 中文列名 = 线上真实表名, 零迁移、不 DROP**。
+#      依据: 旧 SoulStoneEx.cpp 的 5 条 SELECT 与 6 条 REPLACE 直接写中文表名与列名, 源码里
+#      **没有 CONFIG_ZHCN_DB 双分支**; 且仓库里搜不到这三张表的任何 DDL/INSERT ⇒ 存量线上表。
+#      ⚠️ `玩家魂玉扩展记录表` 存的是**玩家数据**却住在**世界库**(与序位 34 同因)。
+#      ⚠️ `td.itemid7` 读的**不是**"插槽7物品ID", 而是 SELECT 的第 9 列 `是否激活页面属性`。
+#   B) `魂玉页面购买需求激活表` —— **与序位 34 共用同一张表**(列序逐字相同), 本序位不重复建。
+#      两边的 C++ 各留一份结构体(SoulStoneBuyReqData / SoulStoneExBuyReqData)是旧核心的现状,
+#      **不合并**(合并会牵动已落地的序位 34); 但**改这张表时必须两处同步**。
+#   C) `魂玉扩展类型表` 与序位 34 的 `魂玉类型表` 是**两张独立的表**(基础版只认自己那张,
+#      扩展版只认这张)。同一物品要在两边都能镶嵌就得在两张表里各配一行 —— 旧核心的现状, 照抄。
+#   D) `魂玉组合配置表` 同一页**允许多行**(多套配方)⇒ 主键**不能**只取 `页面`。
+#      建表用"页面 + 6 个插槽物品"做联合主键: 语义上恰好是"同一页的同一套配方不重复"。
+#   E) `__通用配置` —— **不建表**(mod-zh-base 的框架级表), 复用序位 34 的豁免登记,
+#      本序位读的是 **ID = 101**(序位 34 读 ID = 100, 是同一张表的不同行)。
+#      同样保留旧核心的裸 SQL 而不用 sSwitch->GetParam(ST_SSEX), 理由与序位 34 完全一致
+#      (框架缓存只在装载钩子刷一次, 而本 Load 走 ON_AFTER_CONFIG_LOAD)。
+#   F) 不做中文化改名(本来就已经是中文名)。
+#
+# ---- 待办 ------------------------------------------------------------------------------------
+#   - 未编译验证(本机无工具链); 未开服冒烟。
+#   - 建议实测: ①发一条不带 '#' 的 `SSCEX_ITEM_TO_SLOT` 确认不再崩服(加固点 [1]);
+#     ②点一个陈旧的 gossip 条目(让 GetPlayerMsg 返回空串)确认 gossip 侧也不崩;
+#     ③镶嵌 / 替换 / 拆卸三条 gossip 流程 + 组合激活(6 插槽齐备后 SetActi 是否给出激活物品);
+#     ④`.reload config` 后 limitpageval 是否刷新(改 `__通用配置` ID=101);
+#     ⑤**双开两个角色**在同一个"页"上把 6 个插槽镶满, 确认彼此不再互相影响(缺陷 (a) 的回归);
+#     ⑥钱不够时点买页确认"一件物品都不扣"(缺陷 (d) 的回归);
+#     ⑦连点两次"购买同一页"(或直接构造 `GOSSIP_ACTION_SSEX_BUY + 已有页号`), 确认第二次
+#       什么都不发生、需求不再被扣(缺陷 (e) 的回归);
+#     ⑧**重放拆卸 gossip 包**(缺陷 (f) 的回归, 与序位 34 同法): 镶一个物品 -> 点"拆卸"成功
+#       清空插槽 -> **把同一个 CMSG_GOSSIP_SELECT_OPTION 包再发一次**。
+#       修复前: 第二次 olditemid==0 ⇒ 空 pProts ⇒ **崩服**; 修复后: 什么都不发生、不崩。
+#   - 注: 缺陷 (e) 已判定为 bug 并修复(见上一节), 不再有待拍板项。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 36 Talisman —— 法宝   ✅ active
+#
+# 旧核心规模: Talisman.h 49 行 + Talisman.cpp 841 行。
+# 旧核心 10 处侵入 -> 落点:
+#   DataLoader.cpp:247      sTalisman->Load()        (A)★ WorldScript::OnBeforeWorldInitialized
+#   (同一 Load 的手工重载路径)                        (A)  WorldScript::OnAfterConfigLoad(reload)
+#   Talisman.cpp 内         OnLogin / OnLogout       (A)  PlayerScript::OnPlayerLogin / OnPlayerLogout
+#   GCAddon.cpp:256-268     GC_C_TALISMAN 上行       (A)  sGCAddon->RegisterHandler("GC_C_TALISMAN")
+#   GCAddon.cpp:693         SendAllData 下发法宝值   (A)  sGCAddon->RegisterDataSender("TALISMAN_VALUE")
+#   MainFunc.cpp:549        case MF_TALISMAN         (A)  sMF->RegisterHandler(MF_TALISMAN)
+#   CreatureMod.cpp:181-208 击杀奖励                 (B)★ sRew->RegisterKillTalismanValueFn
+#   Player.cpp:2367         幸运抽奖取图标           (A)  见下 G) —— 已收敛到 base 接缝
+#   Player.cpp:11683        CanTakeMoreSimilarItems  ----  [已知差异 A] 无钩子可用, 不复刻
+#   CustomCommand.cpp:1070  GM 命令 `._add talismanvalue`  (C) ✅ 2026-09-26 已由本模块注册
+#   (旧 Player.h 的两个字段 + characters 一列 + character_talisman 表 -> 见"数据表决策")
+#
+#   (A) = 语义等价, 仅落点从"核心硬编码"改为"钩子/注册表";  (B) = 跨模块, 走 framework 注册表;
+#   (C) = 属别的批次, 本序位只暴露 API;  ★ = 含刻意偏离。
+#
+# ---- ★ 刻意偏离旧核心的地方(4 处, 全部是修复; 三段式留痕) --------------------------------------
+#   (a) Load() 的钩子时机
+#       旧行为: 旧核心把 `sTalisman->Load()` 挂在 DataLoader 的 OnAfterConfigLoad(DataLoader.cpp:247),
+#               而该钩子在 `sObjectMgr->LoadItemTemplates()` **之前**执行
+#               (新核心 World.cpp:297 < :525; 旧核心 World.cpp:1410 < :1613, 两边同一顺序)。
+#               `Load()` 里有一句 `if (sObjectMgr->GetItemTemplate(entry))` 过滤(旧核心逐字如此)
+#               ⇒ 该时刻恒返回 nullptr ⇒ `TalismanMap` **恒为空** ⇒ 每次开服后整个法宝功能
+#               **静默失效**(不崩服、不报错, 就是没反应), 只有运维手工 `.reload config` / `.rl all`
+#               (那时物品模板已加载)之后才恢复。
+#       修复:   主路径改挂 `WORLDHOOK_ON_BEFORE_WORLD_INITIALIZED`(新核心 World.cpp:1018, 晚于
+#               LoadItemTemplates(:525)、早于网络监听启动), 并**保留** `OnAfterConfigLoad(reload==true)`
+#               这条旧核心唯一能生效的路径 —— 运维的重载手段不能丢。
+#       影响面: 首开即正确(旧: 首开必坏); `.reload config` 行为不变。**纯增强, 无回退风险**。
+#   (b) EquipTalisman 的 ID 越界(客户端可控)
+#       旧行为: `ID` 来自 addon 协议 `GC_C_TALISMAN#action#ID#entry`, 旧核心只做
+#               `player->TalismanMap.find(ID)`; ID 越界(0 / 99 / atoi 负数转出的巨值)时 find 返回
+#               end() ⇒ **占用检查被跳过**, 但物品照样被销毁、属性照样被加上、且**不写进任何槽位**
+#               ⇒ 玩家可反复"装备"同一法宝, 每次永久叠加一遍属性(可叠加、可无限刷)。
+#       修复:   开头加 `ID ∈ [1, 7]` 校验(TALISMAN_SLOT_FIRST / TALISMAN_SLOT_LAST)。
+#       影响面: 合法 ID(1..7)完全一致; 只有畸形请求由"白送永久属性"变成"什么都不做"。
+#   (c) SaveTalisManValue(player, /*logout=*/false) 的落库守卫
+#       旧行为: 守卫 `sSwitch->GetValue(ST_TALISMAN) > player->TalismanValue` —— 当本命值
+#               **刚好涨到上限**时(这一击的增量恰恰把它顶满)该条件为假 ⇒ **这次增量不落库**
+#               (要等登出才写), 服务器崩溃即丢失。紧跟着的提示文案是"本命法宝信息已保存"
+#               ⇒ 作者意图就是"保存"。
+#       修复:   改成 `>=`(本命值恒被夹取到 [0, 上限] ⇒ 改后恒真)。
+#       影响面: 除"刚好顶满"这一击外完全一致; 该击由"不落库"变成"落库"。
+#   (d) ITEM_MOD_SPELL_HEALING_DONE / ITEM_MOD_SPELL_DAMAGE_DONE
+#       旧行为: `case A: case B: break;`(no-op, 注释写着 `// deprecated item mods`)。
+#       修复:   按新核心 `Player::ApplyItemMods`(Player.cpp:6794-7066)的现行写法改为
+#               `ApplySpellHealingBonus` / `ApplySpellDamageBonus`。
+#       理由:   法宝的语义就是"不占装备栏的装备", 属性口径应与"真装备上同一件物品"一致;
+#               旧核心那段是 ApplyItemMods 的**过期拷贝**(该 case 是上游后来才补上应用的)。
+#       影响面: 只有带这两个 mod 的法宝; 由"属性不生效"变成"与真装备一致"。
+#
+# ---- 已知差异(零核心改动下无法复刻) ------------------------------------------------------------
+#   [A] 旧 Player.cpp:11683 的 CanTakeMoreSimilarItems 修正
+#       (`if (sTalisman->HasTalismanEquiped(this, pProto->ItemId)) curcount++;`)
+#       **没有对应钩子**: 新核心 PlayerStorage.cpp:803 的该函数体内**没有任何** `sScriptMgr->On...`,
+#       而 OnPlayerBeforeStoreOrEquipNewItem(PlayerScript.cpp:490) / OnPlayerStoreNewItem(:375)
+#       都是 **void**(无法否决)且只覆盖商店/入库路径 ⇒ 不复刻。
+#       影响: 装了 MaxCount 受限法宝的玩家可**多拿 1 个**同名法宝放背包(旧核心会拦)。
+#             不影响"能否装备第二个"(装备路径的已装备 / 同组互斥 / 占用检查仍在, 见 EquipTalisman)。
+#   [B] GC_C_TALISMAN 分支旧核心**没有 `return true`**, 落到 OnRecv 末尾的 `return false`
+#       (消息不被拦截, 继续按普通聊天转发) —— 与序位 34/35 一样**照抄旧返回值**。
+#   [C] 旧核心那句 `PSendSysMessage("你正处在战斗中，更新法宝失败！", sCF->GetItemLink(entry).c_str())`
+#       的格式串里**没有 `%s`**, 多传的实参被忽略(旧核心笔误, 无副作用)。新核心该重载走 fmt 解析
+#       ⇒ 去掉多余实参(文案不变)。
+#
+# ---- 死代码(原样保留, 不启用也不删) ------------------------------------------------------------
+#   - 旧 Talisman.h 里被注释掉的 11 个方法声明(GetDescription / SendTalismanQuery / UpdateTalisman /
+#     UpdataDB / UpdatePlayerStat / OnCreatureKill / OnQuestComplete / OnKillStreak / OnBGWin /
+#     OnJoinEvent / OnWorldBossKill) —— 无声明、无实现。
+#   - 旧 TalismanPlayerScript::OnCreatureKill 的**函数体整段被注释**(真正的击杀奖励在
+#     UnitMod/CreatureMod 里) ⇒ 本模块**不注册** PLAYERHOOK_ON_CREATURE_KILL, 该钩子留给 CreatureMod。
+#   - `Talisman::GetName` —— 全仓(含旧核心)**无调用点**, 保留实现备将来使用。
+#   - EquipTalisman 里的"完成法宝炼化任务 91146"与末尾"掌天瓶"(SpiritPowerInterval)两个注释块。
+#   - 旧 Load() 的英文分支 `_talisman` —— 线上跑中文分支, 不迁移。
+#
+# ---- ★ 依赖倒挂: CreatureMod(击杀奖励)在 mod-zh-combat, 且早已落地 ----------------------------
+#   旧核心是 `CreatureKillRew::OnCreatureKill` 直调 `sTalisman->AddTalismanValue` / `SaveTalisManValue`,
+#   属"领域直调领域"。本项目分层是"领域模块只依赖 base + framework"(实测 modules/ 下**没有任何**
+#   领域 -> 领域的 `#include`) ⇒ 改为向 framework 的 sRew 注册回调:
+#       sRew->RegisterKillTalismanValueFn(...)   // 本序位(Talisman::RegisterToReward)
+#   由 CreatureMod 在 `击杀奖励法宝值` 处调 `sRew->AddKillTalismanValue(...)`。
+#   同一批给 `自定义等级值` 留了 `RegisterKillRankValueFn`(由序位 40 Rank 注册)。
+#   ⚠️ **未注册时静默跳过**: 旧核心这两个功能与 CreatureMod 同属一个编译单元, 必然存在;
+#      新架构下模块可被单独禁用(-DDISABLED_AC_MODULES), 回调为空是合法状态, 不能崩。
+#   顺带处理旧核心的一处笔误: `killed->IsDungeonBoss() || killed->IsDungeonBoss()`(同一判断
+#   重复两遍, `x || x` 恒等于 `x` 且该函数无副作用) ⇒ 简化为单次判断, **行为不变**
+#   (等价简化, 非修复)。另: 旧核心 Rank 分支的第三个实参**恒为 true**(每次都落库), 只有法宝
+#   分支才按 IsDungeonBoss() 决定 ⇒ 如实保留两者的差异, 不做统一。
+#
+# ---- 线程安全: std::recursive_mutex ------------------------------------------------------------
+#   状态会被**不同线程**触碰: 登录/登出、GCAddon 上行、MainFunc handler、GM 命令 -> 世界会话线程;
+#   击杀奖励(经 sRew 回调进来, 由 CreatureMod 的 OnPlayerCreatureKill 驱动) -> **地图更新线程**;
+#   Player::CanTakeMoreSimilarItems(HasTalismanEquiped) -> 会话线程与地图线程都有。
+#   选 recursive 而非普通锁的判据是"**有多少条『加锁方法 -> 另一个加锁方法』的边**"(数边, 不是看有无环):
+#     OnLogin -> ApplyOnLogin, AddTalismanValue;   OnLogout -> SaveTalisManValue;
+#     EquipTalisman -> IsMidItem, GetGroupId, GetEntryByID, SendPacket, UpdateTalismanValueOnEquip,
+#                      SendTalisManValue;   AddTalismanValue -> GetEntryByID, SendTalisManValue
+#   共 10+ 条边 ⇒ 普通 std::mutex **必然**同线程死锁(例: EquipTalisman 持锁 -> IsMidItem 再取锁)。
+#   纪律: ① 锁粒度收紧; ② 耗时的外部调用(发封包 / 落库 / AddItem)**尽量放到锁外**。
+#   (另: `Load()` 在锁内只做 `_map.swap(loaded)`, 查询全部走无锁助手 GetSlotEntry/GetValue ——
+#    读路径一律用 find, **绝不用 operator[]**, 不存在的键会插入一个空表, 那是写操作。)
+#
+# ---- 数据表决策(与 sql/base 的"序位 36"节一一对应) --------------------------------------------
+#   A) `__法宝`(世界库, 2 列: 法宝物品ID / 分组ID)
+#      —— **沿用中文表名 + 中文列名 = 线上真实表名, 零迁移、不 DROP**。
+#      依据: 旧 Load() 是 `sWorld->getBoolConfig(CONFIG_ZHCN_DB) ? 中文 : 英文` 双分支, 线上跑中文侧。
+#      语义: `分组ID == 0` ⇒ 本命法宝(只能装 7 号槽, 且不参与互斥); 非 0 ⇒ 互斥分组编号。
+#      英文表 `_talisman` 不迁移。
+#   B) `_法宝_装备记录`(角色库, 8 列: 角色GUID + 位置1..位置7)
+#      —— 旧核心 `character_talisman(guid, ID_1..ID_7)` 的中文化改名 + **加主键**。
+#      ⚠️ 旧表**没有主键**, 而旧核心用 `REPLACE INTO` 写它 ⇒ REPLACE 退化为普通 INSERT,
+#         **每次换装都新增一行**(与序位 30 的 characters_talent_req 同款缺陷)。
+#         旧核心登录时 `WHERE guid = %u` 只取**第一行** ⇒ "换过法宝的玩家, 登录后看到的是最初那套"
+#         —— 这是旧核心的既有行为。本迁移用 `INSERT IGNORE` 让新表主键自动去重, 保留的正是**第一行**
+#         ⇒ 与旧核心登录时的读数一致。旧表**刻意保留、不 DROP**。
+#   C) `_法宝_本命值`(角色库, 2 列: 角色GUID / 本命值)
+#      —— 旧核心 `characters.TalismanValue` 列的中文化搬家。旧列**不 DROP**(不碰核心表)。
+#   D) 两张角色库表的迁移块都放在 `CREATE TABLE` **之后**(守卫是"源存在 + 目标表为空";
+#      若放在建表之前, `SELECT COUNT(*) FROM 目标表` 会直接报错)。
+#   E) 旧核心那处"把自定义功能塞进核心预备语句"的 `CHAR_REP_TALISMAN`(旧 CharacterDatabase.cpp:607)
+#      —— 零核心改动下不再需要, 新实现用模块自己的 `CharacterDatabase.Execute("REPLACE INTO ...")`。
+#   F) GM 命令 `._add talismanvalue`(旧 `CustomCommand.cpp:1054-1074`, 表项在 `addCommandTable:143`;
+#      ⚠️ 本文档原写 `.talismanvalue` 是**简写笔误**, 真实键是 `._add talismanvalue`)
+#      —— ✅ 2026-09-26 已由本模块的 `src/Command/CharsCommandScript.cpp` 注册; 本序位提供
+#      **public** 的 `AddTalismanValue` / `SaveTalisManValue` 供其直接调用。
+#      命令侧照抄旧核心两行(`AddTalismanValue(target, value, /*kill=*/false)` + `SaveTalisManValue`),
+#      并加了一条旧核心没有的 `amount <= 0` 守卫(旧核心 `atoi` 无守卫 ⇒ 0 也会白写一次库)。
+#   G) `Player.cpp:2367` 与旧 `LuckDraw.cpp:73` 都调 `sTalisman->GetIcon(itemid)` 取图标
+#      ⇒ 本序位把它保留为 **public**(不碰模块状态, 故不加锁, 可从任何线程调)。
+#
+#      ★ 2026-09-20 更新(序位 51 LuckDraw 落地时): 唯一实现已**收敛到 base 的中立接缝**
+#        `sCF->GetItemInventoryIcon(entry, fallback)`(`mod-zh-base/src/CommonFunc/CommonFunc.h`
+#        说明 (8))。`Talisman::GetIcon` 保留 public API 与兜底串 `"TALISMAN_DEFAULT"`, 函数体
+#        改为**委托**它。
+#        原因: 旧核心里 LuckDraw.cpp:73 / Player.cpp:2367 / 本文件 :197 **三处调的是同一个函数**
+#        ⇒ 迁移后若 `LuckDraw`(mod-zh-economy)与 `Talisman`(本模块)各写一份, 就变成
+#        "旧核心一处实现、新核心两处", 是可维护性倒退; 而 `economy -> chars` 的领域→领域
+#        include 又是红线 ⇒ 走 base 中立接缝(纯查表函数, **不需要注册回调**)。
+#        行为: **完全等价**(同样的 `GetItemTemplate` + `sItemDisplayInfoStore` 两次查找、
+#        同样的 "TALISMAN_DEFAULT" 兜底), 调用方无需改动。
+#
+# ---- 日志变更(旧 sLog->outString -> 新) ------------------------------------------------------
+#   Load 汇总 -> LOG_INFO("modules.mod-zh-chars", "法宝: 装载配置 {} 条", count)
+#
+# ---- 待办 ------------------------------------------------------------------------------------
+#   - 未编译验证(本机无工具链); 未开服冒烟。
+#   - 建议实测: ①装 / 卸 / 互换法宝(含"同组互斥"与"本命只能装 7 号槽"两条提示);
+#     ②**构造越界 ID**(直接发 `GC_C_TALISMAN#0#99#<entry>`)确认不再白送永久属性(缺陷 (b) 回归);
+#     ③本命值顶满时击杀一个 BOSS, 确认这次增量也落了库(缺陷 (c) 回归);
+#     ④首开(不做任何 .reload)直接装法宝, 确认**开服即生效**(缺陷 (a) 回归 —— 旧核心此处必坏);
+#     ⑤`.reload config` 后改 `__法宝` 的内容能否刷新;
+#     ⑥击杀一个配了负数 `addTalismanValue` 的生物, 确认 200 码内队友都拿到(依赖倒挂接线回归)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 37 Recruit —— 招募(师徒 / 伙伴关系)
+#
+# 旧核心规模: Recruit.h 110 行 + Recruit.cpp 850 行 = 960 行。
+# 旧核心 12 处侵入 -> 落点:
+#   Player.h:1583  recruiterGUIDLow 字段      (A)  模块自管 `_pendingRecruiter`(一次性令牌)
+#   DataLoader.cpp:217      sRecruit->Load()   (A)  WorldScript::OnAfterConfigLoad
+#   MainFunc.cpp:517        case MF_RECRUIT    (A)  sMF->RegisterHandler(MF_RECRUIT)
+#   MainFunc.cpp:626/665/705 gossip 选择        (A)  sMF->RegisterSender(SENDER_RECRUIT_*)
+#   MainFunc.cpp:642/683/722 输入框分支         (B)★ sMF->RegisterCodeSender(SENDER_RECRUIT_NEW)
+#   MiscHandler.cpp:112     RecruitAcceptOrCancel 早派发 (A)★ PlayerScript::OnPlayerGossipSelect
+#   Player.cpp:592          RecruitXPReward(击杀)      (A)★ PlayerScript::OnPlayerGiveXP(KILL)
+#   Player.cpp:8021         RecruitXPReward(战场荣誉)   (A)★ PlayerScript::OnPlayerGiveXP(BATTLEGROUND)
+#   Player.cpp:26328        RecruitItemReward          (A)  PlayerScript::OnPlayerLootItem
+#   LootHandler.cpp:188/204/384/400 RecruitMoneyReward (A)★ PlayerScript::OnPlayerBeforeLootMoney
+#                                                          (★ 模块自行把"掉落总额"还原成"每人份额")
+#   Player.cpp:8007         RecruitHonorReward         ---- [已知差异 B] 无钩子, 零调用点
+#   (世界库 `__招募` / `__招募_掉落共享` + 角色库 `character_recruit` -> 见"数据表决策")
+#
+#   (A) = 语义等价, 仅落点从"核心硬编码"改为"钩子/注册表";  (B) = 跨模块, 走 framework 注册表;
+#   ★   = 含刻意偏离或关键手法。
+#
+# ---- ★ 本序位最需要留意的架构差异: 假面板(PopMsg)的重构 ----------------------------------------
+#   旧 `PopMsg` **手搓 SMSG_GOSSIP_MESSAGE**: 载具 GUID 写的是**被招募者自己**、menuId 硬编码 8000,
+#   且**不填充服务端 gossip 菜单**。它能工作, 全靠 `MiscHandler.cpp:112` 那一行早派发:
+#       if (sRecruit->RecruitAcceptOrCancel(GetPlayer(), menuId)) return;
+#   它排在 `GetItem(gossipListId)` / `GetSenderGUID() == guid` / `guid.IsPlayer()` 三道校验**之前**
+#   ⇒ "服务端菜单里根本没有这个条目"也不会被拒。
+#   新核心**没有**这个早派发点(铁律 4: 不复用 menuId 分派) ⇒ 改为**真实 gossip 菜单**:
+#     ① 显式 `GetGossipMenu().SetMenuId(RECRUIT_MENU_ID)` —— 核心 `guid.IsPlayer()` 分支要求
+#        `guid == _player->GetGUID() && menuId == GetGossipMenu().GetMenuId()`(MiscHandler.cpp:147);
+#     ② 载具 GUID 仍写**被招募者自己**(与旧封包一致)⇒ 该分支通过后落到最后的 `else`
+#        → `sScriptMgr->OnPlayerGossipSelect(_player, menuId, sender, action)`(:215);
+#     ③ 回执由 RecruitHooks.cpp 的 `PlayerScript::OnPlayerGossipSelect` 按 `menu_id == RECRUIT_MENU_ID`
+#        转回 `RecruitAcceptOrCancel`。
+#   ★ 封包字段归属**逐字照抄旧封包**: 旧 PopMsg 把 "公告" 写在 Message(选项文本)位、把 `text`
+#     写在 BoxMessage(弹窗文本)位(`coded=0`、`boxMoney=0`), 本实现用
+#     `AddGossipItemFor(player, GOSSIP_ICON_CHAT, "公告", SENDER_RECRUIT_ACCEPT,
+#                       GOSSIP_ACTION_INFO_DEF, text, 0, false)` 保持同一呈现, 不改客户端观感。
+#   ⚠️ `PlayerMenu::ClearMenus()` 只清条目(`_menuItems` / `_menuItemData`), **不重置 menuId、
+#      不重置 senderGUID** ⇒ PopMsg 里必须每次都显式 `SetMenuId`, 不能指望 Clear 帮你复位。
+#
+# ---- ★ framework 侧的新增接口: 输入框(code)注册表 --------------------------------------------
+#   旧核心把输入框分支写成三个载体(item / creature / gameobject)各一份的领域直调:
+#       MainFunc.cpp:642/683/722   `if (sRecruit->RecruitFriend(player, sender, code)) return;`
+#   而迁移前 framework 的三个 `All*Script::On*GossipSelectCode` 是**空实现**, 其注释原文:
+#       "输入框类子功能 (兑换码/招募/彩票等) 由对应领域模块自行注册接管, 此处仅兜底清除对话,
+#        不处理未知 code。"
+#   ⇒ 本序位给 framework 补上 code 注册表(模块间无 include, 只能走注册表):
+#       MainFunc.h   using MFCodeHandler = std::function<void(Player*, Object*, uint32, uint32, char const*)>;
+#                    void RegisterCodeSender(uint32 sender, MFCodeHandler, std::string name = "");
+#                    void DoActionCode(Player*, Object*, uint32 sender, uint32 action, char const* code);
+#                    std::unordered_map<uint32, CodeEntry> m_codeSenders;
+#       MainFunc.cpp 实现二者, 并把三个 All*Script 的 `On*GossipSelectCode` 接到 DoActionCode。
+#   ⚠️ 兜底语义**保持不变**: 未注册的 sender 仍然只 `ClearGossipMenuFor`(不处理未知 code),
+#      与迁移前逐字一致 ⇒ 对其它模块零影响。
+#   ⚠️ `CanCreatureGossipSelectCode` / `CanGameObjectGossipSelectCode` 的**返回值语义也不变**
+#      (`return code && *code;`)—— 返回 true 会拦截核心后续的 `_player->OnGossipSelect`
+#      (MiscHandler.cpp:178-179 / :200-201), 不能顺手改成恒 true。
+#
+# ---- ★ 刻意偏离旧核心的地方(4 处, 全部是修复; 三段式留痕) --------------------------------------
+#   (a) `AddSubMenuOrDoAction` 的 `SENDER_RECRUIT_CHAR_DISMISS` / `action == 0` 分支空指针解引用
+#       旧行为: 旧核心写 `DismissRecruit(GetRecruiterData(player)->guidLow, player->GetGUID())`,
+#               对 `GetRecruiterData(player)` 的返回值**没有判空**。当"招募我的那个角色已被删除"
+#               (或角色缓存里查不到)时, `->guidLow` 就是**空指针解引用** ⇒ 崩服。
+#               (该分支的入口是菜单里的"解除招募关系"项, 玩家可正常点出来。)
+#       修复:   先判空, 为空则跳过这一条(菜单照常显示, 只是不给出可点的解除项)。
+#       影响面: 正常情况(招募者角色还在)完全一致; 只有"招募者已被删号"时由**崩服**变成"不显示该项"。
+#   (b) `RecruitAcceptOrCancel` 的判空顺序
+#       旧行为: 开头就是 `ObjectAccessor::FindPlayerInOrOutOfWorld(MAKE_NEW_GUID(
+#               player->recruiterGUIDLow, ...))`, 排在 `if (player && recruiter)` **之前**
+#               ⇒ `player` 为空时先解引用。
+#       修复:   先 `if (!player) return true;`, 再取令牌。
+#       影响面: 当前唯一调用点(PlayerScript::OnPlayerGossipSelect)传的必非空 ⇒ **线上行为不变**;
+#               纯粹是"防将来被别的调用方误用"的加固。
+#   (c) `RecruitAcceptOrCancel` 的 `RecruitTemplate` 未初始化读(UB)
+#       旧行为: `RecruitTemp` 是 POD, 旧核心只赋了 `recruiterGUIDLow` / `friendGUIDLow` 两个字段
+#               ⇒ 其余四个字段是 **indeterminate value(未初始化读, UB)**。
+#               危害不止"读到脏值": `friendPlayedTime` 会被登录时的"按累计游戏时长补发奖励"
+#               当基线(`GetTotalPlayedTime() - friendPlayedTime` 在 uint32 下回绕成巨大值)
+#               ⇒ **被招募者登录当场连发三封奖励邮件**; `timeRewarded1..3` 为随机真值还会让
+#               "是否已发过"的判断乱掉(可能永远不发、也可能重复发)。
+#       修复:   显式置 `friendPlayedTime = 0` / `timeRewarded1..3 = false`。
+#       影响面: 被招募者登录时**不再**凭空收到三封奖励邮件; 三档奖励改为按真实累计时长正常发放。
+#   (d) ★ 确认框**可重放** ⇒ 重复发放整套招募奖励
+#       旧行为: 假面板由 `MiscHandler.cpp:112` 的 menuId 早派发驱动, 它排在核心的
+#               `GetItem(gossipListId)` / `GetSenderGUID()` 校验**之前**; 而 `RecruitAcceptOrCancel`
+#               既**不清菜单**、也**不消费** `player->recruiterGUIDLow`
+#               ⇒ 同一个 `CMSG_GOSSIP_SELECT_OPTION`(menuId = 8000)可以**反复发送**, 每次都重跑
+#               一整套确认流程: `sReq->Des` 再扣一次需求、双方奖励再发一次、`RecruitInfo` 再插一行、
+#               `character_recruit` 再写一行、全服公告再刷一次。危害外溢到对方与数据库。
+#       修复:   把"待确认的招募者"做成**一次性令牌**(`_pendingRecruiter`, 消费即 erase);
+#               重放时找不到令牌 ⇒ 什么都不做(`return true` 但不进任何分支)。
+#       影响面: 正常确认(点一次)完全一致; 重放由"再发一整套奖励"变成"什么都不做"。
+#       ⚠️ 令牌的生命周期: RecruitFriend 写入 -> RecruitAcceptOrCancel 消费 -> OnLogout / OnLogin
+#          各 erase 一次(防 ObjectGuid 复用导致的脏读)。
+#
+# ---- ★ 等价简化 / 等价升级(留痕但不计入"已修复缺陷"数, 避免虚高) --------------------------------
+#   (e) 旧 `Player.cpp:8019` 的战场经验折算 `GiveXP(uint32(honor * (3 + getLevel() * 0.30f)), nullptr)`
+#       在新核心里多乘了 `sWorld->getRate(RATE_XP_BATTLEGROUND_BONUS)`(上游后来补的)。
+#       本实现**跟随新核心**: 共享出去的 xp 直接用钩子给的 `amount`, 不再自己算
+#       ⇒ 招募者拿到的战场经验与"本人拿到的"一致(旧核心反而与本人不一致)。
+#   (f) `AddSubMenuOrDoAction` 的 `SENDER_RECRUIT_CHAR_INFO_LIST` 分支里, 旧核心连调 4 次
+#       `GetRecruiterData(player)`(每次都是一遍全表遍历), 结果相同 ⇒ 只取一次。
+#   (g) 旧 `player->SetLevel(GetInsLevel(), true)` -> 新核心无 `SetLevel` ⇒
+#       `player->GiveLevel(uint8(GetInsLevel()))`。`GiveLevel` 是"升到该等级"的正式路径
+#       (含天赋点、等级邮件等副作用), 与本功能"被招募者立即提升等级"的奖励语义一致。
+#   (h) 旧 `strcmp(ip1.c_str(), ip2.c_str()) == 0` -> `ip1 == ip2`(std::string 逐字比较)。
+#   (i) 旧 `DismissRecruit(..., player->GetGUID())` 把 ObjectGuid 隐式截断成 uint32 传参
+#       (恰好等于 guidLow) ⇒ 显式写 `player->GetGUID().GetCounter()`。
+#
+# ---- 保留旧行为(看起来奇怪, 但**不要**顺手改) --------------------------------------------------
+#   - `UpdateRecruitDB` 的 INSERT **不做幂等**: 旧核心只在新招募时调一次, 且上游有
+#     `IsRecruited` 兜底; 改成 INSERT IGNORE 会改变线上已有重复行的可见行为, 收益为零。
+#   - `case SENDER_RECRUIT_CHAR_INFO` 只 `AddGossipItemFor` 而**不重发菜单** ⇒ 客户端看不到这条
+#     "名字/等级/公会"信息(旧核心的既有表现), 照抄。
+#   - 第三封奖励邮件正文以 `"n\n这是..."` 开头(旧核心把 `\n` 打成了 `n`), 照抄。
+#   - `oss << "等级 :" << ... << "\n";;` 的双分号(无副作用), 照抄。
+#   - `UpdateHasRewad` 的拼写(应为 Reward)—— **逐字保留旧名**, 便于与旧核心逐行对照。
+#
+# ---- 已知差异(零核心改动下无法复刻) ------------------------------------------------------------
+#   [A] ★ **原"组队金币共享基数"差异已消除**(2026-09-18 修订)
+#       起因: 最初选用的 `LootScript::OnLootMoney(player, gold)` 给的是**掉落总额**、拿不到 `Loot*`
+#             ⇒ 组队时招募者会按总额分成, 比旧核心的"每人份额"多拿。
+#       现方案: 改挂 `PlayerScript::OnPlayerBeforeLootMoney(Player*, Loot*)`(LootHandler.cpp:199)。
+#             它是**唯一同时拿到 `Loot*` 与"尚未清零的总额"**的钩子(排在 `NotifyMoneyRemoved()`
+#             与 `loot->gold = 0` 之前), 且**只触发一次**(在组队分支之前)。
+#             份额由模块自己还原: `shareMoney && group` ⇒ `loot->gold / playersNear.size()`,
+#             判据逐字对齐核心 —— 实现与全部推导见 Recruit.cpp 的 `RecruitLootMoney` 注释。
+#             ⚠️ `shareMoney` 是核心处理器里的局部变量, 钩子看不到, 用等价判据还原:
+#                "掉落源是**已死生物**"(`sourceWorldObjectGUID` 指向的 Creature 存在且 `!IsAlive()`);
+#                偷窃(活着的生物) / 物品容器 / 尸体骨头 / GameObject 一律判 false。
+#             ⚠️ 人数统计必须用**新核心**的 `IsAtLootRewardDistance`(核心分钱用的就是它), 不能用
+#                旧核心的 `IsAtGroupRewardDistance`。
+#       ⇒ 现已与旧核心逐字一致(单人 / 组队 / 箱子 / 偷窃四种情形全覆盖)。
+#   [A'] 上述复刻的唯一残差: 核心在 `PLAYER_FLAGS_NO_PLAY_TIME` 时于 LootHandler.cpp:197 提前 return,
+#       **连钩子都不触发** ⇒ "无游戏时间"的账号拾取时, 旧核心仍会共享、本实现不会。
+#       影响面仅限受限账号(且该分支下拾取者本人也拿不到钱), 判定为可接受。
+#   [B] `RecruitHonorReward`(荣誉共享)**无可用钩子**:
+#       新核心 `Player::RewardHonor` 体内只有 `OnPlayerVictimRewardBefore/After`, 而
+#       `OnPlayerVictimRewardAfter` 拿到的 `honor_f` 是**除以 groupsize / 乘光环 / 乘 RATE_HONOR
+#       之前**的原始值, 且只在"击杀玩家"分支触发 ⇒ 既算不准, 也覆盖不到战场荣誉跳数。
+#       (评估过的替代 —— 用 `OnPlayerVictimRewardAfter` 自己复算 —— 会与核心公式重复维护, 已否。)
+#       ⇒ 保留 `RecruitHonorReward` 的**实现与 public 接口**(将来若有钩子/命令批次可直接调),
+#          但本序位**没有任何调用点**; `__招募_掉落共享` 里 `物品ID = 1` 那一行因此不生效。
+#   [C] `RecruitXPReward` 透传给招募者的 `groupRate`:
+#       旧核心把击杀者的 `_groupRate` 原样传给 `recruiter->GiveXP(xp, _victim, _groupRate)`;
+#       新钩子不提供该值 ⇒ 本实现用默认 `1.0f`。该参数在 `Player::GiveXP` 里**只**用于
+#       `SendLogXPGain(..., group_rate)`(客户端经验日志的显示值), **不影响经验数量**
+#       ⇒ 影响仅为招募者经验日志那一行的显示。
+#   [D] `RecruitXPReward` 的宠物经验分支: 旧核心用 `_group`(KillRewarder 的成员)判断
+#       `pet->GivePetXP(_group ? xp/2 : xp)`; 新钩子不提供 ⇒ 调用侧改传 `player->GetGroup()`,
+#       语义等价(被奖励的玩家与击杀者同组)。
+#
+# ---- 死代码(原样保留, 不启用也不删) ------------------------------------------------------------
+#   - 旧 `FunctionCollection.cpp:158/793/805/828/841/863/876` 有 **7 处被整段注释掉的**
+#     `sRecruit->AddMainMenu / AddSubMenuOrDoAction / RecruitFriend` 调用 —— 那是更早一版的
+#     gossip 挂载方式(按实体具名脚本), 已被 `MainFunc.cpp` 的版本取代。不迁移, 仅登记。
+#   - 旧 `Load()` 的英文分支 `_recruit` / `_recruit_lootshare` —— 线上跑中文分支, 不迁移。
+#   - 旧核心 `Player::recruiterGUIDLow` 字段(新核心无此字段, 由模块自管 map 承载)。
+#
+# ---- ★ 本序位踩到的新核心 API 陷阱(后续序位直接用这张表, 别再踩) ------------------------------
+#   | 旧核心写法                                    | 新核心正确写法                                    |
+#   |-----------------------------------------------|---------------------------------------------------|
+#   | `player->GetSession()->SendNotification("中文")` | `ChatHandler(player->GetSession()).SendNotification(std::string_view("中文"))` |
+#   | `sWorld->GetGlobalPlayerData(low)`             | `sCharacterCache->GetCharacterCacheByGuid(ObjectGuid::Create<HighGuid::Player>(low))` |
+#   | `sWorld->GetGlobalPlayerGUID(name)`            | `sCharacterCache->GetCharacterGuidByName(name)`(返回 ObjectGuid, 取 `.GetCounter()`) |
+#   | `ObjectAccessor::FindPlayerInOrOutOfWorld(g)`  | `ObjectAccessor::FindPlayerByLowGUID(low)`        |
+#   | `MAKE_NEW_GUID(low,0,HIGHGUID_PLAYER)`         | `ObjectGuid::Create<HighGuid::Player>(low)`       |
+#   | `player->GetGUIDLow()`                         | `player->GetGUID().GetCounter()`                  |
+#   | `player->SetLevel(lv, true)`                   | `player->GiveLevel(uint8(lv))`                    |
+#   | `sWorld->SendScreenMessage(text)`              | `ChatHandler::BuildChatPacket(CHAT_MSG_RAID_BOSS_EMOTE, LANG_UNIVERSAL, nullptr, nullptr, text)` + `sWorldSessionMgr->SendGlobalMessage(&data)` |
+#   | `CharacterDatabase.DirectPExecute("...%u", x)` | `CharacterDatabase.Execute("...{}", x)`(`{}` 占位符, **不是 `%u`**) |
+#   | `#include "WorldSession.h"` 后直接用 `sWorldSessionMgr` | **必须**再 `#include "WorldSessionMgr.h"`(WorldSession.h **不**传递包含它) |
+#   | 金币共享想要"每人份额"                        | 挂 `PlayerScript::OnPlayerBeforeLootMoney(Player*, Loot*)`, 自己用 `loot->gold / 同距离人数` 还原 |
+#
+#   ⚠️ 第 1 行是本序位**真踩到**的第一处:`WorldSession` 在新核心里**没有** `SendNotification`
+#      这个成员(只有 `SendAuction*Notification`)。写成 `player->GetSession()->SendNotification(...)`
+#      会直接编译失败。正确入口是 `ChatHandler(WorldSession*)::SendNotification(std::string_view)`。
+#      (mod-zh-items 的 ItemMod.cpp:46 里早就记了这条替换, 迁移时漏看 —— 记在这里备查。)
+#      ⚠️ 参数必须显式 `std::string_view`: 否则命中 `SendNotification(char const* fmt, Args&&...)`
+#         重载, 中文文案里的 `|cFF...|r` 会被 fmt 当格式串解析。
+#
+#   ⚠️ 最后一行是**真踩到**的第二处, 而且是"**选错钩子**"而不是"写错 API":
+#      新核心与金钱有关的三个钩子里, 只有 `OnPlayerBeforeLootMoney` 同时给出 `Loot*` 与"未清零的总额",
+#      而它**只触发一次**(排在组队分支之前)。最初按"谁能拿到金额"选了 `LootScript::OnLootMoney`,
+#      它给的是**总额** ⇒ 组队时招募者会多拿(详见已知差异 [A] 的复刻方案)。
+#      ★ 教训(可推广到后续序位): **选钩子不能只看"参数里有没有我想要的数"**, 要回到**调用点**
+#        逐行读上下文 —— 尤其"在循环内还是循环外"、"在清零/删除之前还是之后"、"在分支的哪一侧"。
+#        核对方式: 搜该钩子在 `src/` 下的**全部**调用点(本序位三个钩子全仓各只有一处), 逐个读前后 10 行。
+#
+# ---- 线程安全: std::recursive_mutex(不是 std::mutex) ------------------------------------------
+#   状态会被**不同线程**触碰:
+#     - OnLogin / OnLogout、OnPlayerGossipSelect、MainFunc handler -> 世界会话线程;
+#     - OnPlayerGiveXP(击杀经验, 由 KillRewarder 驱动) -> **地图更新线程**(MapUpdater 多线程并行);
+#     - OnPlayerLootItem / OnPlayerBeforeLootMoney -> 会话线程(拾取 handler), 但拾取也可能由地图线程驱动
+#       ⇒ 一并按"可能并发"处理。
+#       (注: `RecruitLootMoney` 只读核心对象、不碰模块状态, 故它**自己不加锁**; 加锁在它调用的
+#        `RecruitMoneyReward` 里 ⇒ 不构成"加锁方法 -> 加锁方法"的边, 不计入下面的边数。)
+#   选 recursive 而非普通锁的判据是"**有多少条『加锁方法 -> 另一个加锁方法』的边**"(数边, 不是看有无环):
+#     RecruitAcceptOrCancel -> GetRecruiterData, UpdateRecruitDB
+#     AddSubMenuOrDoAction  -> GetRecruiterData, GetFriendsDataList, DismissRecruit,
+#                              RecruitTelePort, GetDissReqId1/2
+#     RecruitFriend         -> IsRecruited, GetFriendAmount, IsRecruitYourRecruiter,
+#                              CrossFaction, GetPlayersLimit, GetRecReqId, PopMsg
+#     RecruitItemReward / RecruitMoneyReward / RecruitXPReward / RecruitHonorReward
+#                           -> GetItemCount, GetRecruiterData
+#     OnLogin               -> GetRecruiterData, UpdateHasRewad
+#   共 20+ 条边 ⇒ 普通 `std::mutex` **必然**同线程死锁(例: AddSubMenuOrDoAction 持锁 ->
+#   GetRecruiterData 再取锁)。故用 `std::recursive_mutex` + `mutable`(const 查询方法也要能加锁)。
+#   纪律: ① 锁粒度收紧; ② 耗时的外部调用(发封包 / 落库 / AddItem / MailRew)**尽量放到锁外**
+#   (先在锁内取数据、再在锁外做动作)。
+#
+# ---- 数据表决策(与 sql/base 的"序位 37"节一一对应) --------------------------------------------
+#   A) `__招募`(世界库, 14 列)与 `__招募_掉落共享`(世界库, 5 列)
+#      —— **沿用中文表名 + 中文列名 = 线上真实表名, 零迁移、不 DROP**。
+#      依据: 旧 Load() 是 `sWorld->getBoolConfig(CONFIG_ZHCN_DB) ? 中文 : 英文` 双分支, 线上跑中文侧。
+#      内容 = 运营手工配置(需求模板 / 奖励模板 / 数量上限 / 时间档位 / 概率), **无法由 dump 复原**
+#            ⇒ 只写 `CREATE TABLE IF NOT EXISTS`; 且**不猜主键**(旧核心从未提供 DDL)。
+#      ⚠️ `__招募_掉落共享`.`物品ID` 不是真的物品 ID, 而是**伪条目**:
+#            0 = 金币, 1 = 荣誉, 2 = 经验, 其余 = 真实物品 entry。
+#   B) `character_recruit`(角色库, **至少 8 列**)
+#      —— 已知列: `recruiter` / `friend` / `recruiterGUID` / `friendGUID` / `friendPlayedTime`
+#         (旧核心 INSERT 写入的 5 列) + `timeRewarded1..3`(旧核心 SELECT / UPDATE 用到的 3 列)。
+#         ⚠️ 真实列数可能更多, 不要凭这份清单去 CREATE —— 见下面"只读写不建表"。
+#      —— 旧核心遗留的**存量表**, 线上真实存在(旧核心有三处活代码在写它:
+#            INSERT / DELETE / UPDATE timeRewardedN, 且重置指令 CustomCommand.cpp:701 会
+#            `TRUNCATE character_recruit`), 但:
+#              · 源码里**没有** CONFIG_ZHCN_DB 中文分支 ⇒ 线上表名**本来就是英文**,
+#                硬改成中文名会建出一张空表、线上数据读不到且**不报错**(铁律 8 的例外段);
+#              · 全仓(含旧核心 data/sql)**搜不到任何 DDL** ⇒ 不知道线上真实主键/列类型。
+#      ⇒ ⚠️ **更正(2026-09-22)**: 原文写"沿用英文原名、**只读写不建表**, 并登记进
+#        sql/base/verify_exempt.txt"、"**全新安装**必须先有这张表(从线上 dump 导入)" ——
+#        现 DDL **已并入** `mod_zh_chars_characters.sql`(8 列, ★ **刻意不建唯一键**, 见该文件
+#        内注释), 豁免登记**已移除** ⇒ **全新安装也能一键建出, 不再需要 dump**。
+#        见本文件末尾「追加 3」。
+#   C) 本序位**0 段迁移**: 两张世界库表沿用中文名(无需改名), 角色库表沿用英文名(无需改名)。
+#
+# ---- 日志变更(旧 sLog->outString -> 新) ------------------------------------------------------
+#   Load 汇总 -> LOG_INFO("modules.mod-zh-chars",
+#                         "招募: 装载招募关系 {} 条 / 招募配置 {} 条 / 掉落共享 {} 条", ...)
+#
+# ---- 待办 ------------------------------------------------------------------------------------
+#   - 未编译验证(本机无工具链); 未开服冒烟。
+#   - 建议实测: ①A 招募 B 成功后, **让 B 反复点确认框**(重发 CMSG_GOSSIP_SELECT_OPTION, menuId=8000),
+#     确认只生效一次(缺陷 (d) 回归 —— 旧核心此处会重复发奖励);
+#     ②新招募一对, 让被招募者登录, 确认**不会**凭空收到三封奖励邮件(缺陷 (c) 回归);
+#     ③招募者删号后, 被招募者点"解除招募关系", 确认不崩服(缺陷 (a) 回归);
+#     ④带输入框的"招募新的伙伴"填一个不存在的名字 / 空名字, 确认提示正确且菜单被清
+#       (framework 的 RegisterCodeSender 接线回归);
+#     ⑤**金币共享的基数**必须逐个分支确认(见已知差异 [A] 的复刻方案):
+#       ⑤-1 组队击杀精英怪后拾取金币 ⇒ 招募者应拿到 `总额 / 同距离人数`(**不是**总额);
+#       ⑤-2 单人不组队拾取金币 ⇒ 招募者应拿到**总额**;
+#       ⑤-3 组队开箱子 / 开锁盒拾取金币 ⇒ 招募者应拿到**总额**(该分支核心不做均分);
+#       ⑤-4 组队偷窃(拾取活着的生物) ⇒ 招募者应拿到**总额**(同上);
+#       任一条不符 ⇒ 回到 Recruit.cpp 的 `RecruitLootMoney` 对判据(核心 LootHandler.cpp:169-179);
+#     ⑥`.reload config` 后改 `__招募` 的内容能否刷新(与旧核心同钩子, 应能)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 38 StatPoints —— 斗气(可分配属性点)   ✅ active
+#
+# 旧核心规模: StatPoints.h 23 行 + StatPoints.cpp 568 行。
+#
+# 旧核心 9 处侵入 -> 落点(全部 (A) 级):
+#   DataLoader.cpp:228   sStatPoints->Load()           (A) WorldScript::OnLoadCustomDatabaseTable
+#   StatPoints.cpp:327   OnLogin -> LoadPlayerData      (A) PlayerScript::OnPlayerLogin
+#                        + Apply(true)
+#   StatPoints.cpp:333   OnLogout -> UpdateDB           (A) PlayerScript::OnPlayerLogout
+#   StatPoints.cpp:342   NPCStatPoints                  (A) CreatureScript("NPCStatPoints")
+#   GCAddon.cpp:126-137  GC_C_STATPOINTS                (A) sGCAddon->RegisterHandler(...)
+#   MainFunc.cpp:556     case MF_STATPOINTS             (A) sMF->RegisterHandler(MF_STATPOINTS)
+#   Reward.cpp:207-222   奖励模板的斗气点(在线, 带上限)  (A) sRew->RegisterStatPointsRewarder
+#   Reward.cpp:373-375   邮件奖励(在线 / 离线)           (A) sRew->RegisterStatPointsRewarder{,Offline}
+#   CustomCommand.cpp    ._add sps / ._reset sps        —   GM 命令, 属**命令批次**;
+#                                                           ✅ 2026-09-26 已由本模块自己注册
+#
+# ⇒ 命令批次落地方式(2026-09-26): 本序位只提供 API, **命令表由本模块自己注册** ——
+#   `src/Command/CharsCommandScript.cpp`(新文件)注册 `._add sps` / `._reset sps`,
+#   与 framework 的 `{ "_add", … }` 分类节点**合并**(不是覆盖, 机制见该文件头第二节)。
+#   ⚠️ 旧 `._add sps` 的上限语义与 `Rew()` **不同**(见文末"待办"原记录), 故**另开**了
+#      `StatPoints::AddStatPointsCapped`(语义 = "顶到上限为止") + `GetOwnedPoints`
+#      (总数 = 未分配池 + 已分配到各属性之和), **没有**复用 `AddStatPoints`(奖励路径语义)。
+#
+# ★ Load() 的钩子选型: OnLoadCustomDatabaseTable(**不是** OnBeforeWorldInitialized)
+#   这是本序位容易照抄序位 36 踩错的点: Talisman 的 Load() 里有 `GetItemTemplate` 过滤,
+#   必须晚于 LoadItemTemplates ⇒ 才偏离到 OnBeforeWorldInitialized。
+#   **本序位的 Load() 只查库**, 不碰物品模板 ⇒ 用本域的常规落点即可, 不需要偏离。
+#
+# 保留的旧核心既有行为(不要"顺手修正"):
+#   - `Load()` 只 `Fetch()` **第一行**、不循环(表配了多行也只有第一行生效);
+#   - 落库串是 "n0 n1 ... n12 ", **末项后带一个尾随空格**;
+#   - 读取时空串 / 查不到行 ⇒ 保持"全 0";
+#   - `AddGosip` / `OpenPanel` 只显示"每点增加 N > 0"的项;
+#   - `Ins` 点数不足时**静默**返回(无提示), 而 `AddPoints` 会提示"点数不足！"并关菜单;
+#   - `Des` 减不动时仍会走完 Apply(true) + UpdateDB + OpenPanel(空转);
+#   - `NPCStatPoints::OnGossipHello` 只发 addon 面板、**不弹 gossip 菜单**
+#     (旧核心 `return true;` 之后的 ClearMenus + AddGosip 是不可达死代码);
+#   - 奖励上限比较是 `uint32 total < int32 limit`(负上限会被提升成巨大值 ⇒ 等价于不设限)。
+#
+# 数据表:
+#   世界库 `__斗气`(12 个 `每点增加*` 列) —— 旧核心 CONFIG_ZHCN_DB 的**中文分支**,
+#     线上真实表名(CONVENTIONS.md §4.5: `__斗气` | `_stat_points`), 零迁移。
+#     ⚠️ 列序 = StatPointsTypes 的 1..12(耐力/敏捷/力量/智力/精神/命中/爆击/攻强/甲穿/
+#        法强/法穿/急速) —— 旧 `Load()` 是 `stat_muil[i] = fields[i - 1]`, 串位即全体错位。
+#   角色库 `_斗气`(角色GUID / 点数数据), 迁移自 `characters.stat_points`。
+#     ⚠️ `点数数据` **沿用旧核心的"空格分隔 13 个数字"串格式**, 没有拆成 13 个数值列 ——
+#        理由见 sql/base/mod_zh_chars_characters.sql 的"★ 为什么"一节: 列式表的迁移只能靠
+#        SUBSTRING_INDEX 逐个切, 线上某行若是双空格 / 前导空格 / 不足 13 段就会**串位**,
+#        而这是玩家资产、错了没法回滚; 沿用旧串则迁移退化成一句 SELECT, 逐字节等价、可反向核对。
+#
+# ---- 线程安全: std::recursive_mutex(不是 std::mutex) ------------------------------------------
+#   状态会被**不同线程**触碰:
+#     - OnLogin / OnLogout、gossip 选择、GCAddon 上行、MainFunc handler、GM 命令、邮件奖励
+#                                     -> 世界会话线程;
+#     - `sRew->Rew()` 也可能由**地图更新线程**驱动(击杀奖励 / 副本结算等, MapUpdater 并行)
+#       ⇒ 一并按"可能并发"处理。
+#   选 recursive 而非普通锁的判据是"**有多少条『加锁方法 -> 另一个加锁方法』的边**"(数边, 不是看有无环):
+#     OnLogin       -> LoadPlayerData, Apply
+#     OnLogout      -> UpdateDB
+#     AddPoints     -> Apply, UpdateDB
+#     ResetPoints   -> Apply, UpdateDB
+#     Ins           -> Apply, UpdateDB, OpenPanel
+#     Des           -> Apply, UpdateDB, OpenPanel
+#     AddStatPoints -> UpdateDB
+#   共 12 条边 ⇒ 普通 `std::mutex` **必然**同线程死锁(例: Ins 持锁 -> Apply 再取锁)。
+#   故用 `std::recursive_mutex` + `mutable`(const 查询方法也要能加锁)。
+#   纪律: ① 锁粒度收紧; ② 耗时的外部调用(发封包 / 落库 / 施加属性)**尽量放到锁外**
+#        (Apply 就是在锁内快照 points + muil、锁外调 ApplyBonus, 见 StatPoints.cpp)。
+#
+# ---- ★ 已修复的旧核心缺陷(共 4 处, 三段式: 旧行为 -> 修复 -> 影响面 + 回退) -------------------
+#   (a) 解析点数串时的越界写
+#       旧行为: `LoadPlayerData` 与 `UpdateDB(guid, statPoint)` 都是
+#               `for (i = 0; i < v.size(); i++) stat_points[i] = atoi(v[i].c_str());`
+#               —— `v` 来自**数据库串**, 数组只有 13 项 ⇒ 段数 > 13 时是**越界写**(UB, 可能崩服)。
+#       修复:   循环夹取到 `STAT_POINTS_TYPE_COUNT`(多出来的段丢弃)。
+#       影响面: 合法串(≤ 13 段)完全一致; 只有畸形串从"踩内存"变成"忽略多余段"。
+#       回退:   去掉 `&& i < STAT_POINTS_TYPE_COUNT` 即恢复旧行为(不推荐)。
+#   (b) 离线邮件奖励在"查不到行 / 列为空串"时静默丢失
+#       旧行为: `UpdateDB(uint32 guid, uint32 statPoint)` 开头 `if (!result) return;` +
+#               `if (str.empty()) return;` ⇒ 该角色的斗气点**永久丢失**, 且无任何日志。
+#               旧核心的源表 `characters` 对每个角色必有行, 所以线上只在"列为空串"时命中(那也是丢)。
+#       修复:   读不到就按"全 0"起步, 末尾一律 REPLACE INTO(即 INSERT)。
+#       影响面: 原本会丢的那部分奖励现在会正常发放(旧核心下这类角色收到邮件是拿不到斗气点的);
+#               其余场景逐字节一致。危害是"玩家资产丢失", 属 §8.2 第 6 条的"崩溃 / 数据丢失"类。
+#       回退:   在 `if (!result)` 分支里 `return;` 即恢复旧行为。
+#   (c) ResetPoints 会把**未分配的剩余点数**清零
+#       旧行为: 循环从 `SPT_TOTLAL`(= 0)开始 ⇒ 第一轮执行 `points[0] += points[0]`(翻倍)
+#               紧接着 `points[0] = 0` ⇒ 重置后 `points[0] = 已分配之和`, **原来的剩余点数被吞掉**。
+#       修复:   循环从 `SPT_TOTLAL + 1` 开始 ⇒ 重置后 `points[0] = 原剩余 + 已分配之和`。
+#       影响面: 剩余点数为 0 的玩家(绝大多数)完全一致; 有剩余点数时从"丢掉剩余"变成"保留"。
+#               "先翻倍再清零"是典型的起始下标写漏, 不可能是有意设计。
+#       回退:   把 `SPT_TOTLAL + 1` 改回 `SPT_TOTLAL`。
+#   (d) addon 面板 id 与 Ins / Des 的映射在 8~12 五项上错位
+#       旧行为: 面板在 id=8 处发的是 `stat_muil[SPT_HASTE] * stat_points[SPT_HASTE]` 并标名
+#               "急速等级"; 而 `Ins(8)` / `Des(8)` 加/减的是 **SPT_AP**(攻强) —— 因为旧代码
+#               顺手把**裸枚举值**当成了 id。9~12 同样错位一档:
+#                 id 9 面板=攻击强度 → Ins 加到 SPT_APE(甲穿)
+#                 id 10 面板=护甲穿透 → Ins 加到 SPT_SP(法强)
+#                 id 11 面板=法术强度 → Ins 加到 SPT_SPE(法穿)
+#                 id 12 面板=法术穿透 → Ins 加到 SPT_HASTE(急速)
+#               ⇒ 玩家在面板里点"急速", 实际涨的是攻强, 刷新后面板急速那一栏仍是 0。
+#       修复:   统一走 `STAT_POINTS_ID_TO_TYPE`(1..12 → 耐力/敏捷/力量/智力/精神/命中/暴击/
+#               **急速/攻强/甲穿/法强/法穿**)。
+#       影响面: 玩家可感知的只有"点哪个加哪个终于对了"; 已按旧(错位)规则加出去的点数
+#               **不做追溯修正**(那是运营数据, 改不得) —— 玩家可用"减点"自行调整。
+#       证据:   旧核心三处各写了一遍映射, **两处一致**(gossip 菜单 `AddGosip`+`AddPoints`、
+#               addon 面板 `OpenPanel`), 只有 `Ins`/`Des` 不同 ⇒ 错的是 Ins/Des。
+#       回退:   把 `STAT_POINTS_ID_TO_TYPE` 的 8~12 换成 SPT_AP/SPT_APE/SPT_SP/SPT_SPE/SPT_HASTE。
+#
+# ---- [已知差异](无法在零核心改动下复刻) --------------------------------------------------------
+#   [已知差异 A] 旧 `ApplyStatBuffMod(STAT_X, val, apply)` 是**累加**到 `UNIT_FIELD_POSSTAT0 + X`
+#       (角色面板的绿色 "+N")。新核心该接口已随属性系统重做被移除, 全项目级替换表(§4.2)指定
+#       的替代是 `UpdateStatBuffMod(STAT_X)` —— 它按 **BASE_VALUE + 光环重算**后 `SetFloatValue`,
+#       **不含 TOTAL_VALUE 的自定义加成** ⇒ 斗气点加出来的属性**不显示**为面板绿字。
+#       (实际属性值是生效的 —— `HandleStatFlatModifier(UNIT_MOD_STAT_X, TOTAL_VALUE, ...)` 之后
+#        `UpdateAllStats()` 会重算, 只是 POSSTAT 这一路字段不带它。)
+#       照 §4.2 的统一替换执行, 不另造写法(否则与序位 36 Talisman 的口径不一致)。
+#       若要消除: 在 `ApplyBonus` 里每次 UpdateStatBuffMod 之后补一句
+#       `player->ApplyModSignedFloatValue(UNIT_FIELD_POSSTAT0 + X, val, apply)`;
+#       代价是"核心一旦重算 POSSTAT, 这个补量就被抹掉" ⇒ 不推荐。
+#   [已知差异 B] 达到 `ST_SPS_LIMIT` 上限时, framework 的 `Reward::Rew` 仍会发
+#       "获得|cFFFFCC00[斗气点]|r X N" 的飘字 —— 框架把提示放在**回调外面**, 回调无法否决;
+#       旧核心该提示在 `total < limit` 分支**内部** ⇒ 顶满时旧核心不提示。
+#       若要消除: 把 framework 的 `m_statPointsRewarder` 改成返回 bool, 由回调决定是否提示
+#       (属跨模块改动, 需要单独评估对其它模块的影响)。
+#   [已知差异 C] 邮件奖励(`MailRew`)旧核心**不做**上限校验; 新架构下"在线收件人"走的是与
+#       `Rew()` **同一个** `m_statPointsRewarder` 回调 ⇒ 邮件路径也会受 `ST_SPS_LIMIT` 约束。
+#       (离线收件人走 `UpdateDB(guidLow, ...)`, 与旧核心一致, 无上限校验。)
+#       判据: 上限的语义是"斗气点总量上限", 邮件路径绕过它属缺陷; 且这是框架合并两条路径的
+#       必然结果, 无法在本模块内分开处理。
+#   [已知差异 D] gossip 重放 —— **保留旧行为, 登记待拍板**
+#       `AddGosip` 每次点击后重建同一份菜单(sender 不变), 且没有"已消费"标记 ⇒ 同一个
+#       `CMSG_GOSSIP_SELECT_OPTION` 包**重放**可以再扣一次点数。
+#       判据(§8.2 第 6 条): 危害**不外溢** —— 扣的是玩家自己的斗气点、点数耗尽即止,
+#       不产生他人可见副作用、也不产生重复的数据库行 ⇒ 属"玩家自伤", 照旧保留。
+#       若要修: 给菜单加一次性令牌(与序位 37 缺陷 (d) 同款做法)。
+#
+# ---- 日志变更(旧 sLog->outString -> 新) ------------------------------------------------------
+#   Load 汇总 -> LOG_INFO("server.loading",
+#                         ">> 已装载斗气配置: {} / {} 项属性倍率生效(其余为 0, 菜单里不显示)。", ...)
+#
+# ---- 待办 ------------------------------------------------------------------------------------
+#   - 未编译验证(本机无工具链); 未开服冒烟。
+#   - 建议实测:
+#       ①**面板 id 映射回归(缺陷 (d))**: 依次点"急速 / 攻强 / 甲穿 / 法强 / 法穿"五项,
+#         确认涨的是**同名**属性(旧核心点急速涨攻强);
+#       ②`__斗气` 里把"每点增加急速等级"设成 0, 确认菜单与面板都不再显示急速那一项;
+#       ③点数不足时点 gossip 项, 确认提示"点数不足！"且菜单关闭;
+#       ④重置(`ResetPoints` 经 GM 命令)前先留 3 点不分配, 确认重置后是"3 + 已分配之和"
+#         (缺陷 (c) 回归 —— 旧核心会变成只剩"已分配之和");
+#       ⑤给一个**从未登录过**的角色发一封含斗气点的邮件, 确认点数入账(缺陷 (b) 回归);
+#       ⑥顶满 `ST_SPS_LIMIT` 后再发一次奖励, 确认点数不再增长([已知差异 B] 的飘字属预期);
+#       ⑦`.reload config` / 改 `__斗气` 后能否刷新(与旧核心同钩子, 应能)。
+#   - ✅ **命令批次欠账已清(2026-09-26)**: `._add sps` / `._reset sps` 两条 GM 命令已由
+#       本模块的 `src/Command/CharsCommandScript.cpp` 注册(不再挂在 framework 的清单里)。
+#       需要的两个新 API 已在本序位备好:
+#         * `StatPoints::AddStatPointsCapped(Player*, int32) -> uint32` —— "**顶到上限为止**"语义
+#           (`statpoint = limit - (total - statpoint)`), 返回**实际加进去的点数**(0 = 一点没加);
+#           ⚠️ **不要**把它和奖励路径的 `AddStatPoints` 合并 —— 后者是"总点数 < 上限就**整笔**加",
+#           未达上限时可能**越过**上限, 两者语义不同(已在 StatPoints.h 的声明处写明)。
+#         * `StatPoints::GetOwnedPoints(Player*) const` —— 玩家**持有**的斗气点总数
+#           (= 未分配池 `SPT_TOTLAL` + 已分配到 13 个属性槽之和), 供命令侧判"是否已达上限"。
+#       命令侧还按 2026-09-24 `._add token` 的同款口径修了旧核心的小毛病: 旧代码只挡
+#       `statpoint < 0` ⇒ `._add sps 0` / 非法串(`atoi` → 0)会走完流程并打一条"获得[斗气点] X 0";
+#       现在改用类型化参数 `int32` + `amount <= 0` 直接拒绝。
+#       ⚠️ 顺序照抄旧核心: **先**判"总数 + 本次 >= 上限"并提示(即使随后仍能加进去一部分),
+#          **再**把数量钳到上限 —— 这是旧核心的既有行为, 不要"顺手修正"。
+# ==================================================================================================
+# 序位 39 HonorRank(军衔)—— 已落地(2026-09-18)
+#
+# 旧核心规模: HonorRank.h 52 行 + HonorRank.cpp 454 行 + CommonFunc 里 3 个配套函数 = 约 505 行。
+# 源码: src/HonorRank/{HonorRank.h, HonorRank.cpp, HonorRankHooks.cpp}。
+#
+# --------------------------------------------------------------------------------------------------
+# 一、侵入面 -> 落点(逐条)
+# --------------------------------------------------------------------------------------------------
+#   旧核心位置                                     | 新落点                                | 级别
+#   -----------------------------------------------|---------------------------------------|------
+#   DataLoader.cpp:216  sHR->Load()                | WorldScript::OnLoadCustomDatabaseTable | (A)
+#   MainFunc.cpp:513    case MF_UPGRADE_HR         | sMF->RegisterHandler(MF_UPGRADE_HR)    | (A)
+#   MainFunc.cpp:313    case SENDER_HR_MENU(7992)  | sMF->RegisterSender(7992)              | (A)
+#   MainFunc.cpp:316    case SENDER_HR_UP(7991)    | sMF->RegisterSender(7991)              | (A)
+#   GCAddon.cpp:935     SendHRData -> GC_S_HR      | sGCAddon->RegisterDataSender("HR")     | (A)
+#   GCAddon.cpp:1069    GC_S_CHAR 第 2 字段        | 只提供 GetHRTiteId(); 段由 41 VIP 注册  | (A)
+#                                                  |  ✅ 41 已注册; 本序位提供接口        |
+#   Requirement.cpp:452 sHR->GetHRRank             | sReq->RegisterHrLevelReader            | (A)
+#   Requirement.cpp:323 sHR->GetRate(加成展示)      | sReq->RegisterRateReader(军衔半边)      | (B)
+#   CommonFunc.cpp:871  军衔掉落倍率                | sCF->RegisterLootRateProvider          | (A)
+#   ItemMod.cpp:1124/1132/1222/1227/1408 成功率     | sItemMod->RegisterRateProvider(军衔半边) | (A)
+#   OnLogin.cpp:20-21   账号绑定军衔同步            | PlayerScript::OnPlayerLogin            | (A)
+#   account.hrLevel 列                             | 登录库自管表 `_军衔_账号` + 迁移块       | (A)
+#   OnLogin.cpp:24 / HonorRank.cpp:421 SetLootRate | (新核心是空实现, 不调用)                | —
+#
+# --------------------------------------------------------------------------------------------------
+# 二、已修复 / 已合并的旧核心缺陷(三段式)
+# --------------------------------------------------------------------------------------------------
+#   (a) [重复代码] `AddCurrHRMenu` 与 `GetCurrHR` 是**同一段 28 分支 if/else 抄了两遍**,
+#       一字不差。旧行为 -> 修复: 让 `AddCurrHRMenu` 直接调 `GetCurrHR`, 只留一份。
+#       影响面: 无(文案逐字未改, 行为一致); 回退: 把 28 分支抄回 AddCurrHRMenu 即可。
+#   (b) [文档错记] `account_rank`(account -> level, value) 一直被记成"序位 39 用",
+#       实际消费方是旧 `Rank.cpp:163` 与 `LoginDatabase.cpp` 的 LOGIN_UPD_RANKVALUE
+#       ⇒ 属**序位 40 Rank**。旧记录 -> 修复: 已更正 CONVENTIONS.md §4.3/§4.7 与
+#       MIGRATION_PROGRESS.md 的两处。影响面: 仅文档; 回退: 无(文档)。
+#
+#   刻意**不修**的一条: 旧 `updateHRTitle` 补发循环里是 `if (!titleInfo) return;`
+#   (不是 continue)。1..14 / 15..28 在 DBC 里都存在 ⇒ 该分支**不可达**,
+#   修了也看不出差别 ⇒ 原样保留, 避免无谓偏离(见 HonorRank.h [已知差异 C])。
+#
+# --------------------------------------------------------------------------------------------------
+# 三、已知差异(无法在零核心改动下复刻)
+# --------------------------------------------------------------------------------------------------
+#   [已知差异 A] 旧 `SetHRTitle` 结尾调 `sCF->SetLootRate(player)` 把倍率**写进玩家字段**;
+#       新核心该函数是空实现(base 改为 GetLootRate() 即时汇总) ⇒ 本序位不调用它,
+#       改为常驻注册倍率提供者。净效果一致(军衔一变, 下一次取掉率即新值)。
+#   [已知差异 B] framework 的 `Req::Notice()` 把 hrRateType 形参 `(void)` 掉了
+#       ⇒ 需求文案里的"军衔 +N%"**不再按类型区分**。本序位取 HR_RATE_ITEM_EXCHANGE_0
+#       (旧核心 4 处展示点里出现 2 次的那个)。**成功率的计算路径不受影响**(走 ItemMod 注入,
+#       带 rateType)。消除办法: 给 ReqRateGetter 加一个 rateType 形参(framework + VIP 同步改)。
+#   [已知差异 C] 见上"刻意不修"那条。
+#
+# --------------------------------------------------------------------------------------------------
+# 四、跨模块改动(本序位 2 处 + 1 处新依赖, 均已回归校验)
+# --------------------------------------------------------------------------------------------------
+#   1) mod-zh-framework/src/Requirement/Requirement.cpp
+#      `RegisterRateReader` 改为"形参为 nullptr 的一方**不覆盖**已注册的值"。
+#      原因: 原本一次性覆盖整对, 军衔(39)先注册后 VIP(41)再注册会把军衔那半边清成空
+#      ⇒ 静默失效。向后兼容: 此前无任何模块调用过它。
+#   2) mod-zh-items/src/ItemMod/ItemMod.{h,cpp}
+#      `RegisterRateProvider` 由"**单个**提供者"改为**多播**(std::vector, 逐个调用)。
+#      原因同上。约定: 提供者只能用 `+=` 累加自己那一半。向后兼容: 此前无任何模块注册过,
+#      未注册时 `GetInjectRate` 依旧返回 (0, 0)。
+#   3) ★ 由此产生本仓**第一处 mod-zh-chars -> mod-zh-items 的编译期依赖**(`sItemMod`)。
+#      两个模块编进同一个 `modules` 静态库 ⇒ 只要 mod-zh-items 未被关掉就能正常链接。
+#      ⚠️ 2026-09-19 更正 + 实测踩坑: 关掉它的开关是 **`-DMODULE_MOD-ZH-ITEMS=disabled`**
+#      (变量名 = `MODULE_` + 模块名大写, 见 `ConfigureModules.cmake:50-53`; 不是
+#      `-DDISABLED_AC_MODULES`)。
+#      **而且这条依赖的代价比"链接不上"严重**: 模块一缺, `HonorRank.cpp:11` / `VIP.cpp:13`
+#      直接报 `C1083 无法打开包括文件 ItemMod.h` —— **报错落在两个无关文件上**。
+#      ⇒ 部署时/编译报 C1083 时先确认 `modules/mod-zh-items/` 在、且被编成 static/dynamic。
+#      详见文末「编译修复(第三批)」根因 E。
+#
+# --------------------------------------------------------------------------------------------------
+# 五、数据表
+# --------------------------------------------------------------------------------------------------
+#   世界库 `__军衔`(9 列, 中文名 + 中文列名, **零迁移**) —— 旧 Load() 中文分支即线上真实表名。
+#   ⚠️ 列序 = 军衔ID / 升级需求模板ID / 升级后奖励模板ID / 掉落倍率 / 物品升级模式0 /
+#       模式1 / 物品强化 / 符印强化 / 移除宝石; 旧 Load() 按 fields[0..8] 位置取, 顺序不能动。
+#   ⚠️ 无主键(用 KEY) —— 旧核心从未提供 DDL, 凭空发明主键等于发明约束(CONVENTIONS §2.5)。
+#   ⚠️ `掉落倍率` 用 FLOAT: 旧代码是 GetFloat() 读进 uint32; 用 INT 列会把 1.5 四舍五入成 2。
+#   登录库 `_军衔_账号`(账号ID + 军衔等级, 1 段"从内核表 account.hrLevel 搬列"的迁移块)
+#      —— 本仓**第一张新建的登录库表**, 按世界库的 `_类别_名称` 取名(无旧名可沿用)。
+#
+# --------------------------------------------------------------------------------------------------
+# 六、待办 / 上线前冒烟清单
+# --------------------------------------------------------------------------------------------------
+#   - 开服冒烟: ①配一行 `__军衔`(军衔ID=1, 需求/奖励留空)确认不报错;
+#       ②`__主功能配置` 配一条 `功能选择 = MF_UPGRADE_HR`, 点进去应看到"升级后军阶【列兵】";
+#       ③需求不满足时点击应提示且不扣; ④升级成功后全服飘字 + 拿到 1 级头衔;
+#       ⑤开 ST_HR_ACCOUNT_BIND 后换同账号另一角色登录, 应自动补发头衔;
+#       ⑥关闭该开关时不应读写登录库。
+#   - 迁移验证: 线上库执行 `SELECT COUNT(*) FROM _军衔_账号` 与
+#       `SELECT COUNT(*) FROM account WHERE hrLevel > 0` 比对行数。
+#   - 序位 41 VIP 的三条交接约定已全部兑现(2026-09-18 落地, 见下方序位 41 节):
+#       ①`RegisterRateReader` 只传 VIP 那半边(传 nullptr 不覆盖军衔) ✔
+#       ②`RegisterRateProvider` 用 `vipRate +=`, 未给 hrRate 赋值 ✔
+#       ③`GC_S_CHAR` 第 2 段取 `sHR->GetHRTiteId(player)` ✔(整段由 41 统一注册)
+# ==================================================================================================
+#
+# ==================================================================================================
+# 序位 41 VIP —— 会员 + 泡点(B4 收官)   ✅ active
+#
+# 文件: src/VIP/VIP.{h,cpp} + VIPHooks.cpp;
+#       SQL: 世界库 `__会员`(mod_zh_chars_world.sql) / 登录库 `_会员_账号`(mod_zh_chars_auth.sql)
+#            / 角色库 `_泡点`(mod_zh_chars_characters.sql) —— 三张表都是新建, 无需登记 verify_exempt。
+#
+# 旧核心规模: VIP.h 60 + VIP.cpp 250 行; 另有"泡点"(在线时长奖励)的三处胶水分散在
+#   旧 MainFunc.cpp:474-503 / Other/TimeReward.cpp:8-12 / 核心 Player.cpp:2222-2232
+#   + DataLoader.cpp:365-375 —— 依据 base 与 framework 两处 features 的判定, 泡点属 VIP 域,
+#   故一并并入本序位(见下"★ 泡点")。
+#
+# 旧核心侵入面 -> 落点(17 条, 逐条对照见 VIP.h 文件头与 VIPHooks.cpp 的表格):
+#   DataLoader.cpp:223    sVIP->Load                      (A) WorldScript::OnLoadCustomDatabaseTable
+#   VIP.cpp:250-265       VIPLogin::OnLogin(会员等级)      (A) PlayerScript::OnPlayerLogin
+#   DataLoader.cpp:365    onlineRewardedCount 装载         (A)  (三段登录逻辑合并进 VIP::OnLogin)
+#   Other/TimeReward.cpp:8 player->timeRewId               (A)
+#   Player.cpp:2222-2232  泡点计时器(自动发放)              (A) PlayerScript::OnPlayerUpdate
+#   GCAddon.cpp:677-680   OnUpdateZone 补发 GC_S_CHAR      (A) PlayerScript::OnPlayerUpdateZone
+#   Player.h 的 4 个自定义字段(vipLevel/…/onlineRewTimer) (A) 类内 _states(登出丢弃)
+#   MainFunc.cpp:523      case MF_UPGRADE_VIP             (A) sVIP->RegisterToMainFunc()
+#   MainFunc.cpp:474-503  case MF_ABTAIN_TIME_REWARD      (A) sVIP->RegisterToMainFunc()(泡点)
+#   MainFunc.cpp:321      case SENDER_VIP_CURR(=8000)     (A) sVIP->RegisterToMainFunc()
+#   MainFunc.cpp:324      case SENDER_VIP_UP(=8001)       (A) sVIP->RegisterToMainFunc()
+#   GCAddon.cpp:691       SendAllData -> SendCharData     (A) sVIP->RegisterToGCAddon()("CHAR" 段)
+#   Requirement.cpp:432/441/435/444/242/829/944 等级+名称 (A) sVIP->RegisterToRequirement()
+#   Requirement.cpp:322-329 加成展示                       (B) sVIP->RegisterToRequirement()
+#   CommonFunc.cpp:874-875 掉落倍率                        (A) sVIP->RegisterToCommonFunc()
+#   CommonFunc.cpp:965-967 称号/图标(GetPlayerTotalName)  (A) sVIP->RegisterToCommonFunc()
+#   ItemMod.cpp:1124/1132/1221/1226/1408 成功率加成        (A) sVIP->RegisterToItemMod()
+#   CommonFunc.cpp:102-106 SetOnlineRewardedCount          (A) sVIP->SetOnlineRewardedCount()
+#   account.vipLevel 列                                    (A) 登录库自管表 `_会员_账号` + 搬列迁移块
+#   characters.onlineRewardedCount 列                      (A) 角色库自管表 `_泡点` + 搬列迁移块
+#   CustomCommand.cpp:1998 / :1855                          (—) ✅ 2026-09-26 已由本模块注册
+#                                                               (`._set viplevel` / `._add viptps`,
+#                                                                见下方"待办 3")
+#
+# 数据表决策:
+#   - 世界库 `__会员`: 旧 Load() 中文分支表名(CONVENTIONS.md §4.6 已登记), 零迁移、
+#     CREATE IF NOT EXISTS、不猜主键(KEY 而非 PRIMARY KEY)。英文表 `_vip` 不迁移(线上未使用)。
+#     ⚠️ 列序是 `…升级后奖励模板ID, 图标, 名称, 泡点奖励模板ID, 菜单文本`(**图标在名称之前**),
+#        与 `VIPTemplate` 的成员声明顺序不同 —— 旧核心本来就"按位置取字段、按名字赋值",
+#        别照抄结构体顺序改列序(apps/verify_module.py 第 [6] 项会双向核对)。
+#   - 登录库 `_会员_账号` / 角色库 `_泡点`: 均为**模块自管表** + "从内核表搬列"的迁移块
+#     (守卫 = 源列存在 + 目标表为空; 位置在建表之后)。旧列 (`account.vipLevel` /
+#     `characters.onlineRewardedCount`) **不 DROP**。
+#     ⚠️ `_泡点` 的"查不到行取几"有明确判据与上线前核对方法 —— 见 mod_zh_chars_characters.sql 的注释:
+#        旧代码的 `if (!result) = 10000` 分支在线上**不可达**, 本模块取 0(旧列默认值)。
+#
+# ★ 本序位是 B4 的收官序位, 同时负责**统一注册跨序位的 `GC_S_CHAR` 数据段**(28/29/39/40 的待办 3):
+#     8 段 = vipLevel(本序位) + 军衔(序位 39) + 自定义阵营(序位 61/B7) + 自定义等级(序位 40)
+#            + 转生(序位 29) + mapId / zoneId / areaId(核心)
+#     ①②④⑤ 都在本模块内 ⇒ 直接单例直调(MIGRATION_FINAL §4 允许);
+#     ③ 跨模块且尚未迁移 ⇒ 走 framework 的 `Req::GetFaction()`, 与需求校验**共用同一份注册值**,
+#       不另造"平行读取器"(序位 61 落地后自动生效, 本序位不需要再改一行代码);
+#     协议串**空格分隔、最后一段无尾空格** —— 与旧核心逐字节一致。
+#     框架侧改动(本序位引入 1 处, 已在 mod-zh-framework/features.txt 登记):
+#       `Req::GetFaction(Player*) const` —— "已注册玩家状态"的只读出口(新增的公共方法)。
+#
+# ★ 泡点(在线时长奖励)并入本序位:
+#     两种发放方式由开关 `ST_TIME_REW` 决定 —— 两个派生量 `PlayerTimeRewType` /
+#     `PlayerTimeRewIntervals` 由 **mod-zh-base 的 Switch** 算好并导出, 本模块直接读,
+#     **不重新解析开关串**(与旧核心 Switch.cpp:29-30 的分工一致):
+#       值 == 1 → 玩家点"泡点"菜单手动领(ClaimTimeRew, 旧 MainFunc.cpp:474-503);
+#       值 == 2 → 每 `PlayerTimeRewIntervals` 自动发一次(UpdateTimeRew, 旧 Player.cpp:2222-2232,
+#                 判据是 `timer > 间隔`、不是 `>=`);
+#       其它值 → 关闭(菜单只回一句提示, 两句提示语逐字保留)。
+#     ⚠️ 由此**吸收**了序位 66(Other 拆分)里的 `Other/TimeReward.cpp`(其全部内容就是
+#        "登录时把 timeRewId 算好")⇒ 迁 Other 时**不要再写一遍**, 在该序位登记"已由 41 承接"。
+#     ⚠️ 泡点计数落在角色库自管表 `_泡点`; 奖励模板ID 落在类内状态(登录时按 VIP 配置算,
+#        配置为 0 时回落到开关 ST_TIME_REW 的第 1 个字段)。
+#
+# 已修的旧核心缺陷: 无 —— 本序位没有发现旧核心的逻辑缺陷(只有两处"不可达分支"的处理决策:
+#   泡点的 10000 兜底取 0; 同等级重复配置行时 Up 仍逐条尝试, 行为与旧核心一致)。
+#
+# 刻意保留的旧核心行为(不要"顺手修正"):
+#   - `GetReqId()` 返回的是**下一级**的需求模板ID(`vipLevel == vipLv - 1`), 不是当前级;
+#   - `GetTimeRewId()` 返回的是**当前等级**的泡点奖励模板ID;
+#   - `GetVIPName()` / `GetGossipText()` 未命中返回**空串**(不是 "[无]");
+#   - `GetRate()` 未命中/类型非法都返回 0, 而 `GetLootRate()` 未命中返回 **1.0f**(连乘的另一半);
+#   - 图标串两套尺寸: `GetVIPTitle` 用 `:14:14:0:-2|t`, `GetVIP`/`GetNextVIP` 用 `:14:14:0:0|t`;
+#   - `AddGossip` 的 maxLevel 是**遍历取最大值**(不是行数、也不是最后一个元素);
+#   - 升级送 61456 视觉特效 + 屏幕中央提示 + 全服飘字(文案取 `STR_VIP_UP` 字符串表);
+#   - 泡点"还剩几分钟"算式里的 float/整数除法混用逐字照抄(改写会改掉玩家看到的分钟数);
+#   - 领取泡点先落库再把次数加到目标值, 再逐次发奖。
+#
+# 已知差异(4 条, 逐条依据见 VIP.h):
+#   (a) [B] `Req::Notice()` 丢弃 `vipRateType`/`hrRateType` ⇒ 展示统一取
+#       `VIP_RATE_ITEM_EXCHANGE_0`(旧核心 3 处展示点里出现 2 次的那个, 与序位 39 同判据);
+#       **计算**路径走 RegisterToItemMod(), 带 rateType, 不受影响;
+#   (b) 旧 `sCF->SetLootRate(player)` 在新核心是空壳 ⇒ 改由常驻的
+#       `RegisterLootRateProvider` 提供(净效果一致: 等级一变, 下次取掉率就是新值);
+#   (c) 旧 `if (!result) onlineRewardedCount = 10000;` 在线上不可达 ⇒ 迁移后"查不到行"取 0
+#       (旧列默认值), 见 `_泡点` 的 SQL 注释与上线前核对命令;
+#   (d) `GC_S_CHAR` 在 `SendAllData` 里的次序从旧核心的第 2 位变成末尾(数据段机制决定),
+#       8 段各自是独立封包, 到达顺序与内容无关。
+#
+# 跨批次待办(都已定位到行):
+#   [待办 1] 序位 61 Faction(B7): 落地后调 `sReq->RegisterFactionReader(读阵营, 读名称)` ——
+#       GC_S_CHAR 第 3 段与需求校验**同时**生效, 本序位不需要改任何代码(依赖方向仍是 chars->framework)。
+#   [待办 2] 序位 66 Other 拆分: `Other/TimeReward.cpp` 已由本序位承接, 不要再迁一遍。
+#   [待办 3] ✅ **已落地(2026-09-26)**: GM 命令批次的两条 VIP 命令已由本模块的
+#       `src/Command/CharsCommandScript.cpp` 注册 ——
+#         * `._set viplevel <等级>`(旧 `CustomCommand.cpp:1998-2044 HandleSetVIPCommand`,
+#           表项在 `setCommandTable:161`)。⚠️ 本文档原写 `._vip <等级>` 是**笔误**, 真实键是
+#           `._set viplevel`。落库仍是 `SetAccountVipLevel`(旧核心是"`account` 列 + `player->vipLevel`
+#           两步写"; 新架构收敛成本模块新公开的 `VIP::SetVipLevel(Player*, uint32)` **一个口**,
+#           它内部两步都做 —— 见 `VIP.h` 的说明)。升级三件套(称号 + `CastSpell(61456)` +
+#           `sString->Format(GetText(STR_VIP_UP))` + 全服屏幕中央播报)**顺序逐字保留**;
+#           播报改走 base 的 `sCF->BroadcastScreenMessage`(新核心已删 `World::SendScreenMessage`;
+#           ⚠️ **不是** `SendMsGToAll` —— 后者发的是 AreaTriggerMessage, 呈现不同)。
+#         * `._add viptps <点数>`(旧 `CustomCommand.cpp:1855-1915 HandleAddVIPTalentPointCommand`,
+#           表项在 `addCommandTable:135`)。⚠️ 本文档原写 `._add tp` 是**笔误**, 真实键是 `._add viptps`。
+#           分档表(1→3 / 2→8 / 3→15 / 4→24 / 5→36 / 6→50)**逐字保留**, 判据仍是
+#           `cur + add >= maxExTps`(**大于等于**)。⚠️ 旧核心读自定义字段 `player->vipLevel`,
+#           新架构走公开读取口 `sVIP->GetVipLevel()`。
+#       ★ **顺带修掉旧核心缺陷 (b)**: `maxExTps == 0`(非会员 / 等级 > 6)时旧核心**不拦截**,
+#         直接算 `uint32(maxExTps - extraTps)` ⇒ `0 - 已有点数` 在无符号下**回绕**成约 42 亿,
+#         再 `SetFreeTalentPoints(free + 那个数)` ⇒ **非会员玩家会拿到天文数字的天赋点**。
+#         现改为"非会员直接拒绝并提示"。
+#       ★ **机制刻意换过(不是逐行照抄)**: 旧核心 = `SetFreeTalentPoints(GetFreeTalentPoints()+n)`
+#         + 直写自加列 `account` / `characters`.`extraTalentPoints`。那两个列在新核心**零命中**
+#         (`grep -rn extraTalentPoints modules/ src/` 无结果), 而 `SetFreeTalentPoints` 设的值会被
+#         下一次 `InitTalentForLevel()`(升级 / 洗点 / 转职)按 `CalculateTalentsPoints() -
+#         m_usedTalentCount` **重算覆盖** ⇒ 照抄 = 加完就丢。改用核心**原生**的永久额外天赋点:
+#         `AddBonusTalent(n)` → `m_extraBonusTalentCount`(落 `characters.extraBonusTalentCount`,
+#         `Player.cpp:13947 CalculateTalentsPoints()` 已把它算进去 ⇒ 升级/洗点不丢) +
+#         `InitTalentForLevel()`(内含 `SendTalentsInfoData(false)`, 即旧核心那句的等价物)。
+#       ⇒ 与序位 11 framework 的 `._add tps` 是**同一套原生机制**, 两条命令行为一致。
+#
+# 线程安全(与序位 38/39/40 同一套路):
+#   `_stateMutex`(**recursive** —— Up/GetReqId 这类方法会在**持锁状态下**再取一次状态锁)
+#   + `_dataMutex`(配置表), 取锁顺序固定 `_stateMutex -> _dataMutex`, 绝不反向;
+#   **绝不持锁调用别的模块**: `sRew->Rew()` / `sReq->Check()` 会经掉落/物品/需求反向回调
+#   本模块(加成率、会员等级)⇒ 一律先取值、放锁、再调用(泡点的自动发放同此处理)。
+# ==================================================================================================
+
+# ==================================================================================================
+# 序位 40 Rank —— 自定义等级(修炼系统)   ✅ active
+#
+# 文件: src/Rank/Rank.{h,cpp} + RankHooks.cpp;  SQL: 世界库 `__自定义等级`(mod_zh_chars_world.sql);
+#       存量表 `account_rank` / `character_rank` —— ⚠️ **更正(2026-09-22)**: 原文写"不建表
+#       (verify_exempt.txt)" —— 现 DDL **已并入** `mod_zh_chars_characters.sql`(`character_rank`)
+#       与 `mod_zh_chars_auth.sql`(`account_rank`), 豁免登记**已移除**。见文件末尾「追加 3」。
+#
+# 旧核心侵入面 -> 落点(全 A 级等价):
+#   DataLoader.cpp:249    sRank->Load                  (A) WorldScript::OnLoadCustomDatabaseTable
+#   Player.h:1415-1417    rankValue/rankLevel/maxRankValue (A) 类内 _states(ObjectGuid 索引, 登出丢弃)
+#   MainFunc.cpp:535      case MF_RANK                 (A) sMF->RegisterHandler(MF_RANK)
+#   MainFunc.cpp:348      case SENDER_RANK(=9001)      (A) sMF->RegisterSender(SENDER_RANK)
+#   GCAddon.cpp:694       SendAllData -> SendPacket    (A) sGCAddon->RegisterDataSender("RANKVALUE")
+#   GCAddon.cpp:1071      GC_S_CHAR 的 rankLevel 字段   (—) ✅ 已由序位 41 统一注册; 本序位提供 GetRankLevel()
+#   Requirement.cpp:514/523 rankLevel 校验 + :253/:811 GetName (A) sReq->RegisterRankLevelReader(等级,名称)
+#   CreatureMod.cpp:166-177 击杀发放(正给击杀者/负给200码全队) (A) sRew->RegisterKillRankValueFn
+#      —— combat 侧序位 26 已落地 AddKillRankValue 调用, 本序位只接回调。
+#   Rank.cpp:219-243      OnLogin(装载, 满级显示 100/100) (A) PlayerScript::OnPlayerLogin
+#   Rank.cpp:245-248      OnLogout -> UpdateDBValue     (A) PlayerScript::OnPlayerLogout
+#   CustomCommand.cpp:1220 `._add rankvalue`            (—) ✅ 2026-09-26 已由本模块自己注册
+#                                                          (见下方"待办 4")
+#
+# 数据表决策:
+#   - 世界库 `__自定义等级`: 旧 Load() 中文分支表名, 零迁移, CREATE IF NOT EXISTS, 不猜主键(KEY)。
+#   - `account_rank` / `character_rank`: **存量表** —— 旧核心读写不分中英分支(直写英文表名) +
+#     全仓无 DDL ⇒ 沿用原名。
+#     ⚠️ **更正(2026-09-22)**: 原文写"只读写不建表、登记 verify_exempt.txt" —— 现 DDL **已并入**
+#     模块 SQL(`character_rank` → `mod_zh_chars_characters.sql`; `account_rank` →
+#     `mod_zh_chars_auth.sql`), 豁免登记**已移除**。见本文件末尾「追加 3」。
+#     **零数据迁移**: 新旧核心读写同一张表, 玩家修炼进度原位保留。
+#     写入语句与旧核心逐字一致(LoginDatabase.cpp:102 / CharacterDatabase.cpp:601 的 REPLACE INTO)。
+#
+# 已修复缺陷(旧核心 → 本模块):
+#   (a) 溢出递归 `Update(player, 0, updateDB)` 把 updateDB 传下去 ⇒ 连升两级时 UpdateDBValue
+#       连写两次库。本模块递归固定传 false, 落库统一由最外层执行(最终内容一致, 少一次冗余 REPLACE)。
+#
+# 刻意保留的旧核心行为(不改):
+#   - `GetMaxLevel()` 返回 `RankDataMap.size()`(**不是**最大等级键) —— 等级键不连续时语义会偏,
+#     但这是线上已验证的行为, 原样保留;
+#   - OnLogin 默认值是 rankLevel=1 / rankValue=1(不是 0/0, 旧核心原样);
+#   - 满级时 Update 是完整空操作(连 SendPacket 都不发, Rank.cpp:109 原样);
+#   - `升级判定是 `>` 严格大于(Rank.cpp:115), 门槛值恰好相等不升级;
+#   - GC_S_RANKVALUE 协议串是空格分隔, 名称段带空格会串段 —— 旧协议原样(与 38/39 同款风险)。
+#
+# 已知差异 / 跨批次待办(都已定位到旧核心行号, 落地后接线):
+#   [待办 1 · **终态**] 升级后/登录时 `sCharNameMod->UpdatePrefix(player, GetPrefix(...))`
+#       (Rank.cpp:126/:238) —— ❌ **已定案不迁移**(2026-09-21, B8 序位 73 CharNameMod):
+#       该机制在新核心**不可表达** —— `Player::namePrefix/nameSuffix` 字段、
+#       `World::UpdateNamePrefixSuffix()`、`characters.namePrefix/nameSuffix` 两列**三者全无**;
+#       且 `CMSG_NAME_QUERY` 没有任何脚本钩子、全仓无 opcode 注册口(唯一的近似物
+#       `sCF->RegisterNameDecorator` 只改 `GetNameLink()` 拼出的串, 见 MIGRATION_PROGRESS.md §11.32)。
+#       ⇒ **永不落地**: `Rank.cpp:211/329` 的两处标记是**终态**, 不要补调。
+#       本序位 `GetPrefix()` 照常返回配置值(数据不丢、`__自定义等级.玩家名字前缀` 照读),
+#       只是名字上永远不显示前缀。
+#   [待办 2] ✅ 升级后/登录时 `sMapMod->OnEnterMap(player)`(Rank.cpp:120/:242)—— 已由 **B5 序位 43
+#       MapMod(2026-09-18)** 接线: 改成 `sCF->RunMapEnterChecks(player)`(mod-zh-base 的中立
+#       注册表, MapMod 在注册时把 OnEnterMap 挂上去; 领域模块之间零 #include)。
+#       未装载 mod-zh-instance 时是空操作。
+#   [待办 3] ✅ `GC_S_CHAR` 数据段 —— 已由序位 41 VIP 统一注册(见上方 41 节); 本序位提供
+#       GetRankLevel(), 无需再改任何代码。
+#   [待办 4] ✅ **已落地(2026-09-26)**: `._add rankvalue <n>`(旧 `CustomCommand.cpp:1221-1242`,
+#       表项在 `addCommandTable:131`; 入口 = `Update(target, value, true)`)已由本模块的
+#       `src/Command/CharsCommandScript.cpp` 注册。两条旧核心细节照抄 / 加固:
+#         * 旧核心判据 `uint32 value = atoi(args); if (value == 0) return false;` ⇒ **负值会被转成
+#           巨大的 uint32** 加进去。新实现改用类型化参数 `int32` + `amount <= 0` 直接拒绝
+#           (非法串由框架层报错, 与 2026-09-24 `._add token` 同款加固口径)。
+#         * 第 3 参 `updateDB = true` **原样保留**(命令路径必须立刻落库, 与奖励路径不同)。
+#         * 提示文案 `"你获得了{}点服务器经验值"` 只在目标有 session 时发(**只给目标**, 不给操作者
+#           —— 与 `._add sps` 的"两行播报"不同, 逐字保留旧核心各自的口径)。
+#
+# 线程安全(与序位 38/39 同套路, 多一把锁):
+#   Update() 从**地图更新线程**(combat 的 CreatureMod::OnCreatureKill)与世界线程(登录/登出/
+#   gossip)同时进入 ⇒ `_stateMutex`(recursive —— 升级溢出要持锁递归)保护每角色状态;
+#   `_dataMutex` 保护配置表。取锁顺序固定 `_stateMutex -> _dataMutex`, 绝不反向。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 2026-09-19 编译修复(第一批, 真编译器 MSVC 反馈) —— 本域 5 个文件, 共 4 类根因
+#
+# 背景: 本地无工具链, 一直靠 `apps/verify_module.py` 静态自检。用户在自己的 Windows 机器上
+#   首次真实编译, 反馈第一批错误。**这批全是"静态自检的结构性盲区"**, 逐条留痕如下。
+#
+# [根因 A] MSVC: "类外成员函数定义的**返回类型**不做类作用域查找"
+#   `Rank.cpp:129` 的 `RankState& Rank::EnsureState(...)` 与 `VIP.cpp:108` 的
+#   `VipState& VIP::EnsureState(...)` ⇒ 各报 C2143 + C4430 + C2761 + C2059 + C2447(一串 6 条,
+#   全由同一处引发)。返回类型必须**写全类限定**: `Rank::RankState&` / `VIP::VipState&`。
+#   ⚠️ MSVC 只对"声明符之后的参数与函数体"做类作用域查找, 返回类型在声明符之前 ⇒ 裸写必错。
+#   (同仓既有写法可对照: `Stage::CreatureState&` Stage.cpp:120、`AntiCheat::PlayerState&`
+#    AntiCheat.cpp:74/79、`AntiFarm::AntiFarmState&` AntiFarm.cpp:63 —— 都是限定写法。)
+#
+# [根因 B] **反向陷阱**: 命名空间级 `using` 别名**不能**加类限定
+#   `StatPoints.cpp:96` 的 `StatPointsArray& StatPoints::EnsurePoints(...)` ⇒ C2039
+#   "`StatPointsArray` 不是 `StatPoints` 的成员"。根因: `using StatPointsArray =
+#   std::array<uint32, MAX_STAT_POINTS_TYPE>;` 定义在 `StatPoints.h:193`, **在**
+#   `class StatPoints`(`:195`)**之前** —— 它是命名空间级别名, 不是嵌套类型 ⇒ 裸写才对。
+#   ⚠️ 与根因 A 是一对镜像: A 要加限定, B 不能加。判据 = **别名/类型定义在不在 class 体内**。
+#
+# [根因 C] 旧核心 API 残留(`getLevel`)
+#   `Recruit.cpp:400` 的 `player->getLevel()` ⇒ C2039。新核心 `Unit` 只有 `GetLevel()`
+#   (Unit.h:1104), **没有**小写 `getLevel()`。已改 `GetLevel()`。
+#   ⚠️ 注意**不是所有小写 getter 都消失**: `getRace()`(Unit.h:837) / `getClass()`(Unit.h:844)
+#   在新核心里**仍然存在** ⇒ 只有 `getLevel` 这一类需要改。别一刀切替换。
+#   [同类排查] 已全模块扫过 5 个小写 getter + `ObjectGuid`↔`uint64` 混用: 本域仅此 1 处。
+#
+# [根因 D] 缺 include: `HonorRank.cpp:535,544` 用了 `sGCAddon` ⇒ C2065 未声明 ×2。
+#   补 `#include "GCAddon.h"`。
+#   ⚠️ **这正是 `verify_module.py` 的结构性盲区**: 它的第 [2] 项只校验"**写出的 include 能否解析**",
+#   **不校验"用到的符号是否被 include 覆盖"** ⇒ 缺 include 与旧 API 残留都能全绿通过。
+#   这类错误以后只能靠 ①真编译器 或 ②专门的"符号-覆盖"扫描脚本发现。
+#   (另注: 扫描时必须用**原始文本**判 include 是否存在 —— 若在"剥离注释后"的文本里判, include 行
+#    会一起被剥掉, 一次能造出上百条假报。)
+#
+# [同类排查结论] 本域 5 个文件之外无新增同类问题; `verify_module.py` 复跑仍"全部通过"。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 2026-09-19 编译修复(第三批, MSVC 反馈) —— 本域 2 个文件, 1 类根因(非代码错误)
+#
+# [根因 E] `HonorRank.cpp:11` 与 `VIP.cpp:13` 同时报
+#     `C1083 无法打开包括文件: "ItemMod.h"`。
+#
+#   ⇒ **这不是代码缺陷, 是构建树里没有 `mod-zh-items`**。判据(很重要, 别顺着两个文件查):
+#     第一批编译时, 同一个 `HonorRank.cpp` 报的是 `:535/:544` 的 **C2065 语义错** ——
+#     语义错说明该 TU **预处理已通过** ⇒ 那时 `ItemMod.h` 是能解析的。两批之间本域代码
+#     只多了一行 `#include "GCAddon.h"`, 没有任何人动过 include 路径
+#     ⇒ 结论只有一个: **两次编译之间, `mod-zh-items` 从构建树里消失了**。
+#     (另: 当日 `modules/modules-0919-修复2.zip` 里确实**不含** `mod-zh-items/`, 只含 5 个模块;
+#      `modules-0919-修复1.zip` 含 7 个 ⇒ 漏包/被删是头号嫌疑。)
+#
+#   `C1083` 的三种成因(症状完全一样, 逐个排除):
+#     ① `modules/mod-zh-items/` 不在构建树里(部署漏包 / 被手工删掉);
+#     ② 它被配成 disabled(`-DMODULE_MOD-ZH-ITEMS=disabled`)—— 只有 static/dynamic 的模块才会
+#        被 `modules/CMakeLists.txt:195/213` 的 `CollectIncludeDirectories` 收进 `modules`
+#        目标的 include 路径; disabled 走的是"卸载"分支, 一条 include 路径都不加;
+#     ③ 它是在上一次 CMake **配置之后**才放进 `modules/` 的 —— 模块清单来自 `file(GLOB)`
+#        (`ConfigureModules.cmake:34`), 不重跑配置就看不见 ⇒ 改完要**重新 Generate**, 光 Build 无效。
+#
+#   排查三步(在 Windows 侧跑):
+#     1) `dir D:\...\modules\` 有没有 `mod-zh-items`;
+#     2) 重跑 CMake 后看配置输出里的 "Modules configuration" —— 应出现
+#        `+- worldserver` 下挂 `+- mod-zh-items`;
+#     3) 确认 `modules\mod-zh-items\src\ItemMod\ItemMod.h` 在。
+#
+#   ★ 这条依赖本身的来历: 序位 39/41 的"成功率加成"注入(`sItemMod->RegisterRateProvider`)
+#     —— 本仓**唯一一处领域模块之间互相 #include** 的红线例外。它把 `mod-zh-items` 变成了
+#     本域的**编译前置条件**: 漏一个模块, 报错却落在两个无关文件上。已在两个 include 现场
+#     写诊断注释; 根治(把注入口搬到 mod-zh-base 的 CommonFunc 中立接缝)需一次跨 base/items/chars
+#     的改动, **尚未做**, 待用户决策。
+#
+# [同类排查] `SessionMap` 这个"旧核心全局 typedef"本域已全部用全限定写法
+#   (`SoulStone.cpp:274/275`、`SoulStoneEx.cpp:250/251`), 无同类残留 —— 唯一漏的 3 处
+#   在 mod-zh-instance(见那边 features.txt)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★ 2026-09-20 跨批清账 —— `.reload config` 重载路径 (本域 8 个 WorldScript 全部补齐)
+# ==================================================================================================
+# 背景与判据同 `mod-zh-combat/features.txt` 的 [跨批清账] 节(那里有 7 个序位的逐个定案表),
+#   此处只记本域结论。判据 = **补回重载 = 有收益(数据源会随 `.reload config` 变) 且 不引入数据竞争**。
+#
+# 统一形态: `OnLoadCustomDatabaseTable()` 承担启动装载 + `OnAfterConfigLoad(bool reload)` 里
+#   `if (reload) Xxx->Load();` 承担手工重载。
+#   ⚠️ `if (reload)` 守卫**必需**: 启动时 `OnAfterConfigLoad(false)`(`World.cpp:297`)
+#      **早于** `OnLoadCustomDatabaseTable`(`:376`), 不加守卫会把表在启动时白读两遍。
+#
+# 本域 8 个**全部 ✅ 补** —— 与 combat 的 21/25/26(⛔, 容器无锁 + 地图线程读) 形态**相反**:
+#   本域这 8 个的配置容器**都有互斥量**, 且 `Load()` 首行就取锁后再 `clear()` + 重填
+#   ⇒ 手工重载只是"同一把锁下的另一个写者", 不引入 UB。逐项核实(全部通过):
+#     ① 写点唯一: 只在 `Load()` 内且在锁内(如 `HonorRank.cpp:85 _upVec = std::move(vec)`);
+#     ② 容器**全部读者**都在锁内 —— 逐引用点扫过, 唯一例外见下"已知例外";
+#     ③ 无"返回容器引用"的 getter(那会让调用方绕过锁) —— 唯一形似的 `HonorRank::GetUpVec()`
+#        是**按值返回**(`HonorRank.cpp:425-429`, 锁内拷贝) ⇒ 安全;
+#     ④ `Load()` **幂等**且**无注册类副作用** —— 逐 `Load()` 体扫过, 无 `Register*`/`AddSC`/
+#        `INSERT`/`UPDATE`/`DELETE`/`sObjectMgr->` ⇒ 可反复重跑;
+#     ⑤ 重载跑在**世界更新线程**(`.reload config` → `World::ProcessCliCommands`, 与
+#        `UpdateSessions` 同一线程); 而本域读者的线程确有**地图线程**一路
+#        (`PlayerScript::OnPlayerUpdate` → `PlayerUpdates.cpp:310 Player::Update`;
+#         `OnPlayerUpdateZone`/`OnPlayerUpdateArea` → `PlayerUpdates.cpp:1253/1215`;
+#         `OnPlayerCanLearnTalent` → `Player.cpp:14257 Player::LearnTalent`) ⇒ 跨线程真实存在,
+#        正是②那把锁要挡的。
+#
+# 序位 29 Reincarnation `sReincarnation->Load()`   ⇒ ✅ 补
+# 序位 30 TalentReq     `sTalentReq->Load()`       ⇒ ✅ 补
+# 序位 31 SignIn        —— **停用态**, 连 `WorldScript` 都没挂(只在注释里提到钩子名) ⇒ 不在本批范围
+# 序位 32 Skill         `sCustomSkill->Load()`     ⇒ ✅ 补(**今天仍是空操作**, 理由见下)
+# 序位 33 Rune          `sRune->Load()`            ⇒ ✅ 补
+# 序位 38 StatPoints    `sStatPoints->Load()`      ⇒ ✅ 补
+# 序位 39 HonorRank     `sHR->Load()`              ⇒ ✅ 补
+# 序位 40 Rank          `sRank->Load()`            ⇒ ✅ 补
+# 序位 41 VIP           `sVIP->Load()`             ⇒ ✅ 补
+#   (序位 28 SpiritPower 无自定义表、无 `Load()` ⇒ 本来就不涉及本项)
+#
+# ⚠️ 序位 32 Skill 是**唯一**一个"补了但今天没收益"的: `CustomSkill::Load()` 是**停用态**
+#   (`Skill.cpp:35-37`: 两段查询体在源码里就是注释掉的, 只 `clear()` 两个恒空 vector)。
+#   仍然补的理由**不是**"数据源会变", 而是该文件自己写着
+#   "保留调用链是为了将来运维解除 Load() 的注释后**无需再改钩子**" ⇒ 补上才兑现这句话。
+#   与 combat 序位 23 AntiFarm 的 ⛔ **不同因**: 那边是"数据源存在但被刻意冻结(且与 base 的
+#   `Switch` 决策冲突)", 这边是"功能半停用、根本没有数据源", 不存在冲突; 风险为零。
+#
+# ⚠️ **已知例外(未修, 非本项引入)**: `Reincarnation.cpp:184` 的 `if (!_map.empty())` 在
+#   `AddGossip()` 里**没持锁** —— 是全域唯一一处"容器读者不在锁内"。但 `AddGossip` 的两个
+#   调用点(`Reincarnation.cpp:227 DoAction` / `:298` MainFunc 处理器)都在 **gossip 路径**上
+#   = 世界更新线程, 与重载**同线程** ⇒ **不构成与本次重载的竞争**。留作**独立欠账**
+#   (属"该锁未全覆盖"的健壮性问题, 不是本批引入的缺陷)。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-chars` → 全部通过
+#   ([1] 风格 0 / [2] include 291 缺失 0 / [3] 14-14-14 / [4] 钩子类 24 个 0 缺失 /
+#    [5] 缺定义 0 / [6] SQL 3 份文件 26 张表 0 问题)。
+# ==================================================================================================
+
+SpiritPower|-|B4|28|active
+Reincarnation|Requirement,MainFunc|B4|29|active
+TalentReq|Requirement|B4|30|active
+SignIn|-|B4|31|active
+Skill|MainFunc|B4|32|active
+Rune|GCAddon|B4|33|active
+SoulStone|GCAddon|B4|34|active
+SoulStoneEx|SoulStone,GCAddon|B4|35|active
+Talisman|GCAddon,MainFunc,Reward|B4|36|active
+Recruit|MainFunc,Requirement,Reward|B4|37|active
+StatPoints|GCAddon,MainFunc,Reward|B4|38|active
+HonorRank|MainFunc,GCAddon,Requirement,CommonFunc,ItemMod|B4|39|active
+Rank|MainFunc,GCAddon,Requirement,Reward|B4|40|active
+VIP|MainFunc,GCAddon,Requirement,CommonFunc,ItemMod|B4|41|active
+
+# ==================================================================================================
+# [2026-09-21 追加] 存量表缺失的**优雅降级**（涉及序位 37 Recruit / 32 Skill / 40 Rank）
+# --------------------------------------------------------------------------------------------------
+# 现象(起因): 功能测试阶段开服即报
+#     [1146] Table 'acore_characters.character_recruit' doesn't exist
+#   根因**不是**漏挂 SQL、也**不是**代码缺陷 —— `character_recruit` 是旧核心遗留的**存量表**,
+#   全仓(含旧核心 `xiaohuaiazcore/`, 含 commit 转储)无任何 DDL(**已二次复核**, 否定性结论按红线要求复核)
+#   ⇒ 序位 37 刻意"沿用英文原名、只读写不建表", 登记在 `sql/base/verify_exempt.txt`。
+#   **全新安装**若未从旧核心线上库 dump 导入, 开服装载必然查不到这张表。
+#   为什么校验全绿: `verify_module.py [6]` 只核对"已建表 <-> SELECT 列序", 而 `verify_exempt.txt`
+#   恰好把这类表压掉 ⇒ **工具绿 + 运行时炸**(属本仓已知的"静默缺口"之一)。
+#   ⚠️ **更正(2026-09-22)**: 上面"只读写不建表 + 登记 verify_exempt"已**被「追加 2」取代**
+#     (DDL 已并入模块 SQL、豁免登记已移除); 且本段"降级能兜住缺表"的前提**已被「追加 3」推翻**
+#     (缺表 ⇒ `[1146]` ⇒ `ABORT()`, 是**致命错误**, `else` 分支根本走不到)。
+#
+# 落点: `Recruit::Load()`(`src/Recruit/Recruit.cpp:99`)对 `character_recruit` 的
+#   `CharacterDatabase.Query(...)` 原本是**裸 Query**, 失败时只让底层刷 [1146]。
+#   现补 `else` 分支打一条 INFO(**文案已于 2026-09-22 改口径**, 见「追加 3」):
+#     LOG_INFO("server.loading", ">> `character_recruit` 表内无数据, 序位 37 的招募关系不生效。");
+#   口径与**既有先例** `mod-zh-instance/src/MapMod/MapMod.cpp:110` 完全一致(那里对 `_地图装备控制`
+#   就是这么做的) ⇒ 本次是**对齐既有做法**, 不是发明新手法。
+#
+# 影响(刻意偏离, 已登记): 旧核心在表缺失时同样只刷 [1146]。本改动把"预期缺口"变成一条可读的 INFO,
+#   目的是让运维能把它与**真 bug** 区分开(否则每次启动 + 每次 `.reload config` 都刷错误, 淹没真报错)。
+#   **不改变任何功能语义** —— 表存在则一切照旧; 表不存在则与旧核心一样空载。
+#
+# 本模块另有 2 张**只在登录/登出**读写的存量表(`character_custom_skill` 序位 32、
+#   `character_rank` 序位 40), 它们不在开服装载路径上, 故**未加**降级(不存在时仍是登录刷 [1146])。
+#
+# 重建途径(按代码反推, **非权威**, 仅供拿不到 dump 时使用):
+#   ★ 2026-09-21 更新: 本模块这 4 张已**并入模块 SQL** —— `mod_zh_chars_characters.sql`
+#     (character_recruit / character_custom_skill / character_rank) 与 `mod_zh_chars_auth.sql`
+#     (account_rank); 原先独立的 `apps/legacy_tables/` 脚本已删除(见文件尾 [2026-09-21 追加 2])。
+#   权威结构仍只能从旧核心线上库 dump。
+#   ⚠️ **更正(2026-09-22)**: 原文写"`_地图装备控制`(世界库)**结构上不可重建** ⇒ 只能 dump" ——
+#     **是错的**: MySQL 只禁止**建表**时重名列, **SELECT 里同一列出现两次完全合法** ⇒ 按去重后
+#     的 18 个唯一列建表即可(已建, 在 `mod_zh_instance_world.sql`) ⇒ **8 张全部可重建, 零 dump**。
+#     另: 那句"好在它缺失时本来就只打 INFO, 不影响开服"也**是错的**(缺它 ⇒ `[1146]` ⇒ `ABORT()`)。
+#   运维侧指引已补进 `apps/import_module_sql.sh` 头部(此前该脚本只讲"漏挂", 完全没提这类表)。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-chars` → 全部通过
+#   ([1] 风格 0 / [2] include 291 缺失 0 / [3] 14-14-14 / [4] 钩子类 24 个 0 缺失 /
+#    [5] 缺定义 0 / [6] SQL 3 份文件 26 张表 0 问题 / [7] 自定义类型 66 个 0 未定义)。
+# ==================================================================================================
+
+# ==================================================================================================
+# [2026-09-21 追加 2] ★ 存量表 DDL **并入模块 SQL**（用户决定；取代上一条的"只读写不建表"）
+# --------------------------------------------------------------------------------------------------
+# 起因(现象): 上一条把 4 处裸 Query 加了降级, 但**表本身仍然不存在** —— 全新安装开服照样报
+#   [1146](降级只是把"错误"降成"INFO", 并没有让功能可用)。用户要求"把 sql 表放到相应的模块
+#   里面" ⇒ 7 张可重建的存量表全部并入各模块 `sql/base/`, 由 `apps/import_module_sql.sh` 一键
+#   建出; ⚠️ **更正(2026-09-22)**: 原文续写"只剩世界库 `_地图装备控制`(序位 43)仍需 dump
+#   (结构上不可重建)" —— **是错的**, 它**已建表**(`mod_zh_instance_world.sql`, 18 列)。
+#   ⇒ **8 张全部可重建, 零人工步骤**。见本文件末尾「追加 3」。
+#
+# 落点(本模块 4 张, 按库分文件 —— 符合 CONVENTIONS 的"按库分文件"约定):
+#   · `sql/base/mod_zh_chars_characters.sql`(文件尾新增「旧核心遗留存量表段」):
+#       character_recruit(8 列, 序位 37) / character_custom_skill(2 列, 序位 32) /
+#       character_rank(3 列, 序位 40)
+#   · `sql/base/mod_zh_chars_auth.sql`(文件尾新增同名段):
+#       account_rank(3 列, 序位 40)
+#   · 全部 `CREATE TABLE IF NOT EXISTS` + `ENGINE = InnoDB` + `utf8mb4`, **零 DROP/TRUNCATE**
+#     ⇒ 可反复执行; 线上已存在时是**空操作**, 不会碰玩家数据。
+#   · 表名/列名**故意保持英文原名**(铁律 8 的例外段) —— 旧核心对这些表的读写不分
+#     CONFIG_ZHCN_DB 中英分支, 硬改中文名会建出空表、线上数据读不到且不报错。
+#   · 每张表上方写明 `[列名依据]` / `[主键依据]` 两行**代码证据**(`文件:行号`), 供后人复核。
+#
+# ★★ 主键判据(本次唯一"猜错有隐性后果"的地方, 逐表按语义判):
+#   · `character_recruit` **刻意不建主键/唯一键** —— 代码注释明写"保留旧行为: **不做幂等**"
+#     (`Recruit.cpp:426-428`), 旧核心允许同一对 (recruiterGUID, friendGUID) **重复行**。
+#     加 UNIQUE 会让第二次招募**报错** ⇒ 那是**行为改变**, 不是修 bug。只加非唯一 KEY 供索引。
+#   · `character_custom_skill` 用**复合** PK `(guid, skill)`(REPLACE 与 DELETE 都按这两列);
+#     `character_rank` / `account_rank` 用 PK(guid / account) —— 都用 `REPLACE INTO`,
+#     **没有唯一键时 REPLACE 会退化成 INSERT 并静默堆重复行**。
+#
+# 影响(刻意偏离, 已登记):
+#   · **与旧核心的物理差异**: 全新安装会多出这 4 张表(旧核心靠线上 dump 才有)。线上已存在时无差异。
+#   · 上一条加的 4 处降级**保留**(只是语义变了): 现在走到 `else` 分支 = **模块 SQL 没导入**
+#     (或线上表被删), 不再是"设计上不建表"。相应地 3 处代码注释已改判。
+#   · `sql/base/verify_exempt.txt` 里这 4 条的登记**已移除**(表已由本模块建出)。
+#   · 原先放在 `apps/legacy_tables/` 的独立重建脚本**已删除** —— 避免同一份 DDL 有两处副本
+#     (模块 SQL 是唯一落点)。
+#   · ★ 附带收益: `verify_module.py [6]` 现在会**逐列核对这 4 张表的列序**
+#     (此前被 verify_exempt 压掉 ⇒ 工具绿但从不校验) ⇒ 等于机器验证了我推的列序对不对。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-chars` → 全部通过
+#   ([1] 风格 0 / [6] SQL **3 份文件 30 张表** 0 问题 / [7] 自定义类型 66 个 0 未定义;
+#    [2]–[5] 与上一轮一致 —— 本轮只改注释, 不碰 include / ScriptLoader / 钩子 / 声明)。
+#   ★ 其中 `character_recruit`(8 列) / `character_custom_skill`(2 列) / `character_rank`(3 列)
+#     三行都是 `✔` —— 列序核对通过。
+# ==================================================================================================
+# [2026-09-22 追加 3] ★★ 两条定案（**推翻**上面「追加」「追加 2」里的旧结论）
+# --------------------------------------------------------------------------------------------------
+# 触发(现象): 用户实测开服 ——
+#   ① `[1146] Table 'acore_characters.character_recruit' doesn't exist`(本模块, 序位 37);
+#   ② 补上 7 张表后**仍报** `[1146] Table 'acore_world._地图装备控制' doesn't exist` +
+#      `Your database structure is not up to date. Please make sure you've executed all queries
+#      in the sql/updates folders.`;
+#   ③ 重启后 authserver 报 `No valid realms specified`。
+#
+# 【定案 1】`[1146]` / `[1054]` 是**致命错误** ⇒ **"优雅降级"是死代码**
+#   `MySQLConnection::_HandleMySQLErrno`(src/server/database/Database/MySQLConnection.cpp:628-635)
+#   对 `ER_NO_SUCH_TABLE` / `ER_BAD_FIELD_ERROR` 执行 `LOG_FATAL`(就是那句 "Your database structure
+#   is not up to date...") + `sleep_for(10s)` + **`ABORT()`**(= `Acore::Abort`, 定义在
+#   src/common/Debugging/Errors.cpp:139-146 = 打印 + sleep + `Crash()`) ⇒ **进程终止**。
+#   ⇒ 「表缺失 ⇒ `Query()` 返回空 ⇒ 走 `else` 优雅降级 ⇒ 继续加载」**是错的**: `Query()` 不返回。
+#   ⇒ 上面「追加」段那句"降级只是把错误降成 INFO, 并没有让功能可用"只对了一半 —— **它连 INFO 都打不到**;
+#     `else` 分支**只在"表存在但 0 行"时**才会走到。
+#   ⇒ **缺任何一张表 = 开不了服**(不是"功能降级")。
+#
+# 【定案 2】8 张存量表**全部可重建, 零 dump**
+#   关键: MySQL 只禁止**建表**时重名列; **`SELECT` 列表里同一列出现两次完全合法**(结果集返回
+#   两个同名列、同值)。⇒ `_地图装备控制` 按**去重后的 18 个唯一列**建表即可
+#   (已建, 在 `mod-zh-instance/sql/base/mod_zh_instance_world.sql`)。
+#
+# 【定案 3】`realmlist.flag` 因果链(解释"重启后又出现")
+#   `authserver/Main.cpp:134` **每次启动**对所有 realm 执行 `flag |= 2`(fork 特有, 上游没有) +
+#   `LOGIN_SEL_REALMLIST` 查询是 `WHERE flag <> 3`(LoginDatabase.cpp:51)。
+#   `worldserver/Main.cpp:284` 在世界加载**一开始**置 `1`, 只有 `:372`(加载完成)才 `&= ~1`。
+#   ⇒ 世界加载中撞到缺表 ⇒ `[1146]` ⇒ `ABORT()` ⇒ `:372`/`:411` 都到不了 ⇒ **`flag` 永久停在 `1`**
+#     (`World.cpp:1290-1294` 的周期自愈在 `World::Update` 里, 而 worldserver 已死 ⇒ 永不执行;
+#     且它**只清 OFFLINE 位、不清 VERSION_MISMATCH**)。
+#   ⇒ 下次起 authserver: `1 | 2 = 3` ⇒ 被查询排除 ⇒ `No valid realms specified` ⇒ 致命退出、**不重试**。
+#   ★ 边界: **「authserver 先起」是安全的**(`2|2 = 2` 通过) ⇒ 雷区只有"worldserver 起不来"。
+#   治标 `UPDATE realmlist SET flag = flag & ~3 WHERE id = 1;`; 治本 = 先起 worldserver 并等
+#   `(worldserver-daemon) ready...`(worldserver/Main.cpp:385) 再起 authserver。
+#
+# 本轮改动(本模块):
+#   · `src/Recruit/Recruit.cpp`: 降级文案 ">> 未找到 `character_recruit`" ⇒
+#     ">> `character_recruit` 表内无数据"; 就地注释改判(并注明同仓 12 处已同步)。
+#   · 本模块另 3 张存量表(`character_custom_skill` / `character_rank` / `account_rank`)的 DDL
+#     早已在「追加 2」并入 `mod_zh_chars_characters.sql` / `mod_zh_chars_auth.sql` ——
+#     本轮只把上面几处**仍写着"不建表 / 已登记 verify_exempt"的旧行**就地更正。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-chars` → 全部通过
+#   ([6] SQL 3 份文件 30 张表 0 问题; [7] 66 个 0 未定义)。
+#   ★ 本模块的**存量表类**豁免项已**全部移除**。⚠️ 注意别写成"豁免清单已空" ——
+#     `sql/base/verify_exempt.txt` 里仍保留 **2 条非存量表**豁免:
+#       · `_签到` —— 序位 31 SignIn **整体停用**, 不建表(详见该文件注释);
+#       · `__通用配置` —— **框架级**配置表, 由 mod-zh-base 建(mod_zh_base_world_switch.sql);
+#         序位 34 读 ID=100、序位 35 读 ID=101 的 `参数`。
+# ==================================================================================================
+
+# ==================================================================================================
+# [2026-09-26 追加 4] ★ GM 命令批次 —— 本域 12 条命令落地（新增 1 个编译单元）
+# --------------------------------------------------------------------------------------------------
+# 起因: 用户要求"查看 inactive 清单里(属 GM 命令批次)把没有迁移的命令给补上"。
+#   framework 侧的三段式留痕见 `mod-zh-framework/features.txt` 序位 11 的
+#   "★ 2026-09-26 GM 命令批次"条(含**完整判据**: 旧清单的"依赖未迁移模块"前提已失效,
+#   真判据换成"值/数据的持有者在哪一层")。本段只记**本域**落点。
+#
+# 新增文件: `src/Command/CharsCommandScript.cpp`(独立编译单元, 与各玩法同域 ⇒ 可直接 include
+#   本域头文件, **不**违反"禁止领域→领域 include")。
+#   `ScriptLoader.cpp` 增 1 条声明 + 1 条调用(`AddSC_zh_chars_command`), 计数由 14/14/14 → **15/15/15**。
+#
+# 注册的 12 条命令(旧 handler 行号 → 落点 API):
+#   `._add sps`            1388  → `StatPoints::AddStatPointsCapped` + `GetOwnedPoints`(★ 本批新增的 2 个 API)
+#   `._add rankvalue`      1221  → `Rank::Update(target, value, /*updateDB=*/true)`
+#   `._add spiritpower`    1244  → `SpiritPower::Update(target, value, ins)`
+#   `._add maxspiritpower` 1269  → `SpiritPower::GetMaxValue` + `UpdateMax`
+#   `._set maxspiritpower` 1785  → `SpiritPower::UpdateMax`
+#   `._add talismanvalue`  1054  → `Talisman::AddTalismanValue` + `SaveTalisManValue`
+#   `._add rune`           1006  → `Rune::Add`
+#   `._add skill`           976  → `CustomSkill::LearnSkill`(★ 旧清单**漏登记**了它)
+#   `._add viptps`         1855  → `VIP::GetVipLevel` 分档 + 核心原生 `AddBonusTalent`
+#   `._set viplevel`       1998  → ★ `VIP::SetVipLevel`(本批新增的公开 API) + 升级三件套
+#
+# ★ 本批在**本域**新增的 3 个公开 API(都写在各自的头文件里, 带说明):
+#   · `StatPoints::AddStatPointsCapped(Player*, int32) -> uint32` —— "**顶到上限为止**"语义,
+#     与奖励路径的 `AddStatPoints`(**整笔加**, 未达上限时可能越限)**语义不同, 不可合并**;
+#   · `StatPoints::GetOwnedPoints(Player*) const` —— 总持有量(未分配池 + 已分配到 13 个槽之和);
+#   · `VIP::SetVipLevel(Player*, uint32)` —— 收敛旧核心"`account` 列 + `player->vipLevel` 两步写"。
+#     ⚠️ 落库调用刻意放在 `_stateMutex` **之外**(避免持锁做 DB IO)。
+#
+# ★ 本批顺带修掉的旧核心缺陷(3 条, 逐条三段式见上方各序位节):
+#   (a) `._add tps`  —— `ST_EXTRA_TPS == 0` 时 `uint32(0 - 已有点数)` 无符号回绕成约 42 亿
+#                      ⇒ 玩家拿到天文数字天赋点。现改为"未配上限即拒绝"。(framework 侧, 同机制)
+#   (b) `._add viptps` —— `maxExTps == 0`(非会员 / 等级 > 6)时同样回绕 ⇒ 非会员拿天文数字。
+#                      现改为"非会员直接拒绝并提示"。(本域)
+#   (c) `._add sps`  —— 旧代码只挡 `statpoint < 0` ⇒ `._add sps 0` / 非法串(`atoi` → 0)会走完流程
+#                      并打一条"获得[斗气点] X 0"。现改用类型化 `int32` + `amount <= 0` 拒绝。
+#
+# ⚠️ 与旧核心的**机制差异**(已登记, 用户已知并接受):
+#   · `._add tps` / `._add viptps` 从"`SetFreeTalentPoints(+n)` + 自加列 `extraTalentPoints`"
+#     改为核心**原生** `m_extraBonusTalentCount`(`characters.extraBonusTalentCount`) ——
+#     旧自加列在新核心**零命中**, 且 `SetFreeTalentPoints` 的值会被 `InitTalentForLevel()`
+#     重算覆盖 ⇒ 照抄 = 加完就丢。原生字段在 `CalculateTalentsPoints()` 里已计入 ⇒ 升级/洗点不丢。
+#   · 本批**唯一**"机制不可等价迁移"的是 framework 的 `._add cps`(原生字段不落库, 重登即失效) ——
+#     见 `mod-zh-framework/features.txt` 序位 11 的 [已知差异 ③]。
+#
+# ⚠️ 命令表**合并**而非覆盖: 本文件注册的 `{ "_add", … }` / `{ "_set", … }` / `{ "_reset", … }`
+#   与 framework 的同名分类节点由核心 `std::map::operator[]` **并进去**(见 `ChatCommand.cpp:47-67`);
+#   唯一硬约束是"同一个**叶子**键只能有一处注册"(`ASSERT(!_invoker, …)`)。
+#   机制详述见 `src/Command/CharsCommandScript.cpp` 文件头第二节。
+#
+# 无 SQL 改动(本域表结构零变化); 无核心改动。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-chars` → 全部通过
+#   ([1] 风格 0 / [2] include 缺失 0 / [3] ScriptLoader **15-15-15** 差集 0 /
+#    [4] 钩子 0 缺失 / [5] 缺定义 0 / [6] SQL 3 份文件 30 张表 0 问题 / [7] 自定义类型 0 未定义)。
+# ==================================================================================================

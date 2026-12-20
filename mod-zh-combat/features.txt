@@ -1,0 +1,592 @@
+# mod-zh-combat 领域功能清单 (B3)
+# 格式: 功能名|依赖(逗号分隔)|批次|序位|状态(active/in-progress/inactive)
+# 行顺序即推荐迁移顺序: 批内按序位 (由简到繁, 依赖在前)。
+# active      -> 源码已迁移、已挂 ScriptLoader、通过逐项复盘;
+# in-progress -> 源码部分落地但尚未挂载/未通过复盘, 不参与编译;
+# inactive    -> 未迁移, 目录暂不放入 src/。
+#
+# 红线: ScriptLoader.cpp 只允许调用状态为 active 的注册函数,
+#       否则会出现未定义符号导致链接失败(见 MIGRATION_PROGRESS.md §5.1.1)。
+#
+# 数据库侧约定(表名/列名/迁移/建表)见 modules/mod-zh-base/CONVENTIONS.md —— 新增功能前先读。
+#
+# ★ 钩子红线(全项目级, 每个序位收尾必查): 脚本类 override 了钩子, 必须把钩子枚举逐条列进
+#   构造函数第二参数 enabledHooks, 否则钩子静默失效(无编译错误、无运行时报错、行为全无)。
+#   参考: modules/mod-zh-items/src/ItemMod/ItemModHooks.cpp, src/server/scripts/World/server_mail.cpp:26。
+#   无钩子枚举机制的基类(第二参数是脚本名): ItemScript / AllItemScript / AllCreatureScript /
+#   AllGameObjectScript / CreatureScript / GameObjectScript / CommandScript。
+
+# 决策记录（2026-09-16 序位 21 ZoneAura 落地）:
+# - 旧核心对核心源码共 3 处侵入, 全部有等价落点(零核心改动):
+#     DataLoader.cpp:265  sZoneAura->Load()               -> WorldScript::OnLoadCustomDatabaseTable
+#     Map.cpp:889         ZoneAuraTimer(2 秒) -> UpdateAura -> AllMapScript::OnMapUpdate + 模块自管计时器
+#     ZoneAura.cpp:101    ZoneAuraScript::OnUpdateZone     -> PlayerScript::OnPlayerUpdateZone
+# - 旧核心在 Map 上加了 `uint32 ZoneAuraTimer`(旧 Map.h:279, 构造函数置 0 于旧 Map.cpp:253)。
+#   新架构不允许给 Map 加字段 ⇒ 改为**按 Map 实例**(Map* 为键)的计时器表, 在
+#   AllMapScript::OnDestroyMap 里 erase。语义与旧核心逐字一致(含"超时即归零"的写法)。
+#   Map 的销毁走 Map::~Map()(Map.cpp:61), 与 Map::Update 同在 map updater 线程, 无并发问题。
+# - 旧核心的 `GetMapIdByZone`(旧 DBCStores.cpp:684) 在新核心**不存在**, 已在
+#   src/ZoneAura/ZoneAura.cpp 的匿名命名空间内逐字复刻(含 zone==0 的"仅顶层区域"判定)。
+#   **注意: B5 的 CustomEvent 也调用同一函数**(旧 CustomEvent/Event.cpp:599), 迁移到序位 47 时
+#   可复用本实现, 不要重写第二份语义不同的版本。
+# - 旧核心 `Load()` 里的 `getBoolConfig(CONFIG_ZHCN_DB) ? 中文SQL : 英文SQL` 双分支,
+#   按约定统一采用其**中文分支**(线上库真实表名): 表 `_属性调整_区域平衡光环`
+#   (英文名 `_pvp_gap_aura`), 列 `区域ID / 光环ID / 玩家最小血量`。
+#   该表在旧核心**已有中文名** ⇒ 不写迁移块, 直接 CREATE TABLE IF NOT EXISTS。
+# - 旧核心从未给该表提供 DDL(全靠运维手工维护), 且表里是运营配置 ⇒ **绝不 DROP TABLE**。
+# - 旧核心的 `extern std::unordered_map<uint32, ZoneAuraTemplate> ZoneAuraMap` 是全局可变变量,
+#   新模块改为 `ZoneAura` 的私有成员 + `RemoveAllZoneAuras(Player*)` 访问器
+#   (旧 `ZoneAuraScript::OnUpdateZone` 就是遍历该 map 逐个 RemoveAura, 行为等价)。
+#   这样避免在全局命名空间里放一个名字过于通用的变量。
+
+# 决策记录（2026-09-17 序位 22 PetMod 落地）:
+# - 旧核心 4 处侵入:
+#     DataLoader.cpp:256                  sPetMod->Load()               -> WorldScript::OnLoadCustomDatabaseTable
+#     StatSystem.cpp:1252 Guardian::UpdateArmor 末尾    GetArmorLimit   -> AllCreatureScript::OnAllCreatureUpdate(补施加)
+#     StatSystem.cpp:1279 Guardian::UpdateMaxHealth 末尾 GetHpMod       -> 同上
+#     StatSystem.cpp:1398 Guardian::UpdateDamagePhysical 末尾 GetMinDmgMod -> 同上
+# - 后三处**没有任何宠物侧的脚本钩子**(StatSystem.cpp 只有 Player 侧的
+#   OnPlayerAfterUpdateMaxHealth / OnPlayerBeforeUpdateAttackPowerAndDamage)。
+#   旧核心改的是"尚未写进属性字段的局部量", 新核心只能改为**算完之后补施加**:
+#   在每帧宠物更新末尾比较"当前值 vs 本模块上次写入的值", 不等则说明引擎刚重算过, 重新施加。
+#   相等则跳过(每帧 3 次比较, 不写属性不发更新包)。差异见 src/PetMod/PetModHooks.cpp 文件头。
+# - 过滤条件用 Unit::IsGuardian(): Guardian 构造时置 UNIT_MASK_GUARDIAN(TemporarySummon.cpp:426),
+#   Pet 继承 Guardian 故一并覆盖。AllCreatureScript 无 enabledHooks(第二参数是脚本名)。
+# - GetSpAddPct 全库无调用点 => 按"死代码保留"处理, 保留实现 + 注释说明如何启用。
+# - 数值口径刻意与旧核心保持一致: 旧核心 base 是 int32/uint32, CalculatePct 的结果被截断为整数,
+#   本模块同样截断(见 PetMod.cpp 内注释), 不做"顺手修正"。
+
+# 决策记录（2026-09-17 序位 23 AntiFarm 落地）:
+# - 旧核心 5 处侵入:
+#     DataLoader.cpp:257      sAntiFarm->SetParams()        -> WorldScript::OnLoadCustomDatabaseTable
+#     Player.cpp:2326-2343    计时器                        -> PlayerScript::OnPlayerUpdate
+#     Spell.cpp:3423          DisableCombat 拦施法          -> AllSpellScript::CanPrepare
+#     Player.h:1384-1387      4 个自定义字段                -> 模块自管 _states(GUID -> 状态)
+#     GCAddon.cpp:140-146     GC_C_ANTIFARM 上行            -> sGCAddon->RegisterHandler(本模块自注册)
+# - **首个跨模块调用用例**: 本功能 include 了 mod-zh-base 的 Switch.h 与 mod-zh-framework 的
+#   Reward.h / GCAddon.h。modules/CMakeLists.txt 会把全部静态模块 src 目录收集成 `modules`
+#   目标的 PUBLIC 包含目录, 且都静态链进 worldserver, 故可直接调用。
+#   代价: 摘掉 base/framework 后 combat 会链接失败 —— 依赖方向 base -> framework -> combat 是既定约定。
+# - 新核心**没有** Unit::SetMovement(MOVE_ROOT), 等价物是 Unit::SetRooted(true/false)。
+#   玩家标志位用 Player::SetPlayerFlag / RemovePlayerFlag(PLAYER_FLAGS_UNK24)。
+# - SendCheck 里 1~9 的"去重随机抽取"改为 Fisher-Yates 洗牌: 结果同为随机排列, 但循环次数确定。
+# - 旧 `.cast` 后跟非法法术 ID 会触发一次验证(cs_cast.cpp:63, 核心命令文件不可改) =>
+#   本模块提供正式 GM 命令 `._antifarm check` 做同样的事。
+# - [已知差异] 旧核心拦施法会下发 SendCastResult(SPELL_FAILED_SPELL_UNAVAILABLE);
+#   CanPrepare 返回 false 只会 finish(false), 客户端收不到该施法结果包。
+#   因为 AntiFarm 同时推了聊天提示, 玩家可感知度等价(详见 AntiFarmHooks.cpp 文件头)。
+
+# 决策记录（2026-09-17 序位 24 AntiCheat 落地）:
+# - 旧核心 6 处侵入:
+#     MovementHandler.cpp:429      移动包判定          -> MovementHandlerScript::OnPlayerMove
+#     Player.cpp:2311              飞天检测(0.5 秒)    -> PlayerScript::OnPlayerUpdate
+#     Player.cpp:2296-2306         ACK 坐骑计时器      -> 同 ^(合并进 AntiCheat::UpdateTimers)
+#     Creature.cpp:707             CreatureReset       -> AllCreatureScript::OnAllCreatureUpdate
+#     SpellAuraEffects 的 SetUnderACKmount 调用点      -> PlayerScript::AnticheatSetUnderACKmount
+#     Player/Unit/Creature 8 个自定义字段              -> 模块自管容器(见 AntiCheat.h)
+#   另: 旧核心直接读全局 AntiCheatType + 配置项 "Frozen.FG"。
+#   ⚠️ **2026-09-20 跨批清账更正**: 原文写"新核心挂 OnAfterConfigLoad"—— 那是**曾经**的写法, 且是
+#      **错的**: `SetParams()` 挂 `OnAfterConfigLoad`(`World.cpp:297`)却去**快照** `sSwitch->GetValue(...)`,
+#      而 `Switch::Load` 挂在 `OnLoadCustomDatabaseTable`(`:376`, **更晚**)⇒ 启动时 `SwitchVec` 还是空的,
+#      处置方式被**静默**写成 `AC_ACTION_FALL`, 与运维在 `__通用配置` 里配的值无关(无报错、无异常日志)。
+#      ✅ 现改为**照旧核心 `AntiCheat.cpp:82` 的做法 —— 使用时现读**(在 `SaveAndNotice()` 内直接
+#      `sSwitch->GetValue(ST_ANTICHEAT)`), 顺带删掉 `_actionType` 成员与那次加锁, 并去掉
+#      "base 必须先注册"这一**顺序假设**。详见 `MIGRATION_PROGRESS.md` §11.10(3)。
+# - ⚠️ `C_ResetDistance` 由**同模块的 UnitMod/CreatureMod(序位 26)** 写入(旧 CreatureMod.cpp:105),
+#   AntiCheat 只提供 SetResetDistance 存取接口。序位 26 落地前该值恒为 0 => CreatureReset 直接跳过。
+# - 旧核心 `pl->GetLastMoveClientTimestamp()` 只有调用、没有定义(全仓库只在 commit 补丁文件里有
+#   定义) => 本模块按补丁语义自维护: 每个移动包"先判定、后写入"上一次的客户端时间戳。
+# - 旧核心用预编译语句 CHAR_INS_AC 写检测日志; 加枚举=改核心, 改为 CharacterDatabase.Execute
+#   直写同一张表 `chatacters_anticheat`(沿用旧核心的历史拼写, 建表见 sql/base/mod_zh_combat_characters.sql)。
+# - 新核心 `sWorld->SendGlobalGMMessage` 已改名 `sWorldSessionMgr->SendGlobalGMMessage`。
+# - `Unit::SetMovement` 已不存在(定身用 SetRooted), 但本功能不涉及, 仅作记录。
+# - [已知差异] OnPlayerMove 返回 void, 无法像旧核心那样"判定后丢弃这个移动包";
+#   但随后仍会 TeleportTo 拉回, 玩家可感知结果一致。
+# - FixtimeBG(旧文件尾部)是**纯死代码**: Load() 首行 return、IsActive() 全库无调用点。
+#   按约定保留说明(见 AntiCheat.cpp 文件尾注释), 不接线。
+
+# ==================================================================================================
+# ★ 序位 25/26/27 决策与完成记录 (2026-09-17)
+#
+# 背景: 这三个序位的旧实现都是**插进核心属性/伤害计算函数内部**的补丁, 而新核心在这些位置基本
+#   没有脚本钩子。2026-09-17 盘点后按 MIGRATION_FINAL.md §7.3 交用户拍板, 用户选择
+#   **(B) 零改核近似复刻** —— 全部走脚本钩子, 接受可枚举的行为差异, 差异逐条写进 [已知差异]。
+#
+# 通用手法三级分类 (三个序位共用同一套判定):
+#   (A) 精确钩子      钩子位置与旧核心的插入点语义等价, 数值与时机均一致
+#   (B) 等价钩子      数值等价, 但施加时机不同(典型: 从"加成前"挪到"加成后")
+#   (C) 无钩子        新核心该位置确实没有钩子 ⇒ 退化为"定期幂等覆写"(见下)或明确不接线
+#
+# ★ (C) 类的通用退路 —— "定期幂等覆写"
+#   用于"核心把值算完写进属性字段, 而该计算函数内部无钩子"的情形:
+#   PlayerScript::OnPlayerUpdate 里每隔 500ms 检查一次, 若当前值与期望值不等则覆写。
+#   幂等(值相等就不写、不发更新包), 因此开销只有几次比较。
+#   代价: 最长 500ms 的生效延迟; 且这是"事后纠正"而非"参与计算"。
+#   ⚠ 与序位 22 PetMod 的"每帧脏值检测"是同一思路的两种频率, 不要混用:
+#     PetMod 改的是每帧都会重算的宠物属性(必须每帧), 本处改的是玩家属性(变化频率低, 500ms 足够)。
+#
+# --------------------------------------------------------------------------------------------------
+# 序位 25 UnitMod/CharMod —— 完成说明
+#
+# 旧核心侵入 4 处 -> 落点:
+#   StatSystem.cpp:510   val2 += GetExtraAP(pl)              (A) PlayerScript::OnPlayerBeforeUpdateAttackPowerAndDamage
+#   StatSystem.cpp:329   hpLimit 夹取                        (A) PlayerScript::OnPlayerAfterUpdateMaxHealth
+#   StatSystem.cpp:351   manaLimit 夹取                      (A) PlayerScript::OnPlayerAfterUpdateMaxPower
+#   Unit.cpp:1425/10803/11588  近战/法术/治疗倍率            (B) UnitScript::Modify{Melee,Spell}Damage / ModifyHealReceived
+#   Unit.cpp:913/10158   伤害/治疗上限 夹取                 (B) 同上
+#   Unit.cpp:2204        reduceDmgMod 塞进 absorb            (B) 同上(改为直接扣减)
+#   Unit.cpp:11109/11854 GetExtraSP / GetExtraHeal          (C) 定期幂等覆写(500ms)
+#   StatSystem.cpp:280 等一批 护甲/躲闪/招架/格挡/爆击上限  (C) 定期幂等覆写(500ms)
+#   转职相关: 旧 player->learnDefaultSpells() / sWorld->UpdateGlobalPlayerData() 在新核心不存在,
+#     已在 CharMod 内按其语义重写(见代码内注释), 不依赖核心新增 API。
+#
+# [已知差异 1] 伤害/治疗倍率
+#   旧位置在 `MeleeDamageBonusDone` / `SpellDamageBonusDone` / `HealBonusDone` 内(加成链中段),
+#   新落点 `UnitScript::Modify*` 在 `Calculate*DamageTaken` 里、CalcAbsorbResist **之前**。
+#   ⇒ 倍率本身是线性乘, 结果一致; 但"先倍率还是先护甲/抗性减伤"的顺序相反 —— 倍率 != 1 时
+#     最终数值不完全相同。
+# [已知差异 2] 减伤百分比 reduceDmgMod
+#   旧核心把它塞进 `*absorb`, 客户端飘字显示"吸收 N"; 新核心 absorb 阶段无钩子, 改为直接扣减伤害。
+#   ⇒ 玩家实际掉血一致, 但**飘字表现不同**(伤害数字直接变小, 不再显示"吸收")。
+#
+# 数据表: `_属性调整_职业`(31 列) / `__转职保留技能`(1 列), 见 sql/base/mod_zh_combat_world.sql。
+#
+# --------------------------------------------------------------------------------------------------
+# 序位 26 UnitMod/CreatureMod —— 完成说明
+#
+# 旧核心在 10 处读取 SetMod 灌进 Creature 的 20 个 `C_*` 字段。新核心无这些字段, 改为
+# **按生物 GUID 缓存命中的配置行**(CreatureModTemplate), 逐处找落点:
+#   Unit.cpp:1420/2345    C_MeleeDmg      (B) UnitScript::ModifyMeleeDamage
+#   Unit.cpp:10815/12278  C_SpellDmgMod   (B) UnitScript::ModifySpellDamageTaken
+#   Unit.cpp:11600        C_HealMod       (B) UnitScript::ModifyHealReceived
+#   Unit.cpp:16651-16667  C_SrcLoot/C_LootId  (A) MiscScript::OnAfterLootTemplateProcess
+#   Creature.cpp:491/1693 C_AttackTime    (A) AllCreatureScript::OnCreatureSelectLevel
+#   Creature.cpp:1211     C_Health/C_HpMod (C) 定期幂等覆写(500ms) —— 复用序位 25 的通用退路
+#   Unit.cpp:2203 C_ReduceDmgPct(absorb) / 14367 C_Level / StatSystem.cpp:1086/1098 C_Resistance·C_Armor
+#                                       (C) 定期幂等覆写(500ms), 数值口径同旧核心
+# [已知差异 3] `副本挑战等级`: 旧核心给 Map 加过 `challengeLv` 字段, 新核心无此概念
+#   → ✅ **2026-09-19 已闭环**(B5 内部跨模块待办): 值改由 mod-zh-base 的中立注册表提供 ——
+#     `sCF->GetMapChallengeLevel(Map*)`(B5 序位 46 Challenge 在 `OnLoadCustomDatabaseTable` 里注册,
+#     未注册时返回 0)。`CreatureMod::ResolveTemplate` 已改读它 ⇒ `副本挑战等级 != 0` 的行现在会命中。
+#     ⚠️ 关掉 Challenge 模块(`-DDISABLED_AC_MODULES`)⇒ 提供器未注册 ⇒ 恒返回 0 ⇒ 行为与迁移前完全一致。
+#     ⚠️ 取值一律在**任何模块锁之外**(Challenge 内部要取它自己的 `_stateMutex`; house style: 两把锁不嵌套)。
+# [已知差异 4] `击杀奖励法宝值` / `击杀奖励自定义等级值` 的目标模块(法宝/自定义等级)属**别的领域模块**
+#   (mod-zh-chars), 本项目禁止领域模块互相 #include ⇒ 不再直调, 改走 framework 的 `sRew` 注册表:
+#     `sRew->AddKillTalismanValue(player, value, saveNow)`   // 由序位 36 Talisman 注册回调(已接线)
+#     `sRew->AddKillRankValue(player, value, saveNow)`       // 由序位 40 Rank 注册回调(已接线)
+#   本模块只负责"给谁"(正数给击杀者 / 负数给 200 码内队友), 数值与落库交给回调。
+#   ⚠️ **未注册时静默跳过** —— 旧核心这两个功能与 CreatureMod 同属一个编译单元, 必然存在;
+#      新架构下模块可被单独禁用(-DDISABLED_AC_MODULES), 回调为空是合法状态, 不能崩。
+#   接线时顺带处理旧核心的一处笔误: 法宝分支的 `killed->IsDungeonBoss() || killed->IsDungeonBoss()`
+#   (同一判断重复两遍; `x || x` 恒等于 `x` 且该函数无副作用) ⇒ 简化为单次判断, **行为不变**。
+#   另如实保留: 旧核心 Rank 分支的第三个实参**恒为 true**(每次都落库), 只有法宝分支才按
+#   IsDungeonBoss() 决定 ⇒ 两者的差异不做统一。
+#
+# ★ 2026-09-18 补记(B5 序位 43 MapMod 落地带来的本模块改动) ——
+#   旧核心有两个写入方**共用**同一批 `C_*` 字段: 地图级(`sMapMod->SetMod`, 读 `_属性调整_地图`,
+#   B5 序位 43)与生物级(本序位)。调用顺序固定 `sMapMod->SetMod()` → `sCreatureMod->SetMod()`,
+#   而后者**无条件覆写全部字段** ⇒ 两级都命中时"生物级整行覆盖地图级整行"。
+#   本模块据此把 `FindTemplate` 改成 `ResolveTemplate`: 先查生物级表, **未命中**才问
+#   `sCF->GetCreatureExtraModData()`(地图级经 mod-zh-base 注册的中立提供器; 领域模块间零 #include)。
+#   连带两处: (1) `_applied` 的 value 从 `CreatureModTemplate const*` 改成**值** —— 地图级那行由
+#   别的模块拥有, 存指针会跨模块悬空; (2) `ApplyOnSelectLevel` 补乘 `hpMod` —— 旧核心地图级会写
+#   `C_HpMod`, 而本模块原实现不读它 ⇒ 地图级配的 `生命值倍率` 会被静默丢掉(旧核心生物级恒写 1,
+#   所以只有地图级才暴露这个丢失)。**未装载 MapMod 时行为与改动前逐字相同**(提供器为空)。
+#
+# ★ 2026-09-19 编译修复(第一批, 真编译器 MSVC 反馈) —— 上面 (2) 只写了一半, 这次补齐:
+#   [C2039] `hpMod` 不是 `CreatureModTemplate` 的成员 ×2(`CreatureMod.cpp:229,230` 即
+#     `ApplyOnSelectLevel` 里那两行)。根因: 2026-09-18 那次只改了**乘法**与 `FromExtra` 的搬运意图,
+#     却**没有给结构体加字段** —— `CreatureModTemplate` 里根本没有 `hpMod` 这一列。
+#     ⚠️ 这是个**真功能缺陷**(不是纯编译错误): 少了字段, 地图级 `生命值倍率` 无论怎么配都到不了
+#     `ApplyOnSelectLevel`。修复 = 结构体补 `float hpMod = 1.0f;`(放在 `health` 之后)+ `FromExtra`
+#     补 `temp.hpMod = extra.hpMod;`。**只在装了 mod-zh-instance/MapMod 时才可观测**。
+#   [口径复核] 顺手按旧核心 `Creature.cpp:1211-1213` **逐字**重写了 `ApplyOnSelectLevel` 的血量块:
+#       if (C_Health != 0) health = C_Health;
+#       health *= C_HpMod;                    // ← **无条件**乘, 且乘在"基础血量"上
+#     两个易错点: ① 倍率**不是**"只在覆写血量时才生效"(旧核心无条件乘) ⇒ 守卫必须写成
+#     `temp.health != 0 || temp.hpMod != 1.0f`(默认值 `C_Health=0 / C_HpMod=1.0f`, 见旧
+#     `Creature.cpp:209-210`); ② 取基础血量用 `creature->GetCreateHealth()` —— 本钩子
+#     (`OnCreatureSelectLevel`)是核心 `Creature::SelectLevel` 的**最后一句**(`Creature.cpp:1555`),
+#     核心已 `SetCreateHealth` 完 ⇒ 这里取到的就是旧核心那句里的 `uint32(basehp * healthmod)`。
+#     保留迁移期就有的 `hpMod > 0.0f` 守卫(旧核心不判, 配 0 会把血量乘成 0); 差别只在"倍率配 0"
+#     这种异常配置下出现, 属"配置写错视为不生效"的既定口径。
+#   [同类排查] 已全模块扫过 `ObjectGuid` ↔ `uint64` 混用与旧核心小写 getter 残留: 本模块
+#     **0 处真问题**(`getClass()` 命中均为误报 —— 新核心 `Unit.h:844` 仍提供该小写 getter)。
+#
+# ★ 依赖注记(已在 AntiCheat 侧注明): `离开原位置重置距离` 由本序位写入,
+#   序位 24 的 AntiCheat::CreatureReset 读取它 —— 本序位落地后该功能才真正生效。
+#
+# 数据表: `_属性调整_生物`(28 列, 主键 = 生物ID+副本挑战等级+难度)。
+#   注: 旧核心英文分支 `_attribute_creature` 只有 27 列(缺 `难度`), 已废弃; 本模块采用中文分支。
+#
+# --------------------------------------------------------------------------------------------------
+# 序位 27 SpellMod —— 完成说明
+#
+# 旧核心侵入 6 处 -> 落点:
+#   SpellMgr.cpp:3273    sSpellMod->Load()            (A) WorldScript::OnLoadCustomDatabaseTable
+#   SpellMgr.cpp:6460-6572 主表覆写 + 3 张光环表      (A) GlobalScript::OnLoadSpellCustomAttr
+#                                                       (核心调用点在 SpellMgr.cpp:3845, 逐 SpellInfo 循环末尾,
+#                                                        与旧核心同一阶段、同一对象)
+#   Spell.cpp:3423       Enable(pl, spellId)          (A) AllSpellScript::CanPrepare
+#   Player.cpp:4656/4678 学习/遗忘 命令组             (A) PlayerScript::OnPlayerLearnSpell / OnPlayerForgotSpell
+#   SpellModPlayerScripts::OnUpdateZone  换区收回光环 (A) PlayerScript::OnPlayerUpdateZone
+#   Unit.cpp:13835       GetDmgMod                    (B) UnitScript::ModifySpellDamageTaken
+#   SpellInfo.cpp:500    GetHealMod                   (B) UnitScript::ModifyHealReceived
+#   Spell.cpp:2806/2857  HealOnDamage(吸血)           (B) UnitScript::ModifySpellDamageTaken
+#   SpellAuras.cpp:949   光环叠加                     (B) UnitScript::OnAuraApply
+#   Unit.cpp:922-963     光环死亡触发                 (B) UnitScript::OnDamage
+#   Unit.cpp:9121        AuraTrigger(光环触发链)       (B+) AuraScript::OnEffectProc + PreventDefaultAction
+#                                                       (见下"接线说明"与 [已知差异 7])
+#   SpellInfo.cpp:854    CusTargetMask                (C) 字段在新核心零消费点 ⇒ 不加载该表, 行为无差异
+#
+# [已知差异 1] 伤害倍率: 旧乘在 `SpellEffectInfo::CalcValue()` 返回值上(加成前),
+#   新乘在最终伤害上(加成后) ⇒ 倍率 != 1 时数值不同。新核心的伤害加成链(SpellDamageBonusDone)
+#   整条链上没有任何脚本钩子(已逐一核对), 是零改核下无法消除的差异。
+# [已知差异 2] 治疗倍率: 旧只对 4 类治疗效果(HEALTH_LEECH/HEAL/PERIODIC_HEAL/PERIODIC_LEECH)乘,
+#   新对最终治疗量乘且不区分效果类型 ⇒ 覆盖面更宽 + 乘的位置不同。
+# [已知差异 3] 吸血: 判定顺序(先 roll 几率、后查光环)与旧核心**逐字一致**; 差异同 [1] 的乘算位置。
+# [已知差异 4] 光环叠加: 旧在 `Aura::SetStackAmount()` 内(任何改层数的路径都判定),
+#   新在 `UnitScript::OnAuraApply`(覆盖"首次上光环"与"叠层 +1"两条路径)。正常玩法覆盖完整。
+# [已知差异 5] 死亡触发: 旧在致死分支**内**(先判定死亡、再 SetHealth(1) 拉回),
+#   新在致死分支**之前**(自己判 health <= damage, 把伤害压到刚好剩 1 血) ⇒ 玩家可感知结果一致,
+#   但不会触发死亡相关的其它逻辑(旧核心会短暂进入致死流程再退出)。
+# [已知差异 6] 施法时间 / 持续时间: 旧核心改的是 `SpellInfo::GetDuration()` / `CalcCastTime()`
+#   **实现**(getter 直接返回配置值, 不查 DBC); 新核心这两个函数无钩子, 改为在加载期把
+#   `SpellInfo::CastTimeEntry` / `DurationEntry` 指向一个**数值相同的既有 DBC 条目**。
+#   ⇒ (a) DBC 中无同值条目时该行覆写不生效(打 WARN); 旧核心不依赖 DBC。
+#     (b) 改的是 DBC 指针本身 ⇒ 所有读该指针的代码都会看到新值。全部消费点已逐一核对并写在
+#         SpellMod.cpp 该段注释里; 其中 SpellAuras.cpp:804(`IsPassive() && !DurationEntry` 判空)与
+#         Spell.cpp:4708/4790(`CastTimeEntry->CastTime > 0` 判正)两处分支可能翻转,
+#         影响面仅限"原本无 DurationEntry 的被动技能"与"原本 CastTime=0 的技能"。
+#
+# ★ 接线说明(2026-09-17 用户拍板 A 方案, 原"待决策项"已解决): `_技能_光环触发`
+#   旧 Unit.cpp:9121 在 HandleProcTriggerSpell 内调 AuraTrigger, 返回 true 吞掉原生触发。
+#   新核心 proc 链在 AuraEffect::HandleProc(SpellAuraEffects.cpp:1285) 对每个触发中的光环效果
+#   先调 AuraScript::OnEffectProc, 在其中 PreventDefaultAction() 即等价旧核心的 return true。
+#   三件套(全部零改核):
+#     1. 光环脚本 spell_zh_combat_aura_trigger(SpellModHooks.cpp), 只过滤旧核心会进该段的
+#        两类效果(PROC_TRIGGER_SPELL / _WITH_VALUE);
+#     2. SpellMod::SyncAuraTriggerBindings 在 Load()(World.cpp:376) 里同步写
+#        spell_script_names(两表键并集, INSERT IGNORE + 清理残留) —— 早于 LoadSpellProcs(:498)
+#        与 LoadSpellScriptNames(:867), 顺序已核实;
+#     3. 缺 spell_proc 行的光环补一行"全默认"(ProcFlags/Chance/Charges=0 回落 DBC 值,
+#        SpellPhaseMask=7 全放行), 与旧核心 proc 判定同源;
+#        判定(roll/目标/冷却)留在 proc 钩子内保留旧随机序列, 施法经 m_Events 延迟 1ms
+#        (新核心明确禁止 proc 钩子内施法, 见 SpellScript.h 注释)。
+#   [已知差异 7] 施法时机晚约一个更新周期; 施法瞬间目标/光环消失则放弃该次; proc 充能对
+#     配置了的光环必然消耗(旧核心同样必然); `_技能_数据库修改` 第一段无法再把 target 引用
+#     注回原生路径(仅影响极罕见组合下的目标选择, 数值与次数不变)。逐条详见
+#     SpellModHooks.cpp 文件头 [已知差异 7]。
+#
+# 数据表: 13 张(见 sql/base/mod_zh_combat_world.sql 序位 27 段) + `_技能_目标限制`(建表不加载)。
+#   ⚠️ 旧核心还有一张 `_spellmod_aura_on_spell`, 本模块**不建表**: 它在旧核心里从表名到列名整段被
+#      注释掉, 且只有英文名、没有 CONFIG_ZHCN_DB 中文分支 ⇒ 线上库不存在该表。
+#      不要为它编中文名(参见 CONVENTIONS.md §4 的"猜表名"坑)。
+#   ⚠️ `account_spells` 在**登录库(acore_auth)** —— 勘误(2026-09-17): 并非上游内核表, 而是旧核心
+#      自定义表(线上当年手工建) ⇒ 已补建 sql/base/mod_zh_combat_auth.sql, 需单独导入 acore_auth。
+#   注: 光环触发还会在启动期自动写内核表 `spell_script_names` / 补 `spell_proc` 行
+#     (全默认配置, 已有行不覆盖) —— 这两张表属内核 schema, 本模块的 world.sql 不建它们。
+# ==================================================================================================
+# ★ 2026-09-20 跨批清账 —— `.reload config` 重载路径 (7 个 WorldScript 逐个定案)
+# ==================================================================================================
+# 背景: 旧核心把自定义表装载**统一**挂在 `DataLoader.cpp:281 DataLoaderWorldScript::OnAfterConfigLoad`
+#   (该函数忽略 reload 实参, 每次都跑 `LoadAll()`) ⇒ 旧核心的 `.reload config` 会重载**全部**自定义表。
+#   本域 7 个 `*Hooks.cpp` 原先**只挂** `WORLDHOOK_ON_LOAD_CUSTOM_DATABASE_TABLE`(只在启动跑一次)
+#   ⇒ 相对旧核心丢了手工重载能力。
+#
+# 统一形态(补的那几个都照这个写): `OnLoadCustomDatabaseTable()` 承担启动装载,
+#   `OnAfterConfigLoad(bool reload)` 里 `if (reload) Xxx::Load();` 只承担手工重载。
+#   ⚠️ `if (reload)` 守卫**必需**: 启动时 `OnAfterConfigLoad(false)`(`World.cpp:297`)
+#      **早于** `OnLoadCustomDatabaseTable`(`:376`), 不加守卫会把表在启动时白读两遍。
+#
+# 判据(**不是**"全都补"): **补回重载 = 有收益 且 不引入数据竞争**。
+#   ① 有收益 = 数据源**会随 `.reload config` 变化**。若唯一数据源是 base 的 `Switch`(`__通用配置`),
+#      补了是**空操作** —— `Switch` 的热重载已被刻意放弃(见 `mod-zh-base/features.txt` 序位 1
+#      已知差异 ①: `SwitchVec` 是裸全局 `std::vector`, 被多个模块在地图线程读)。
+#   ② 不引入竞争 = `Load()` 自身加锁**且**该容器全部读者也在锁内; 否则运行期 `clear()` + 重填
+#      = 在别的线程读/遍历时销毁容器 = **UB(可能崩服)**。
+#
+#   序位 21 ZoneAura      数据源=世界库 `_属性调整_区域平衡光环`; `_zoneAuras` **无锁**, 读者在
+#                        **地图线程**(`UpdateAura` 由 `AllMapScript::OnMapUpdate` 每 2 秒调,
+#                        `RemoveAllZoneAuras` 由 `OnPlayerUpdateZone` 调)      ⇒ ⛔ **不补**(会引入 UB)
+#   序位 22 PetMod        数据源=世界库 `_属性调整_宠物`; `Load()` 自取 `_mutex`(`PetMod.cpp:66`),
+#                        读者全在锁内                                            ⇒ ✅ **补**
+#   序位 23 AntiFarm      数据源=**仅** `Switch`.`ST_ANTFARM`; 4 个标量启动期一次写入
+#                                                                                ⇒ ⛔ **不补**(空操作, 见 ①)
+#   序位 24 AntiCheat     数据源=`sConfigMgr` 的 `Frozen.FG` + `Switch`.`ST_ANTICHEAT`
+#                        ⇒ ✅ **保留** `OnAfterConfigLoad`(启动与重载都对 `_enabled` 有效);
+#                          处置方式改为**使用时现读** `sSwitch` ⇒ 既不需要 `if (reload)` 守卫,
+#                          也不需要启动钩子(理由见下"同源缺陷")
+#   序位 25 CharMod       数据源=世界库 `_属性调整_职业` / `__转职保留技能`; `_templates` /
+#                        `_altClassSpells` **无锁**, 读者 `GetTemplate()` 在地图线程每 tick 路径
+#                                                                                ⇒ ⛔ **不补**(会引入 UB)
+#   序位 26 CreatureMod   数据源=世界库 `_属性调整_生物`; `_templates` **刻意无锁**
+#                        (`CreatureMod.cpp:176` 注明"只读装载后不再改"), 读者 `ResolveTemplate()`
+#                        在地图线程                                                        ⇒ ⛔ **不补**(会引入 UB)
+#   序位 27 SpellMod      数据源=世界库 13 张表 + 登录库 `account_spells`; `Load()` 自取 `_mutex`
+#                        (`SpellMod.cpp:455`), 读者全在锁内                        ⇒ ✅ **补**(生效边界见下)
+#
+# ⚠️ 序位 27 的生效边界: `Load()` 末尾调 `SyncAuraTriggerBindings()` 重写 `spell_script_names`
+#   (`INSERT IGNORE` + `DELETE ... NOT IN (...)` ⇒ **幂等**, 重跑不产生重复行), 但该表由核心在
+#   **启动期一次性**读入内存(`ObjectMgr::LoadSpellScriptNames`) ⇒ 手工重载只刷新了**库里的表**,
+#   光环脚本绑定要**下次重启**才生效; 13 张配置表本身**即时生效**。
+#
+# ★ 同源缺陷(顺带修掉, 属"零核心改动 ≠ 行为等价"的缺陷修复):
+#   `AntiCheat::SetParams()` 原本在 `OnAfterConfigLoad`(`:297`)里**快照** `sSwitch->GetValue(ST_ANTICHEAT)`,
+#   而 `Switch::Load()` 在 `:376` ⇒ 启动时 `SwitchVec` 还是空的、`GetValue` 恒返回 0
+#   ⇒ 处置方式被静默写成 `AC_ACTION_FALL`, 与 `__通用配置` 里配的值无关(**无报错**)。
+#   修法 = 照旧核心 `AntiCheat.cpp:82` 的做法, 在 `SaveAndNotice()` 里**现读**(顺带删掉 `_actionType`
+#   成员与那次加锁, 并去掉"base 必须先注册"的顺序假设)。
+#
+# ⚠️ 项目级结论: 全仓扫描"只挂 `WORLDHOOK_ON_LOAD_CUSTOM_DATABASE_TABLE` 的文件"共 **29 个**
+#   (economy / combat / chars / instance / items)。本域已按上表**逐个定案**; 其余域**未动**
+#   (chars 9 / instance 9 / items 4), 其中 `mod-zh-items` 全域**零互斥量**、读者在施法/装备/拾取
+#   等地图线程热路径 ⇒ 与 21/25/26 同因, **不可**简单补。登记见 MIGRATION_PROGRESS.md §11.7。
+# ==================================================================================================
+
+# ==================================================================================================
+# [2026-09-22 追加] 降级文案改口径（序位 25 CharMod / 26 CreatureMod）
+# --------------------------------------------------------------------------------------------------
+# 起因: 用户实测开服撞到 `[1146]` ⇒ 复核发现 `MySQLConnection::_HandleMySQLErrno`
+#   (src/server/database/Database/MySQLConnection.cpp:628-635)把 `ER_NO_SUCH_TABLE` /
+#   `ER_BAD_FIELD_ERROR` 当**致命错误**处理: `LOG_FATAL` + `sleep_for(10s)` + **`ABORT()`**
+#   (= `Acore::Abort`, Errors.cpp:139-146 = 打印 + sleep + `Crash()`) ⇒ **进程终止**。
+#   ⇒ 「表缺失 ⇒ `Query()` 返回空 ⇒ 走 `else` 优雅降级 ⇒ 继续加载」**是错的**(`Query()` 不返回);
+#     `else` 分支**只在"表存在但 0 行"时**才会走到 ⇒ 本模块那两句 `>> 未找到 \`X\`` 的旧文案
+#     会让人误以为"缺表也能开服" ⇒ **缺表 = worldserver 起不来**(不是"功能降级")。
+# 改动(只改文案 + 就地补注释, **不动任何逻辑**):
+#   · `src/CharMod/CharMod.cpp`      ">> 未找到 `_属性调整_职业`" ⇒ ">> `_属性调整_职业` 表内无数据"
+#   · `src/CreatureMod/CreatureMod.cpp` ">> 未找到 `_属性调整_生物`" ⇒ ">> `_属性调整_生物` 表内无数据"
+#   这两张表的 DDL 本来就在本模块 `sql/base/` 里(不属"旧核心遗留存量表"族), 无豁免登记需要动。
+# [复跑校验] `verify_module.py modules/mod-zh-combat` → 全部通过([6] 3 份文件 21 张表 0 问题)。
+# ==================================================================================================
+
+ZoneAura|-|B3|21|active
+PetMod|-|B3|22|active
+AntiFarm|Switch,Reward,GCAddon|B3|23|active
+AntiCheat|Switch,CommonFunc|B3|24|active
+UnitMod/CharMod|Switch,Requirement|B3|25|active
+UnitMod/CreatureMod|Reward,AntiCheat|B3|26|active
+SpellMod|Requirement,CustomCommand|B3|27|active
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次: base 恢复 `Switch` / `String` / `DataLoader` 热重载
+#    本域**无代码改动**, 但有两处既有注释的**前提已失效**(已就地更新), 另登记 1 项待办。
+# --------------------------------------------------------------------------------------------------
+# (1) AntiCheat —— 仅注释更新(无代码改动)
+#     旧注释(`AntiCheat.h:190`)写: "无锁安全的前提 = `SwitchVec` 只在 `Switch::Load()` 里被写,
+#       之后只读(其热重载已被刻意放弃)"。该前提**已失效**。
+#     新依据: base 的 `Switch` 改为"原子换指针 + 旧表永不释放", 三个派生全局改 `std::atomic`
+#       ⇒ `sSwitch->GetValue()` 全程无需持锁、永不读到半成品。本模块"使用时读"的写法**依然安全**,
+#       且比原来更强(开关改了即刻生效, 无需重启)。
+#     ⇒ 结论: 本模块**无需**任何代码改动。
+# (2) AntiFarm —— ★ 登记待办(本批次**未**补, 需 combat 侧线程模型改动)
+#     `SetParams()` 把 `_interval` / `_timeout` / `_rewId` / `_onOff` **四个标量缓存成成员**
+#       ⇒ 数据源(`ST_ANTFARM`)变了本模块**不会自动跟随**。
+#     原判据是"`Switch` 不会变 ⇒ 补钩子是纯空操作"; 该前提**已被推翻**(`Switch` 已可热重载)
+#       ⇒ 本序位**应当**补 `OnAfterConfigLoad(reload)`。
+#     ⚠️ 但**不是加一行**的事: 一旦 `SetParams()` 可在运行期重跑, 上述四个标量就从"启动后不变"
+#       变成"运行期可变", 而它们被**地图线程**读(`PLAYERHOOK_ON_UPDATE` 路径)
+#       ⇒ 必须同时把这四个标量改为 `std::atomic`(或纳入既有 `_mutex`)。
+#     ⇒ 待办: "AntiFarm 四标量原子化 + 补 reload 钩子"。就地注释见 `AntiFarmHooks.cpp`。
+# --------------------------------------------------------------------------------------------------
+# ⚠️ 判据(可复用): **"本模块有没有自己缓存一份"** —— 有缓存才需要重载钩子(且需连带同步);
+#    现读的(如 AntiCheat 现读 `sSwitch`)自动跟随, 不需要。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次(续): 序位 23 AntiFarm **补回热重载** —— 上一条登记的待办已实施
+# --------------------------------------------------------------------------------------------------
+# 【状态变更】上一条把本序位登记为待办("四标量原子化 + 补 reload 钩子")。现已实施。
+#   ★ 且**未采用 `std::atomic`**, 改用待办里列的另一个选项: "**统一纳入既有 `_mutex`**"。
+#   ★ 同时更正本文件上方 2026-09-20 清账表里的 `序位 23 AntiFarm ... ⇒ ⛔ 不补(空操作)` 一行
+#     —— 该结论**已作废**(见下"为什么现在可以补")。
+#
+# 【为什么现在可以补】原判据 ① 的前提"`Switch` 的热重载已被刻意放弃(`SwitchVec` 是裸全局)"已被
+#   推翻: base 已恢复 `Switch` 热重载(容器走"原子换指针 + 旧表永不释放"双缓冲, 三个派生全局改
+#   `std::atomic`) ⇒ `ST_ANTFARM` 会随 `.reload config` 变化 ⇒ **补钩子有实际收益**。
+#
+# 【改动清单】(零核心改动, 全部在 `modules/mod-zh-combat/src/AntiFarm/`)
+#   1. `AntiFarmHooks.cpp` — `ZhCombatAntiFarm_WorldScript`
+#      · ctor 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD`
+#        ⚠️ 本类钩子列表**是显式的** ⇒ 不登记 = 静默不触发(对比 base 三个类刻意不传列表)
+#      · 新增 `void OnAfterConfigLoad(bool reload) override { if (reload) sAntiFarm->SetParams(); }`
+#        ⚠️ `if (reload)` 守卫**必需**: 启动时本钩子(`World.cpp:297`) **早于**
+#          `OnLoadCustomDatabaseTable`(`:376`), 而 `Switch` 表正是在 `:376` 才装载
+#          ⇒ 不加守卫会用**空表**算出一组假参数(开关=false / 间隔=默认值)覆盖 + 打出误导性 INFO。
+#          (`:376` 随后会覆盖回来 ⇒ 非永久错误, 但属无谓空转 + 日志污染。)
+#   2. `AntiFarm.h` — 4 个参数标量纳入 `_mutex`
+#      · `GetInterval()` / `GetTimeOut()` / `GetOnOff()` 由"裸读"改为**持锁读**
+#        (这三个原本零调用点, 保留仅为与旧 API 对齐)
+#      · 私有段成员注释重写; 文件头"★ 线程安全"补一节
+#   3. `AntiFarm.cpp`
+#      · `SetParams()`: 先在**锁外**读 `sSwitch` 算进 4 个局部量, 再一次性进锁提交
+#        (⇒ 读者只会见到**一致的一组**参数, 不会撕裂)
+#      · `Action()`: 快照临界区由"只取 `count`"扩为"`count` + `_rewId`"
+#        ★ 这是本次**最关键的一处** —— `_rewId` 是本方法里唯一的参数标量读者, 且原在**锁外**
+#          使用(`sRew->Rew(player, rewId)`); 漏改它就是数据竞争。
+#
+# 【为什么选 `_mutex` 而非 `std::atomic`】(两条路待办里都列着, 取前者)
+#   ① `_onOff` / `_timeout` / `_interval` 的读者 `UpdateTimer()` **本来就已经持锁**
+#      (每玩家每帧一次, 是既有热路径) ⇒ 纳入互斥量 = **零新增取锁、零新增争用**;
+#   ② 互斥量顺带保证"参数组一致性"(不会出现"新开关 + 旧间隔"的撕裂), 逐字段原子量做不到;
+#   ③ 少引入 4 个原子类型 ⇒ 少一类"漏改某个读者"的失误面
+#      (本仓 2026-09-28 刚因**漏改读者**撞出 19 条编译错误: `GCAddon.cpp` 直读已收走的 `ReqMap`)。
+#   ⇒ 本类现在只有**一个**同步原语、**一张**锁序表, 无"哪几个字段单独原子化"的隐式约定。
+#
+# 【锁序核实: 0 条嵌套取锁】
+#   `Action()` 的临界区在 `switch` **之前**结束 ⇒ 其内部调用的 `Ban` / `UnBan` / `SendCheck`
+#   (三者各自加锁)全部落在**锁外**; `DoCheck` / `UpdateTimer` 同样"先放锁再调 `Action`"。
+#   `SetParams()` 只取 `_mutex`, 且读 `sSwitch` 在锁外 ⇒ 不与 Switch 内部同步构成锁序。
+#
+# 【拓扑顺序核实: 本钩子依赖 base 先跑 —— 成立】
+#   钩子按**脚本注册顺序**执行(`ScriptRegistry::AddScript` → `EnabledHooks[hook].emplace_back`,
+#   `ScriptMgr.h:790-791`), 而模块注册顺序 = `GetModuleSourceList()` 的 `file(GLOB)` **字典序**
+#   (`src/cmake/macros/ConfigureModules.cmake:34-44`) ⇒ `mod-zh-base` 恒在 `mod-zh-combat` 之前
+#   ⇒ 本钩子触发时 `sSwitch->Load()` **已跑完**。✅
+#   ⚠️ 但 `mod-zh-framework` 排在 combat **之后**(字典序 `f` > `c`) ⇒ 若将来本序位要读 framework
+#     的数据(Req / Rew / 命令表), 该顺序假设**不成立**, 需另行处置。
+#
+# [复跑校验] `verify_module.py modules/mod-zh-combat` → **全部通过**
+#   ([1] 风格 0 处 / [2] include 缺 0 条 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 0 处
+#    / [5] 声明↔定义缺 0 处 / [6] SQL 3 份文件 21 张表 0 问题 / [7] 类型未找到定义 0 处)
+#   红线: `find src data/sql -type f -mmin -120` → **空** ✅
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次(续 2): 序位 21 ZoneAura / 25 CharMod / 26 CreatureMod **补回热重载**
+#    上一条"2026-09-20 跨批清账"里登记为 **⛔ 刻意不补** 的三个序位, 现已全部补回。
+#    三条**共用同一方案** —— RCU-lite 双缓冲("原子换指针 + 旧表永不释放" + 只串行化 `Load()` 的装载锁)。
+# --------------------------------------------------------------------------------------------------
+# 【共同前提: 原"刻意不补"的顾虑是什么】
+#   三者的配置表原本都是 `CreatureMod` / `CharMod` / `ZoneAura` 类的**私有成员**, 且**刻意无锁**
+#   (`_templates` / `_altClassSpells` / `_zoneAuras`)。安全前提 = "只有一个装载阶段, 且它在所有地图
+#   线程起来之前"。补 `OnAfterConfigLoad(reload)` 后该前提失效:
+#     写者 = `Load()`(世界更新线程, `.reload config` 时可在地图线程运行期跑)
+#     读者 = 各模块的**每 tick / 每次生成**热路径, 都在**地图线程**, 且不受本类 `_mutex` 保护
+#   ⇒ 运行期 `clear()` = 在别的线程遍历时销毁容器 = **UB**(与 base 对 `Switch` 的处置同源)。
+#
+# 【共同方案: 为什么是双缓冲, 而不是"在 `Load()` 里加一把锁"】
+#   ① 读者在**热路径**上(CharMod 是每 tick 属性计算 / CreatureMod 是每次生物生成 / ZoneAura 是每次
+#      进区域), 加锁会把 9 个地图线程串到同一条缓存行上; 双缓冲让读者只做一次 `acquire` load
+#      ⇒ **零阻塞、零调用方改动**(所有读者函数体只加一行局部名遮蔽)。
+#   ② ★ **"旧表永不释放"是硬要求, 不只是防 UB**: `CharMod::GetTemplate()` 返回的是**表内条目的指针**
+#      (`&itr->second`), 调用方会持有它跨越若干语句 ⇒ 若旧表被释放就是**悬垂指针**。
+#   ③ ★ 加锁路线在 CreatureMod 上会**直接撞上锁序问题**(见下), 双缓冲天然绕开。
+#
+# 【改动清单】(零核心改动, 全部在 `modules/mod-zh-combat/src/`)
+#   1. `ZoneAura/` —— 序位 21
+#      · `ZoneAura.h`: 删私有成员 `_zoneAuras`(整个 `private:` 段移除) ⇒ 本类现**无成员状态**
+#      · `ZoneAura.cpp`: 匿名命名空间加 `using ZoneAuraTable = std::unordered_map<uint32, ZoneAuraTemplate>;`
+#        + `g_zoneAuraTable` / `g_zoneAuraGraveyard` / `g_zoneAuraLoadMutex` / `g_zoneAuraEmpty`
+#        + `ZoneAuraTableRef()`; `Load()` 改"先填满 → `store(release)` → 交墓地"
+#        ⚠️ 查询失败分支**发布空表**(与旧实现一致), 并在**发布之后**才 `LOG_WARN`
+#        · `UpdateAura()` / `RemoveAllZoneAuras()` 各加一行局部名遮蔽
+#      · `ZoneAuraHooks.cpp`: 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD` + 新增 `OnAfterConfigLoad`
+#   2. `CharMod/` —— 序位 25
+#      · `CharMod.h`: 删两个成员 `_templates` / `_altClassSpells`(换成说明注释), 只留 `_snapshots` + `_mutex`
+#      · `CharMod.cpp`: 匿名命名空间加**两张**双缓冲(`CharModTable` / `CharModSpellList` 各一套)
+#      · `CharModHooks.cpp`: 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD` + 新增 `OnAfterConfigLoad`
+#      ⚠️ `_snapshots`(真·运行期可变状态, 地图线程与登出并发写)**仍由 `_mutex` 保护, 不变**;
+#         本双缓冲**只**覆盖两张"装载后不可变"的配置表。
+#      ★ `Load()` 末尾**会**清 `_snapshots`(与 CreatureMod 不同) —— 因为它有周期性重算路径
+#        (`PeriodicApply`), 清掉后下一轮即按新配置重算, 重载立刻生效且**无行为倒退**。
+#   3. `CreatureMod/` —— 序位 26
+#      · `CreatureMod.h`: 删成员 `_templates`(换成说明注释)
+#      · `CreatureMod.cpp`: 匿名命名空间加 `using CreatureModTable = std::vector<CreatureModTemplate>;`
+#        + 同款双缓冲; `ResolveTemplate()` 的线性扫描加局部名遮蔽
+#        ★ **线性扫描**尤其要求"每个函数只取一次引用": 若每轮循环都重新取值, swap 恰好发生在两轮
+#          之间就会得到"**两张表拼起来**"的结果(`find` 只需一次, 扫描需要 N 次)。
+#      · `CreatureModHooks.cpp`: 钩子列表加 `WORLDHOOK_ON_AFTER_CONFIG_LOAD` + 新增 `OnAfterConfigLoad`
+#      ⚠️ `_applied`(按生物 GUID 缓存的生效行)**仍由 `_mutex` 保护, 不变**;
+#         且 `Load()` 末尾**刻意不清** `_applied` —— 理由见下。
+#
+# 【★ CreatureMod 为什么"不清 `_applied`"(与 CharMod 清 `_snapshots` 相反)】
+#   `_applied` 只在 `OnCreatureSelectLevel` 时写入, **没有周期性重算路径** ⇒ 清掉 = **已经在场的
+#   生物立刻失去全部修正**(血量/伤害/掉落回到未配置状态), 直到它重生才恢复 —— 这是相对旧核心的
+#   **行为倒退**(旧核心把 `C_xxx` 挂在 Creature 上, `.reload config` 同样不改变已生成生物)。
+#   ⇒ 保留缓存 = 与旧核心一致: 新配置对**新生成**的生物生效, 已生成的沿用旧配置。
+#   (安全性已核实: `_applied` 的全部 6 处读者都是 `find()` + 优雅兜底 ⇒ 清与不清都不会崩。)
+#   ⇒ 判据(可复用): **配置表要"重载后如何处置运行期缓存", 取决于该缓存有没有重算路径** ——
+#     有(CharMod `PeriodicApply`)⇒ 清掉=立刻生效; 无(CreatureMod)⇒ 清掉=静默降级, 保留=与旧一致。
+#
+# 【★ 锁序核实: 0 条嵌套取锁 —— 且这正是否决"加锁路线"的依据】
+#   `CreatureMod::ResolveTemplate()` 在扫描表**之前**要调 `sCF->GetMapChallengeLevel()`, 那条路径会取
+#   Challenge 自己的 `_stateMutex`(house style: 两把锁不嵌套) ⇒ 若按"给 `_templates` 加一把锁"改,
+#   必须逐调用点重排"先取值再进锁"的顺序, 风险高得多。双缓冲下读者**完全不加锁** ⇒ 该约束自然满足。
+#   (注: `ZoneAura` / `CharMod` 的双缓冲读者同样全程无锁; 三者都**未新增**任何同步原语给读者。)
+#
+# 【拓扑顺序核实: 三个钩子都不依赖其它模块的装载结果 —— 成立】
+#   三个 `Load()` 都**只**读自己的世界库表(`_属性调整_区域平衡光环` / `_属性调整_职业`+`__转职保留技能`
+#   / `_属性调整_生物`), 不读 `sSwitch` / `sString` / framework 的 Req·Rew ⇒ 与模块注册顺序无关。
+#   (`sCF->GetMapChallengeLevel()` / `GetCreatureExtraModData()` 只在**运行期**解析时调用, 不在装载期。)
+#   ⇒ 即便字典序把 combat 排在别处, 这三个钩子的语义也不变。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-combat` → **全部通过**
+#   ([1] 风格 0 / [2] include 缺 0 条 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 **0 处**
+#    / [5] 声明↔定义缺 0 / [6] SQL 3 份文件 21 张表 0 问题 / [7] 类型 61 个未找到定义 0 处)
+#   残留扫描: `_templates` / `_altClassSpells` / `_zoneAuras` 的**非注释引用 = 0**
+#   括号配平: 各文件 `{` == `}` ✅ ; 红线 `find src data/sql -type f -mmin -30` → **空** ✅
+#   SQL 不变量: `import_module_sql.sh` 挂载 26 == `modules/**/sql/base/*.sql` 26 ✅
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+# --------------------------------------------------------------------------------------------------
+# ★ 至此 combat 域"应补未补"的热重载**已全部补完**: 本域 4 个原登记项(AntiCheat 仅注释 / AntiFarm /
+#   ZoneAura / CharMod / CreatureMod 中除 AntiCheat 外 4 个)全部落地。
+#   ⇒ 全项目"改完必须重启"的清单由 **12 项减至 8 项**(详见仓库根 `HOT_RELOAD_PLAN.md` §T10)。
+# ==================================================================================================
+
+# ==================================================================================================
+# ★★ 2026-09-28 批次(续 3): 序位 22 PetMod —— **修掉一个自 2026-09-20 起就潜伏的数据竞争**
+#    (性质: 不是"补 reload"(它早就补了), 而是"**已补的 reload 路径本身有 UB**"。)
+# --------------------------------------------------------------------------------------------------
+# 【怎么发现的】做上面三个序位的"残留旧容器"扫描时, 扫出 `PetMod.cpp:68/100/103/108/109` 仍在
+#   直接操作 `_templates`。逐调用点核实时发现: 本序位**有** reload 钩子, 但读者**没在锁内**。
+#
+# 【缺陷本体】(原文见 PetModHooks.cpp 的 2026-09-20 注释 / PetMod.h 的成员注释)
+#   原论证: "✅ 本序位可以补 reload: `PetMod::Load()` 自身取 `_mutex`(`PetMod.cpp:66`),
+#            **全部读者也都在 `_mutex` 内** ⇒ 补这条路径不引入新的数据竞争。"
+#   ★ **该论证的第二半是错的**, 而且错得正是最危险的那种(**结论对、理由错** ⇒ 掩盖了真实缺陷):
+#     · `Load()` 确实取 `_mutex` —— 但 `_mutex` 保护的是 `_applied`(运行期可变状态);
+#     · 读者 `GetTemplate()`(`PetMod.cpp:106` 的 `_templates.find`) **完全不持锁**,
+#       两处调用点(`ApplyMods` 的 `:247` / 死代码 `GetSpAddPct` 的 `:316`)**也都在锁外**
+#       ⇒ **`_mutex` 从未保护过 `_templates`**。
+#   ⇒ 实际后果(三条, 逐条独立成立):
+#     ① 数据竞争: 读者 `ApplyMods()` 跑在**地图线程**(`OnAllCreatureUpdate`, 跨地图并发),
+#        而 `.reload config` 在**世界更新线程**跑 `Load()` ⇒ `clear()` 与 `find()` 并发 = **UB**;
+#     ② 悬垂指针(更隐蔽): `GetTemplate()` 返回 `&itr->second`(表内条目指针), 调用方 `ApplyMods()`
+#        持有它**跨越三次调用**(`ApplyDamageMod` / `ApplyHealthMod` / `ApplyArmorLimit`)
+#        ⇒ 旧表被释放即悬垂 —— **这一条决定了"补一把锁"救不了**(锁在 `GetTemplate()` 里放掉后,
+#        调用方手里的指针依然悬空);
+#     ③ 时间窗: 自 2026-09-20 补 reload 起就在, 只有"运维在宠物在线时 `.reload config`"才触发。
+#
+# 【修法】与续 2 的三个序位**同款** RCU-lite 双缓冲(表移入 `PetMod.cpp` 匿名命名空间,
+#   `std::atomic<PetModTable*>` + 墓地"旧表永不释放" + 只串行化 `Load()` 的装载锁)。
+#   ★ 选双缓冲而非"给 `GetTemplate()` 加锁"的依据就是上面 ② —— 只有"旧表永不释放"能同时解决 ①②。
+#   ★ `Load()` 原来那把 `_mutex` **移除**(它从未保护过 `_templates`, 留着是误导);
+#     `_mutex` 现只保护 `_applied`(跨地图并行读写), **不变**。
+#   ★ 读不到表的分支**改为"发布空表"**(与 ZoneAura 同款) —— 原实现是 `clear()` 后 `return`,
+#     等价于发布空表; 改成显式发布, 语义不变但不再依赖"清空旧表"这个危险动作。
+#   ★ 两处调用点**零改动**(`GetTemplate()` 的签名与返回类型都不变, 仍是 `PetModTemplate const*`)。
+#
+# 【改动清单】(零核心改动, 全部在 `modules/mod-zh-combat/src/PetMod/`)
+#   1. `PetMod.h`  —— 删成员 `_templates`; `Load()` 注释补挂载点; 成员注释重写(含错误论证的更正)
+#   2. `PetMod.cpp` —— include 加 `<atomic>/<memory>/<unordered_map>/<vector>`;
+#      匿名命名空间加双缓冲; `Load()` 改"先填满 → 最后一步 `store(release)` 发布";
+#      `GetTemplate()` 加局部名遮蔽; 文件头差异清单第 2 条同步
+#   3. `PetModHooks.cpp` —— 把 2026-09-20 那条**错误论证**整段替换为更正说明
+#      (含"同模块 CharMod/CreatureMod/ZoneAura 不行"一句 —— 那三个已于续 2 补完, 该句同时失效)
+#
+# 【教训(与 2026-09-28 的 `GCAddon.cpp` 19 条编译错误同源, 已写进技能)】
+#   **"读者都在锁内"这类断言必须逐个调用点核实, 不能从"写者取了锁"反推** ——
+#   写者取的那把锁**可能压根不保护这张容器**(本序位: 锁保护 `_applied`, 容器却是 `_templates`)。
+#   ⇒ 反面教训的第二种形态: 上次是"漏列读者"⇒ 编译错误; 这次是"错判读者的保护状态"⇒ **静默 UB**。
+#   后者更危险: 没有任何编译期/运行期信号, 只在"重载 + 并发访问"时以极低概率爆。
+#
+# 【复跑校验】`verify_module.py modules/mod-zh-combat` → **全部通过**
+#   ([1] 风格 0 / [2] include 缺 0 条 / [3] ScriptLoader 差集 0 / [4] 钩子登记缺 0 处
+#    / [5] 声明↔定义缺 0 / [6] SQL 3 份 21 张表 0 问题 / [7] 类型未找到定义 0 处)
+#   残留扫描: `_templates` 的非注释引用 = **0**; 三文件括号配平 ✅; `_mutex` 仍有 9 处使用(保护 `_applied`)
+#   红线 `find src data/sql -type f -mmin -60` → **空** ✅; SQL 不变量 **26 == 26** ✅
+# ⚠️ 仍未编译验证 / 未开服冒烟(本机无编译环境 —— 全批次共性欠账)。
+# ==================================================================================================
