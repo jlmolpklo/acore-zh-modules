@@ -32,6 +32,81 @@
 
 ---
 
+## 模块依赖图（架构约定）
+
+> 2026-12-21 补录。基于对全部 **238 个模块源文件**的真实 `#include` 扫描（排除注释行中的提及），
+> 与 B0–B8 的设计编号完全吻合。**依赖图无环**，不要按"依赖关系"重构模块边界。
+
+### 分层（箭头 = include 方向，A → B 表示 A 依赖 B）
+
+```
+业务领域层 B2–B8 + custom
+  items · combat · chars · instance · economy · pvp · misc · custom
+        │
+        │ 全部单向依赖
+        ▼
+framework (B1)  ← 框架枢纽
+        │
+        ▼
+base (B0)  ← 零依赖地基（所有模块的公共接缝）
+```
+
+精确依赖表（只列跨模块 `#include` 头文件；同模块内部调用不计）：
+
+| 模块 | 依赖的其他模块 |
+|------|----------------|
+| base (B0) | 无（零依赖） |
+| framework (B1) | base |
+| items (B2) | base, framework |
+| combat (B3) | base, framework |
+| chars (B4) | base, framework, **items** |
+| instance (B5) | base, framework |
+| economy (B6) | base, framework |
+| pvp (B7) | base, framework, **instance** |
+| misc (B8) | base, framework |
+| custom | base |
+
+### 红线：领域模块之间禁止互相 `#include`
+
+跨模块调用一律走 **base / framework 的中立接缝**（注册 / 单例），不在领域模块之间直接引用头文件：
+
+| 接缝 | 归属 | 单例 | 业务模块调用次数 |
+|------|------|------|------------------|
+| `CommonFunc.h` | base | `sCF` | 276 |
+| `Switch.h` | base | `sSwitch` | 103 |
+| `MyString.h` | base | `sString` | 86 |
+| `DataLoader.h` | base | `sDataLoader` | — |
+| `Requirement.h` | framework | `sReq` | 205 |
+| `Reward.h` | framework | `sRew` | 104 |
+| `MainFunc.h` | framework | `sMF` | 99 |
+| `GCAddon.h` | framework | `sGCAddon` | 135 |
+
+### 两条跨领域例外（有记录、无环、带降级）
+
+1. **chars → items**：`mod-zh-chars` 的 VIP / HonorRank 引用 `ItemMod.h`（`sItemMod->`）。
+2. **pvp → instance**：`mod-zh-pvp` 的 `Faction::Join` 首行判据 `sEvent->InEvent(player)`
+   （旧 `Player::InEvent()`，新架构归 `mod-zh-instance`）。见 `Faction.h` 的 "★ 跨模块依赖" 注释：
+   报 `C1083 无法打开包括文件 CustomEvent.h` **不是代码问题**，而是 instance 不在构建树里
+   （目录缺失 / 被禁用 / 新增后没重跑 CMake）；依赖方向无环，instance 只依赖 framework，不反向依赖 pvp。
+
+两处都遵守"未装载则空操作"的降级：`chars/Rank.h` 第 11 条把 `sMapMod->OnEnterMap`
+改走 base 的 `sCF->RunMapEnterChecks(player)`（MapMod 在注册时挂上去），未装载 instance 时是空操作。
+
+### 为什么不要按依赖重构
+
+- **依赖是约定层面的，不是编译强制**：各模块 `CMakeLists.txt` 只有 `set(SOURCE_GROUP ...)`，
+  源码由 `modules/CMakeLists.txt` 统一收集成一个池子，模块间本来就能直接调用。
+  重构边界既不会解决编译问题，也不带来构建收益。
+- **当前结构已健康**：三层无环、跨领域依赖仅 2 条且都有记录与降级，与 B0–B8 编号吻合。
+- **重构代价高**：每个模块头部注释压着大量"刻意不修的旧行为""红线例外""存量表决策"，
+  挪动文件边界会拆散历史决策与其上下文；中文表名、`__通用配置` 幂等逻辑、注册顺序依赖
+  （§4 的 push 而非 pull 设计）都踩坑总结出来的，与当前目录结构绑定，运行时行为不变。
+
+**新增模块 / 新增跨模块调用时**：先确认依赖方向不成环，优先走接缝；确需例外的，
+在本节登记并写明降级行为，同时更新对应模块头文件的 "★ 跨模块依赖" 注释。
+
+---
+
 ## §1 命名约定
 
 ### §1.1 前缀层级
@@ -697,6 +772,7 @@ for l in L[s6:e6]:
 
 | 日期 | 变更 |
 |------|------|
+| 2026-12-21 | **补录"模块依赖图"章节**（置于 §0 后、§1 前，无编号，不占用历史编号体系）。基于 238 个源文件的真实 `#include` 扫描：三层无环依赖（业务层 → framework → base），跨领域例外仅 chars→items 与 pvp→instance 两条，均有记录与降级。同步清理历史工具失效引用（见顶部说明）。 |
 | 2026-09-18 | **重建本文件**（此前丢失 / 未落盘）。§4.5 机器提取 **98 组**，§4.6 仅中文名 **12 张**，§4.7 仅英文名 **71 张**（其中已确认沿用英文名 **6 张**），§4.8 改名迁移 **32 条**。章节编号刻意与历史引用对齐（§1.1 / §2.4 / §3 / §4 / §4.1 / §4.3）。 |
 | 2026-09-21 | **序位 64 PvP（区域 PVP）落地**，表 `_属性调整_区域` 经回源码核对确认属 **§4.5 双分支类**（旧 `PvP.cpp:18` 的 `CONFIG_ZHCN_DB ? ... FROM _属性调整_区域 : ... FROM _pvp`）⇒ 中文分支即线上表名、零迁移。⚠️ §4.5 表内那一行**不需要修改** —— 该表第三列是"**旧核心出处**"，不是迁移落点（落点写在 `mod-zh-pvp/features.txt`）。§4.6 只收"仅中文名"的表，故本序位**不往 §4.6 加行**（加了会与 §7.1 的 §4.5↔§4.6 交叉检查冲突）。 |
 
