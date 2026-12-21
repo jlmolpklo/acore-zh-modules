@@ -284,21 +284,21 @@ namespace
             // 没有内嵌兜底的库(角色库): 宁可明确报错, 也不静默放过 —— 起服后撞 [1146] 是 ABORT。
             LOG_ERROR("modules.mod-zh-items",
                 "SqlBootstrap[{}]: 未找到/无法读取 {} 且无内嵌 DDL 兜底 —— 该库自管表无法自建, "
-                "起服后撞缺表会 ABORT。请执行 apps/import_module_sql.sh(或手工导入该文件)。", label, relative);
+                "起服后撞缺表会 ABORT。请确认该 SQL 位于 data/sql/db-*（worldserver 启动自动应用），或手工导入该文件。", label, relative);
             return;
         }
 
         LOG_WARN("modules.mod-zh-items",
             "SqlBootstrap[{}]: 未找到/无法读取 {} —— 改用编译期内嵌 DDL 建表。"
             "内副本可能落后于最新表结构, 稳定后建议: 在 worldserver.conf 配 SourceDirectory 指向源码根目录,"
-            "或执行 apps/import_module_sql.sh", label, relative);
+            "或确认该 SQL 位于 data/sql/db-* 后重启 worldserver 让核心自动应用", label, relative);
         content = embedded;
         source = "<内嵌 DDL>";
     }
 
     // ⚠️ 只重放 CREATE TABLE 语句: .sql 里的 SET @var / PREPARE / EXECUTE 是列级迁移守卫,
     //    依赖会话变量与同一连接 —— 经 DirectExecute 连接池执行语义不成立(PREPARE 与 EXECUTE
-    //    可能落在不同同步连接上), 列级迁移仍走 apps/import_module_sql.sh。
+    //    可能落在不同同步连接上), 列级迁移由核心数据库更新器（MODULE 更新）应用。
     std::vector<std::string> const statements = SplitSqlStatements(content);
     std::vector<std::string> createStatements;
     std::vector<std::string> tables;
@@ -412,7 +412,7 @@ void ItemsSqlBootstrap::Bootstrap()
 {
     // ---- 世界库: 39 张 _物品_ / _装备_ / _模板_ 配置表(有内嵌 DDL 兜底) ----
     BootstrapDatabase(WorldDatabase,
-        "modules/mod-zh-items/sql/base/mod_zh_items_world.sql",
+        "modules/mod-zh-items/data/sql/db-world/mod_zh_items_world.sql",
         ItemsBootstrapDDL::Join(), "世界库");
 
     // ---- 角色库: ItemMod(3) + 幻化(2) + 双甲(1) 共 6 张表 ----
@@ -424,13 +424,13 @@ void ItemsSqlBootstrap::Bootstrap()
     //   角色库三份 SQL 没有内嵌 DDL 副本(表结构仍在演进, 双份必漂移):
     //     找不到文件时明确报错, 不做静默兜底。
     BootstrapDatabase(CharacterDatabase,
-        "modules/mod-zh-items/sql/base/mod_zh_items_characters_itemmod.sql",
+        "modules/mod-zh-items/data/sql/db-characters/mod_zh_items_characters_itemmod.sql",
         std::string(), "角色库/ItemMod");
     BootstrapDatabase(CharacterDatabase,
-        "modules/mod-zh-items/sql/base/mod_zh_items_characters_transmog.sql",
+        "modules/mod-zh-items/data/sql/db-characters/mod_zh_items_characters_transmog.sql",
         std::string(), "角色库/Transmog");
     BootstrapDatabase(CharacterDatabase,
-        "modules/mod-zh-items/sql/base/mod_zh_items_characters_extraequipment.sql",
+        "modules/mod-zh-items/data/sql/db-characters/mod_zh_items_characters_extraequipment.sql",
         std::string(), "角色库/ExtraEquipment");
 }
 

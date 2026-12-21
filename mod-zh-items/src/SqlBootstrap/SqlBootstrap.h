@@ -10,13 +10,13 @@
 // SQL 自检自建 (SqlBootstrap) —— mod-zh-items 基础设施 (部署零人工步骤)
 //
 // 目的: 编译完成后直接起 worldserver, 不跑任何导入脚本, 世界库缺表就自动补齐:
-//   启动时解析本模块权威 DDL 文件 sql/base/mod_zh_items_world.sql, **只重放其中的 CREATE
+//   启动时解析本模块权威 DDL 文件 data/sql/db-world/mod_zh_items_world.sql, **只重放其中的 CREATE
 //   TABLE 语句**(39 张, 全部 IF NOT EXISTS): 任一表缺失才整批重放 —— 已存在的表是空操作,
 //   天然幂等, 绝不触碰已有数据/结构; 全齐则跳过。
 //
 // ⚠️ 为什么不重放整个文件: 文件里还有 SET @var/PREPARE/EXECUTE 形式的**列级迁移守卫**(196+78+17 条),
 //   依赖会话变量与同一连接 —— 经 DirectExecute 连接池执行语义不成立(PREPARE 与 EXECUTE 可能
-//   落在不同同步连接上)。列级迁移仍走 apps/import_module_sql.sh; 本功能只负责"建表"。
+//   落在不同同步连接上)。列级迁移由核心数据库更新器（MODULE 更新）负责; 本功能只负责"建表"。
 //
 // 为什么读文件而不是把 39 份 DDL 内嵌进 C++: 表太多, 内嵌=双份维护必漂移。.sql 文件本身
 //   就是唯一权威, C++ 侧只做"读取 + 语句切分 + 执行"。
@@ -40,7 +40,7 @@
 //     _物品_无补丁实例 / _幻化 / _幻化套装 / _双甲), 无内嵌兜底(缺文件直接报错)。
 //   ⚠️ 角色库必须在这里建: ItemMod::Load -> NoPatchItem::LoadStateAll() 会查 `_物品_无补丁实例`,
 //      表缺失时核心抛 [1146] 直接 ABORT 进程(2026-11-30 线上事故), 不是跳过。
-//   登录库仍走 apps/import_module_sql.sh(本钩子没有 LoginDatabase 需求)。
+//   登录库的模块 SQL 由核心数据库更新器负责（本钩子没有 LoginDatabase 需求）。
 // ==================================================================================================
 class ItemsSqlBootstrap
 {

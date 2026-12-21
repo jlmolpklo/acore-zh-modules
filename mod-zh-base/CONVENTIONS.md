@@ -2,12 +2,18 @@
 
 > **权威文档。新增表 / 新增功能前必读。**
 >
-> 适用范围：`modules/mod-zh-*/sql/base/*.sql` 与各模块 `src/**` 里的 SQL 字面量。
+> 适用范围：`modules/mod-zh-*/data/sql/db-{world,characters,auth}/*.sql`
+> 与各模块 `src/**` 里的 SQL 字面量。
 > 本文档 §4 的全部表名 / 列名都是**从旧核心源码机器提取**的（脚本见 §7），不是凭印象写的。
 >
 > ⚠️ **本文档曾丢失 / 从未落盘**（2026-09-17 全仓 `find -name "CONVENTIONS*"` 为空），
-> 但 `features.txt` / 各 `sql/base/*.sql` 文件头 / `MIGRATION_PROGRESS.md` / 迁移技能
+> 但 `features.txt` / 各 `data/sql/db-*/*.sql` 文件头 / 迁移技能
 > `azerothcore-legacy-module-migration` 一直在引用它。
+>
+> ⚠️ **历史工具已移除（2026-12-21）**：迁移期的静态校验脚本 `apps/verify_module.py`、
+> 手工导入脚本 `apps/import_module_sql.sh` / `deploy_fresh.*`、过程文档 `MIGRATION_PROGRESS.md`
+> 及各模块的 `sql/base/verify_exempt.txt` 均已删除。模块 SQL 现由 worldserver 启动时的核心
+> 数据库更新器自动应用（见 §5）；"登记豁免"这一动作已无执行者，下文凡提及处均指历史决策记录。
 > 2026-09-18（B4 序位 37 落地时）**按"既有 SQL + 旧核心源码"重新归纳并重建**，
 > 章节编号刻意保持与历史引用一致：**§1.1 / §2.4 / §3 / §4 / §4.1 / §4.3 均可解析**。
 
@@ -61,8 +67,10 @@
 ### §2.1 一律 `CREATE TABLE IF NOT EXISTS`
 
 模块自管表**不用 `DROP TABLE` 再建**（判据见 §3）。
-模块 SQL 由**运维手工导入** —— AzerothCore 的自动更新器只扫 `data/sql/updates/`，
-**不扫 `modules/`**；文件名格式 `mod_zh_<模块>_<库>[_<主题>].sql`，库标识 `world` /
+模块 SQL 由 **worldserver 启动时的核心数据库更新器自动应用**（详见 §5）：文件放在
+`modules/mod-zh-<模块>/data/sql/db-{world,characters,auth}/`，核心按编译期模块清单扫描这些目录，
+把每个 `.sql` 当作 `MODULE` 级更新执行并记入对应库的 `updates` 表（按**纯文件名**去重，
+因此文件名必须全仓唯一）。文件名格式 `mod_zh_<模块>_<库>[_<主题>].sql`，库标识 `world` /
 `characters` / `auth` 三选一，看文件名即知目标库。
 
 ### §2.2 幂等迁移块写法（不要用 `DELIMITER`）
@@ -78,7 +86,7 @@ EXECUTE zh_migrate;
 DEALLOCATE PREPARE zh_migrate;
 ```
 
-- **为什么不用 `DELIMITER` / 存储过程**：本目录的 SQL 由运维手工导入，可能用 GUI 客户端，
+- **为什么不用 `DELIMITER` / 存储过程**：SQL 也可能被手工用 GUI 客户端单独执行，
   而 GUI 不保证支持 `DELIMITER`。`SET @sql` + `PREPARE`/`EXECUTE` 是纯普通语句，到处都能跑。
 - 守卫一律查 `information_schema`（表/列是否存在）+ `COUNT(*)`（目标表是否为空），
   ⇒ **可重复执行**，全新库 / 已迁移库自动跳过。
@@ -166,7 +174,7 @@ mysql -u<user> -p --default-character-set=utf8mb4 acore_characters < mod_zh_xxx_
 └─ 只有英文名（无分支）
    ├─ 是"存量数据表"且能安全改名 → 自定中文名 + 迁移块  ⇒ 改名迁移        → §4.8（32 条）
    └─ 否则（无法确认线上是否存在 / 只读 / 登录库 / 内部日志表）
-                                → 沿用英文原名、零迁移  ⇒ 登记 verify_exempt.txt → §4.7
+                                → 沿用英文原名、零迁移、不建表 → §4.7
 ```
 
 ### §4.1 B2 / mod-zh-items
@@ -238,10 +246,10 @@ mod-zh-framework（7 张）：`__命令` / `__主功能配置` / `_模板_需求
 > ⚠️ **勘误 2（2026-09-18，序位 40 落地时定案）**：`account_rank` / `character_rank` 是**存量表**
 > —— 旧核心读写它们**不分** `CONFIG_ZHCN_DB` 中英分支（直写英文表名 ⇒ 英文名就是线上真实表名），
 > 且全仓无 DDL ⇒ 沿用原名、**只读写不建表**、**零数据迁移**（依据同序位 32
-> `character_custom_skill` / 37 `character_recruit`，登记 `mod-zh-chars/sql/base/verify_exempt.txt`）。
+> `character_custom_skill` / 37 `character_recruit`，见 §4.7）。
 > §4.7 里"按旧名建"的旧登记就此作废 —— **不建，接线即用**。
 
-逐表的中英对照（含列数与说明）见 `MIGRATION_PROGRESS.md` §6.3 的表。
+逐表的中英对照见本文件 §4.5 / §4.8；历史迁移过程记录已随 `MIGRATION_PROGRESS.md` 移除。
 
 ### §4.4 B4 / mod-zh-chars
 
@@ -256,7 +264,7 @@ mod-zh-framework（7 张）：`__命令` / `__主功能配置` / `_模板_需求
 登录库 1 张：`_军衔_账号`（序位 39；旧核心是**内核表 `account` 的 `hrLevel` 列**，
 本轮不碰内核表 ⇒ 搬进模块自管表，配 1 段"从内核表搬列"的迁移块）。
 
-（合计 22 张 = `apps/verify_module.py` 第 [6] 项报的表数，两处对得上。）
+（合计 22 张，与上面按库分列的表数一致。）
 
 > `_ui_rune` / `_ui_rune_category` 属 §4.7 的"沿用英文名"类；`character_recruit` 同（序位 37）。
 > `_军衔_账号` 是本仓**第一张新建的登录库表** —— 没有旧名可沿用，按世界库的 `_类别_名称` 取名
@@ -391,11 +399,11 @@ mod-zh-framework（7 张）：`__命令` / `__主功能配置` / `_模板_需求
 | `魂玉扩展类型表` | `SoulStoneEx.cpp:84` | mod-zh-chars 序位 34/35 |
 | `魂玉组合配置表` | `SoulStoneEx.cpp:120` | mod-zh-chars 序位 34/35 |
 
-### §4.7 旧核心**只有英文名** ⇒ 沿用英文原名、零迁移（登记 `verify_exempt.txt`）
+### §4.7 旧核心**只有英文名** ⇒ 沿用英文原名、零迁移、不建表
 
 旧核心源码里**只有英文名、没有中文分支**。若该表属于"**无法安全改名**"的情形
 （无法确认线上是否存在 / 只读表 / 登录库 / 内部日志表），则**沿用英文原名、零迁移**，
-并在模块的 `sql/base/verify_exempt.txt` 里登记（格式 `表名|理由`）。
+这些表沿用英文原名、不建表、只读写、零迁移（决策理由见本节表格）。
 
 **已确认沿用英文名的表**：
 
@@ -406,8 +414,8 @@ mod-zh-framework（7 张）：`__命令` / `__主功能配置` / `_模板_需求
 | `character_recruit` | 角色库 | 旧核心只有英文名；**全仓搜不到任何 DDL** ⇒ 不知道真实主键与列类型，凭空 `CREATE` 等于发明结构 |
 | `chatacters_anticheat` | 角色库 | **旧核心把 `characters` 拼成了 `chatacters`**；线上表名就是这个拼写，改了就读不到。内部日志表，绝不 DROP |
 | `account_spells` | 登录库 | 旧核心自定义表（fork 的 `LoginDatabase.cpp` 里 INSERT），新核心没有；按旧名建 |
-| `account_rank` | 登录库 | **序位 40 Rank（自定义等级）** 用（旧 `Rank.cpp:163`）；此前误记为序位 39，已更正。**存量表、不建**（读写不分中英分支 ⇒ 英文名即线上表名，全仓无 DDL），只读写、零迁移，登记 `mod-zh-chars/sql/base/verify_exempt.txt` |
-| `GuildvsGuild` | 角色库 | **序位 62 GvgSys（公会战）** 用（旧 `GvgSys.cpp:163/:174` 读并补行，`StopEventSys`/`GCtijiao` 更新）。**存量表、不建**（读写不分中英分支 ⇒ 英文名即线上表名；**全仓含 3.3 MB 补丁搜不到任何 DDL** ⇒ 不知道真实主键与列类型，凭空 `CREATE` 等于发明结构）。只读写、零迁移，登记 `mod-zh-pvp/sql/base/verify_exempt.txt`。⚠️ 旧核心的 `else` 分支那句 `INSERT INTO GuildvsGuild (guid) VALUES ('1')` **不迁移**（观测效果相同：查不到行 ⇔ 三列都是 0） |
+| `account_rank` | 登录库 | **序位 40 Rank（自定义等级）** 用（旧 `Rank.cpp:163`）；此前误记为序位 39，已更正。**存量表、不建**（读写不分中英分支 ⇒ 英文名即线上表名，全仓无 DDL），只读写、零迁移（历史决策记录） |
+| `GuildvsGuild` | 角色库 | **序位 62 GvgSys（公会战）** 用（旧 `GvgSys.cpp:163/:174` 读并补行，`StopEventSys`/`GCtijiao` 更新）。**存量表、不建**（读写不分中英分支 ⇒ 英文名即线上表名；**全仓含 3.3 MB 补丁搜不到任何 DDL** ⇒ 不知道真实主键与列类型，凭空 `CREATE` 等于发明结构）。只读写、零迁移（历史决策记录）。⚠️ 旧核心的 `else` 分支那句 `INSERT INTO GuildvsGuild (guid) VALUES ('1')` **不迁移**（观测效果相同：查不到行 ⇔ 三列都是 0） |
 
 **其余"只有英文名"的表清单**（71 张，含内核自有表；迁移时按 §4.0 决策流程逐张判断）：
 
@@ -432,7 +440,7 @@ pc_ban xy_battleground_reward
 
 > ✅ `_xlchar` 的**归属 = 序位 63 CharPvpTop**（它读写 `top` / `toptitle` / `lasttop` 三列，
 > 旧 `Player.cpp:18758` 的登录装载 + 名次落库）。表名是**英文**、全仓**搜不到任何 DDL**
-> ⇒ 沿用英文原名、**不建表**、只读写（§4.7），登记在 `mod-zh-pvp/sql/base/verify_exempt.txt`。
+> ⇒ 沿用英文原名、**不建表**、只读写（§4.7）。
 >
 > ⚠️ 该表另有两列 `inguildtime` / `lqguildtime` 是**序位 62 GvgSys** 要的（旧 `Player.cpp:18758`
 > 同一次读取）。**登录查询已合并**（2026-09-20，序位 63 落地时兑现）：
@@ -486,23 +494,41 @@ pc_ban xy_battleground_reward
 
 ## §5 导入方式
 
-```bash
-# 一键（推荐）
-./apps/import_module_sql.sh            # 世界库 + 角色库 + 登录库, 按文件名自动分派
+### 自动（默认，无需手工干预）
 
-# 手工（务必带库名, 见 §2.3）
-mysql -u<user> -p --default-character-set=utf8mb4 acore_world      < modules/mod-zh-xxx/sql/base/mod_zh_xxx_world.sql
-mysql -u<user> -p --default-character-set=utf8mb4 acore_characters < modules/mod-zh-xxx/sql/base/mod_zh_xxx_characters.sql
-mysql -u<user> -p --default-character-set=utf8mb4 acore_auth       < modules/mod-zh-xxx/sql/base/mod_zh_xxx_auth.sql
+**worldserver 启动时由核心数据库更新器自动应用**（`src/server/database/Updater/UpdateFetcher.cpp`）。
+核心按编译期模块清单（`AC_MODULES_LIST`）扫描 `modules/<模块名>/data/sql/` 下目录名里含
+`world` / `auth` / `characters` 的子目录，把其中的 `.sql` 当作 `MODULE` 级更新逐个执行，
+并把文件名 + SHA1 + `state='MODULE'` 写入对应库的 `updates` 表。
+
+执行顺序：空库 → 导入核心 `data/sql/base` → 应用核心 updates → 应用模块 SQL → 加载模块。
+所以：模块 SQL 可以引用核心表，模块代码可以依赖模块表。
+
+- 首次放入新 SQL / SQL 内容变化（哈希变化）→ 下次启动自动执行/重放，**SQL 必须幂等**
+  （§2.1 / §2.2）。文件内容不变则按 `updates` 记录跳过。
+- `updates` 表按**纯文件名**为主键（不是路径）⇒ 模块 SQL 文件名必须全局唯一（现有
+  `mod_zh_*` 前缀已满足，也不要与核心 update 重名）。
+- 只有 worldserver 带模块清单执行更新；authserver 不带模块清单，模块的 `db-auth` SQL
+  同样是 worldserver 首次启动时应用。
+- 没有模块（纯核心）时这些目录不存在，更新器直接跳过，不影响核心启动。
+- 不带 `updates` 记录的手工导入（见下）下次启动仍会被当作新 `MODULE` 重放一次（幂等，安全）。
+
+### 手工逐文件（务必带库名, 见 §2.3）
+
+```bash
+mysql -u<user> -p --default-character-set=utf8mb4 acore_world      < modules/mod-zh-xxx/data/sql/db-world/mod_zh_xxx_world.sql
+mysql -u<user> -p --default-character-set=utf8mb4 acore_characters < modules/mod-zh-xxx/data/sql/db-characters/mod_zh_xxx_characters.sql
+mysql -u<user> -p --default-character-set=utf8mb4 acore_auth       < modules/mod-zh-xxx/data/sql/db-auth/mod_zh_xxx_auth.sql
 ```
 
 **漏导的表现**：开服时报 `[1146] Table 'acore_xxx.<表名>' doesn't exist` +
 `Your database structure is not up to date. ...`（该提示来自 DB 层通用报错，
 **不代表** `data/sql/updates` 有问题）。
 
-**自检**：`python3 apps/verify_module.py modules/mod-zh-<域>` 第 [6] 项会双向核对
-"C++ SELECT 的列序 ↔ 建表列序"，并检查"中文表名未建表"；英文表名未建表时**只提示不拦截**，
-需在 `sql/base/verify_exempt.txt` 里登记豁免。
+**自检**：迁移期的静态校验脚本 `apps/verify_module.py` 已移除，当前没有独立校验工具。
+列序契约（"C++ SELECT 的列序 ↔ 建表列序"）现靠人工核对 + 开服实测保证：表缺失会在启动时
+报 `[1146]`，列序错位则表现为数据读错，需对照 §4.5 / §4.8 与 C++ 源文件逐字检查。
+中文表名未建表是最危险的一类（建空表且不报错），尤其要按 §4.0 回源码核对。
 
 ---
 
@@ -512,7 +538,7 @@ mysql -u<user> -p --default-character-set=utf8mb4 acore_auth       < modules/mod
 |---|------|------|------|
 | 1 | `acore_auth.account_spells` 不存在，开服报 `[1146]` | 误判为"上游内核表、无需建表" | 补建 `mod_zh_combat_auth.sql`；**登录库的表不都是内核自带的**，`account_rank` 同理 |
 | 2 | 凭印象写的 `_itemmod_buy` / `_itemmod_remove_gem` 等表建出来了，线上数据读不到且不报错 | 没回源码核对 | §4.0；本文件 §4.5 即为权威对照表 |
-| 3 | `character_recruit` 等"英文名存量表"被硬改成中文名 | 把"一律中文名"当无条件规则 | §4.0 决策流程；这类表登记 `verify_exempt.txt` |
+| 3 | `character_recruit` 等"英文名存量表"被硬改成中文名 | 把"一律中文名"当无条件规则 | §4.0 决策流程；这类表沿用英文原名、不建表（§4.7） |
 | 4 | 迁移块放在 `CREATE TABLE` 之后，线上数据永远迁不过来（改名型） | 位置反了 | §2.4 |
 | 5 | 迁移块放在 `CREATE TABLE` 之前直接报错（搬数据型） | 位置反了 | §2.4 |
 | 6 | 导入时没带库名，`DATABASE()` 返回 `NULL`，迁移静默跳过 | 见 §2.3 | 一律带库名 |
@@ -672,7 +698,7 @@ for l in L[s6:e6]:
 | 日期 | 变更 |
 |------|------|
 | 2026-09-18 | **重建本文件**（此前丢失 / 未落盘）。§4.5 机器提取 **98 组**，§4.6 仅中文名 **12 张**，§4.7 仅英文名 **71 张**（其中已确认沿用英文名 **6 张**），§4.8 改名迁移 **32 条**。章节编号刻意与历史引用对齐（§1.1 / §2.4 / §3 / §4 / §4.1 / §4.3）。 |
-| 2026-09-21 | **序位 64 PvP（区域 PVP）落地**，表 `_属性调整_区域` 经回源码核对确认属 **§4.5 双分支类**（旧 `PvP.cpp:18` 的 `CONFIG_ZHCN_DB ? ... FROM _属性调整_区域 : ... FROM _pvp`）⇒ 中文分支即线上表名、零迁移。⚠️ §4.5 表内那一行**不需要修改** —— 该表第三列是"**旧核心出处**"，不是迁移落点（落点写在 `mod-zh-pvp/features.txt` 与 `MIGRATION_PROGRESS.md` §11.23）。§4.6 只收"仅中文名"的表，故本序位**不往 §4.6 加行**（加了会与 §7.1 的 §4.5↔§4.6 交叉检查冲突）。 |
+| 2026-09-21 | **序位 64 PvP（区域 PVP）落地**，表 `_属性调整_区域` 经回源码核对确认属 **§4.5 双分支类**（旧 `PvP.cpp:18` 的 `CONFIG_ZHCN_DB ? ... FROM _属性调整_区域 : ... FROM _pvp`）⇒ 中文分支即线上表名、零迁移。⚠️ §4.5 表内那一行**不需要修改** —— 该表第三列是"**旧核心出处**"，不是迁移落点（落点写在 `mod-zh-pvp/features.txt`）。§4.6 只收"仅中文名"的表，故本序位**不往 §4.6 加行**（加了会与 §7.1 的 §4.5↔§4.6 交叉检查冲突）。 |
 
 **重建的细节（表格放不下的部分）**
 

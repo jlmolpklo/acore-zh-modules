@@ -127,7 +127,7 @@ void ZoneAura::Load()
     {
         LOG_WARN("modules.mod-zh-combat",
                  "ZoneAura: 未读到 `_属性调整_区域平衡光环`, 本轮区域平衡光环不生效"
-                 " (表不存在或为空; 建表脚本见 modules/mod-zh-combat/sql/base/mod_zh_combat_world.sql).");
+                 " (表不存在或为空; 建表脚本见 modules/mod-zh-combat/data/sql/db-world/mod_zh_combat_world.sql).");
         return;
     }
 

@@ -12,7 +12,7 @@
 //
 // **缺了才补, 绝不覆盖** —— 运营在库里调过的参数(如 401/402/404)重启后原样保留。
 //   这与 .sql 文件的 DELETE+INSERT(重跑即重置)语义**刻意不同**; .sql 文件仍是权威结构备份
-//   (手工全量重置用 apps/import_module_sql.sh), 两处 DDL 修改时必须同步。
+//   (手工导入见 CONVENTIONS.md §5), 两处 DDL 修改时必须同步。
 //
 // 时序红线(为什么最后要再调一次 sSwitch->Load()):
 //   模块脚本按字母序注册(base < custom) ⇒ mod-zh-base 的 Switch 装载先于本 Bootstrap,

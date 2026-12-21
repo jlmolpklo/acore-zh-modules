@@ -131,7 +131,7 @@ void PetMod::Load()
         g_petModGraveyard.emplace_back(std::move(templates));   // 交给墓地, 永不释放
         LOG_WARN("modules.mod-zh-combat",
                  "PetMod: 未读到 `_属性调整_宠物`, 本轮宠物属性修正不生效"
-                 " (表不存在或为空; 建表脚本见 modules/mod-zh-combat/sql/base/mod_zh_combat_world.sql).");
+                 " (表不存在或为空; 建表脚本见 modules/mod-zh-combat/data/sql/db-world/mod_zh_combat_world.sql).");
         return;
     }
 

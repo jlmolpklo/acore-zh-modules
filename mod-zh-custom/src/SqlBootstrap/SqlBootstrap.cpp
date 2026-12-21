@@ -11,11 +11,11 @@ void SqlBootstrap::Bootstrap()
     {
         LOG_ERROR("modules.mod-zh-custom",
             "SqlBootstrap: `__通用配置` 表不存在(mod-zh-base 未导入) —— 400~404 号开关无法自检补行, "
-            "请先执行 apps/import_module_sql.sh 或导入 mod_zh_base_world_switch.sql");
+            "请确认 mod-zh-base 的 SQL 位于 data/sql/db-world/（worldserver 启动自动应用），或手动导入 mod_zh_base_world_switch.sql");
         return;
     }
 
-    // ---- 1. 自管表: 缺表才建 (权威 DDL 见 sql/base/mod_zh_custom_world.sql, 两处必须同步) ----
+    // ---- 1. 自管表: 缺表才建 (权威 DDL 见 data/sql/db-world/mod_zh_custom_world.sql, 两处必须同步) ----
     if (!TableExists("_平衡_急速技能名单"))
     {
         WorldDatabase.DirectExecute(
